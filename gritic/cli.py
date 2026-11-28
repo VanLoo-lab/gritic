@@ -294,6 +294,18 @@ def build_parser():
         ),
     )
     mutation_arguments.add_argument(
+        '--min-nrpcc',
+        type=validation.nonnegative_number,
+        default=sampletools.DEFAULT_MIN_NRPCC,
+        help=(
+            'Minimum number of reads per chromosome copy (NRPCC) required '
+            'to analyze the sample, computed from the validated copy-number '
+            'profile and pre-read-filter mutations (default: '
+            f'{sampletools.DEFAULT_MIN_NRPCC:g}). Use 0 to disable this '
+            'filter.'
+        ),
+    )
+    mutation_arguments.add_argument(
         '--coverage-vaf-quantile',
         type=unit_interval_number,
         default=sampletools.DEFAULT_COVERAGE_VAF_QUANTILE,
@@ -546,6 +558,7 @@ def _run_analysis(args, interval_config):
         min_mutation_count=args.min_mutation_count,
         min_mutation_alt_count=args.min_mutation_alt_count,
         min_mutation_coverage=args.min_mutation_coverage,
+        min_nrpcc=args.min_nrpcc,
         coverage_vaf_quantile=args.coverage_vaf_quantile,
         min_subclone_ccf=args.min_subclone_ccf,
         max_subclone_ccf=args.max_subclone_ccf,

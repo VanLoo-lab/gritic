@@ -43,6 +43,7 @@ class MinorPhasingCopyNumberTest(unittest.TestCase):
             0.8,
             sex='XX',
             min_mutation_count=1,
+            min_nrpcc=0,
             **kwargs,
         )
 

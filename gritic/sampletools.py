@@ -13,6 +13,7 @@ from gritic.dataloader import (
     DEFAULT_MIN_MUTATION_ALT_COUNT,
     DEFAULT_MIN_MUTATION_COVERAGE,
     DEFAULT_MIN_MUTATION_COUNT,
+    DEFAULT_MIN_NRPCC,
 )
 
 
@@ -673,6 +674,7 @@ class Sample:
         *,
         max_merge_gap=DEFAULT_MAX_MERGE_GAP,
         min_mutation_count=DEFAULT_MIN_MUTATION_COUNT,
+        min_nrpcc=DEFAULT_MIN_NRPCC,
         clip_subclone_ccf=False,
         drop_unrecognized_phasing=False,
     ):
@@ -705,6 +707,10 @@ class Sample:
         self.min_mutation_count = validation.validate_integer(
             min_mutation_count,
             'min_mutation_count',
+        )
+        self.min_nrpcc = validation.validate_nonnegative_number(
+            min_nrpcc,
+            'min_nrpcc',
         )
         self.coverage_vaf_quantile = validation.validate_proportion(
             coverage_vaf_quantile, 'coverage_vaf_quantile',
@@ -741,6 +747,8 @@ class Sample:
             min_mutation_alt_count=self.min_mutation_alt_count,
             min_mutation_coverage=self.min_mutation_coverage,
             min_mutation_count=self.min_mutation_count,
+            purity=self.purity,
+            min_nrpcc=self.min_nrpcc,
         )
         self.sex = prepared.sex
         self.chromosome_order = [
@@ -751,6 +759,9 @@ class Sample:
         self.copy_number_table = prepared.copy_number_table
         self.mutation_table = prepared.mutation_table
         self.supplied_segment_id_map = prepared.supplied_segment_id_map
+        self.nrpcc = prepared.nrpcc
+        self.mean_coverage = prepared.mean_coverage
+        self.tumor_ploidy = prepared.tumor_ploidy
         self.subclone_table = self.format_subclone_table(subclone_table)
         (
             self.mutation_table,

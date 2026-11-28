@@ -1,6 +1,7 @@
 """Shared scalar argument checks; table and model validation stay with callers."""
 
 import argparse
+import math
 import unicodedata
 from numbers import Integral, Real
 
@@ -151,6 +152,35 @@ def positive_unit_interval_number(value):
     except (TypeError, ValueError, OverflowError) as error:
         raise argparse.ArgumentTypeError(
             'must be a finite number greater than 0 and at most 1'
+        ) from error
+
+
+def validate_nonnegative_number(value, parameter_name):
+    """Return a finite non-negative builtin float, rejecting booleans."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError(
+            f'{parameter_name} must be a finite non-negative number'
+        )
+    try:
+        numeric_value = float(value)
+    except OverflowError as error:
+        raise ValueError(
+            f'{parameter_name} must be a finite non-negative number'
+        ) from error
+    if not math.isfinite(numeric_value) or numeric_value < 0:
+        raise ValueError(
+            f'{parameter_name} must be a finite non-negative number'
+        )
+    return numeric_value
+
+
+def nonnegative_number(value):
+    """Parse an argparse value as a finite non-negative number."""
+    try:
+        return validate_nonnegative_number(float(value), 'value')
+    except (TypeError, ValueError, OverflowError) as error:
+        raise argparse.ArgumentTypeError(
+            'must be a finite non-negative number'
         ) from error
 
 

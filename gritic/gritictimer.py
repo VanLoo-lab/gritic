@@ -3641,7 +3641,7 @@ def process_sample(
         'apply_reads_correction', 'drop_unmatched_snvs',
         'drop_unmatched_chromosomes', 'drop_unrecognized_phasing',
         'min_mutation_count', 'min_mutation_alt_count',
-        'min_mutation_coverage', 'coverage_vaf_quantile',
+        'min_mutation_coverage', 'min_nrpcc', 'coverage_vaf_quantile',
         'min_subclone_ccf', 'max_subclone_ccf', 'min_subclone_fraction',
         'clip_subclone_ccf',
     )
@@ -3687,6 +3687,7 @@ def process_sample(
         outputs=[str(path.resolve()) for path in outputs if path.is_file()]
         + [str(timing_dict_dir.resolve()), str(diagnostics_path.resolve())],
         analysis={
+            'nrpcc': getattr(sample, 'nrpcc', None),
             'processed_mutations': len(sample_mutation_table),
             'processed_segments': sample_mutation_table['Segment_ID'].nunique(),
             'count_groups': len(sample_count_group_table),

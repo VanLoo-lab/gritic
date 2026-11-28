@@ -200,6 +200,11 @@ class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
             sampletools.DEFAULT_MIN_MUTATION_COVERAGE,
         )
         self.assertEqual(
+            args.min_nrpcc,
+            sampletools.DEFAULT_MIN_NRPCC,
+        )
+        self.assertEqual(args.min_nrpcc, 5.0)
+        self.assertEqual(
             args.coverage_vaf_quantile,
             sampletools.DEFAULT_COVERAGE_VAF_QUANTILE,
         )
@@ -233,6 +238,20 @@ class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
                 self.assert_parse_error(
                     [*self.required_arguments(), '--min-mutation-count', value],
                     'must be a non-negative integer',
+                )
+
+    def test_min_nrpcc_accepts_zero_and_floats_and_rejects_invalid_values(self):
+        for raw, expected in (('0', 0.0), ('3.5', 3.5), ('5', 5.0)):
+            with self.subTest(raw=raw):
+                args = cli.build_parser().parse_args([
+                    *self.required_arguments(), '--min-nrpcc', raw,
+                ])
+                self.assertEqual(args.min_nrpcc, expected)
+        for value in ('-0.1', '-1', 'nan', 'inf', '-inf', 'abc'):
+            with self.subTest(value=value):
+                self.assert_parse_error(
+                    [*self.required_arguments(), f'--min-nrpcc={value}'],
+                    'must be a finite non-negative number',
                 )
 
     def test_interval_configuration_uses_every_custom_width_and_method(self):
@@ -399,6 +418,7 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
             '--min-mutation-count', '7',
             '--min-mutation-alt-count', '4',
             '--min-mutation-coverage', '11',
+            '--min-nrpcc', '6.5',
             '--coverage-vaf-quantile', '0.8',
             '--subclone-table', 'subclones.tsv',
             '--clip-subclone-ccf',
@@ -437,6 +457,7 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
             min_mutation_count=7,
             min_mutation_alt_count=4,
             min_mutation_coverage=11,
+            min_nrpcc=6.5,
             coverage_vaf_quantile=0.8,
             min_subclone_ccf=0.2,
             max_subclone_ccf=0.7,

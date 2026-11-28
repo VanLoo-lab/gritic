@@ -37,6 +37,7 @@ class CliHelpTest(unittest.TestCase):
                 '--min-mutation-count',
                 '--min-mutation-alt-count',
                 '--min-mutation-coverage',
+                '--min-nrpcc',
                 '--coverage-vaf-quantile',
             ),
         ),

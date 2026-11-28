@@ -12,6 +12,7 @@ from gritic.outcomes import IneligibleSampleError
 DEFAULT_MIN_MUTATION_ALT_COUNT = 3
 DEFAULT_MIN_MUTATION_COVERAGE = 10
 DEFAULT_MIN_MUTATION_COUNT = 4
+DEFAULT_MIN_NRPCC = 5.0
 DEFAULT_AUTOSOME_COUNT = 22
 DEFAULT_MAX_MERGE_GAP = None
 
@@ -25,6 +26,9 @@ class PreparedSampleInputs:
     mutation_table: pd.DataFrame
     sex: str
     supplied_segment_id_map: dict[str, str] | None
+    nrpcc: float | None = None
+    mean_coverage: float | None = None
+    tumor_ploidy: float | None = None
 
 
 COPY_NUMBER_REQUIRED_COLUMNS = (
@@ -1104,15 +1108,19 @@ def prepare_sample_inputs(
     min_mutation_alt_count=DEFAULT_MIN_MUTATION_ALT_COUNT,
     min_mutation_coverage=DEFAULT_MIN_MUTATION_COVERAGE,
     min_mutation_count=DEFAULT_MIN_MUTATION_COUNT,
+    purity=None,
+    min_nrpcc=DEFAULT_MIN_NRPCC,
 ):
     """Prepare paired inputs before building any segment or model groups.
 
-    Zero-copy ownership is resolved against the original profile. Read-count
-    filters are applied before removing intervals below min_mutation_count
-    and their owned mutations. Supported intervals are then merged and
-    mutations assigned to the final spans, preserving interpolation across
-    genuinely uncovered gaps. The original normalized profile remains
-    available for genome-wide statistics.
+    Zero-copy ownership is resolved against the original profile. When purity
+    is supplied, sample NRPCC is calculated from the original validated CN
+    profile and pre-read-filter mutations and checked against min_nrpcc before
+    read-count filters are applied. Read-count filters are applied before
+    removing intervals below min_mutation_count and their owned mutations.
+    Supported intervals are then merged and mutations assigned to the final
+    spans, preserving interpolation across genuinely uncovered gaps. The
+    original normalized profile remains available for genome-wide statistics.
     """
     validate_sex_karyotype(sex)
     autosome_count = validation.validate_integer(
@@ -1130,6 +1138,13 @@ def prepare_sample_inputs(
     )
     min_mutation_count = validation.validate_integer(
         min_mutation_count, 'min_mutation_count',
+    )
+    if purity is not None:
+        purity = validation.validate_proportion(
+            purity, 'purity', allow_zero=False,
+        )
+    min_nrpcc = validation.validate_nonnegative_number(
+        min_nrpcc, 'min_nrpcc',
     )
     use_supplied_segment_ids = validate_input_table_headers(
         copy_number_table.columns,
@@ -1193,6 +1208,28 @@ def prepare_sample_inputs(
             'No copy-number segments remain after dropping zero-copy '
             '(0+0) segments'
         )
+
+    nrpcc = None
+    mean_coverage = None
+    tumor_ploidy = None
+    if purity is not None:
+        nrpcc, mean_coverage, tumor_ploidy = _calculate_nrpcc_from_validated(
+            source_copy_number_table,
+            mutation_table,
+            purity,
+            sex,
+        )
+        if nrpcc < min_nrpcc:
+            formatted_nrpcc = f'{nrpcc:.6g}'
+            formatted_min = f'{min_nrpcc:g}'
+            if formatted_nrpcc == formatted_min:
+                formatted_nrpcc = repr(nrpcc)
+                formatted_min = repr(min_nrpcc)
+            raise IneligibleSampleError(
+                'nrpcc_below_minimum',
+                f'Sample NRPCC ({formatted_nrpcc}) is below the configured '
+                f'minimum ({formatted_min})',
+            )
 
     mutation_table = filter_mutation_table(
         mutation_table,
@@ -1265,6 +1302,9 @@ def prepare_sample_inputs(
         mutation_table=mutation_table,
         sex=sex,
         supplied_segment_id_map=supplied_segment_id_map,
+        nrpcc=nrpcc,
+        mean_coverage=mean_coverage,
+        tumor_ploidy=tumor_ploidy,
     )
 
 
@@ -1359,6 +1399,24 @@ def calculate_normal_ploidy(
     return np.average(normal_copy_number, weights=chromosome_width)
 
 
+def _calculate_nrpcc_from_validated(cn_table, mutation_table, purity, sex):
+    cn_width = get_segment_widths(cn_table).astype(float)
+    tumor_ploidy = float(np.average(
+        cn_table['Major_CN'] + cn_table['Minor_CN'],
+        weights=cn_width,
+    ))
+    normal_copy_number = cn_table['Chromosome'].map(
+        lambda chromosome: get_normal_total_copy_number(chromosome, sex)
+    )
+    normal_ploidy = float(np.average(normal_copy_number, weights=cn_width))
+    sample_ploidy = purity * tumor_ploidy + normal_ploidy * (1 - purity)
+    coverage = float(
+        (mutation_table['Tumor_Ref_Count'] + mutation_table['Tumor_Alt_Count']).mean()
+    )
+    nrpcc = float(purity * coverage / sample_ploidy)
+    return nrpcc, coverage, tumor_ploidy
+
+
 def calculate_nrpcc(
     cn_table,
     mutation_table,
@@ -1375,26 +1433,21 @@ def calculate_nrpcc(
         sex,
         drop_unmatched_chromosomes=drop_unmatched_chromosomes,
     )
-    tumor_ploidy = calculate_ploidy(
-        cn_table,
-        autosome_count=autosome_count,
-        sex=sex,
-    )
-    normal_ploidy = calculate_normal_ploidy(
-        cn_table,
-        sex=sex,
-        autosome_count=autosome_count,
-    )
-    sample_ploidy = purity*tumor_ploidy+normal_ploidy*(1-purity)
+    cn_table = validate_segment_coordinates(cn_table)
+    cn_table = validate_non_overlapping_segments(cn_table)
+    cn_table = validate_copy_number_values(cn_table)
     if mutation_table.empty:
         raise ValueError(
             'Cannot calculate NRPCC because there are no mutations on the '
             'configured chromosomes'
         )
     mutation_table = validate_mutation_read_counts(mutation_table)
-    coverage = (mutation_table['Tumor_Ref_Count']+mutation_table['Tumor_Alt_Count']).mean()
-    nrpcc = purity*coverage/sample_ploidy
-    return nrpcc,coverage,tumor_ploidy
+    return _calculate_nrpcc_from_validated(
+        cn_table,
+        mutation_table,
+        purity,
+        sex,
+    )
 def generate_segment_ids(cn_table):
     """Replace segment IDs with IDs generated from genomic coordinates."""
     cn_table = cn_table.copy()

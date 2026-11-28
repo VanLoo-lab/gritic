@@ -4,6 +4,7 @@ import warnings
 import pandas as pd
 
 from gritic import dataloader, sampletools
+from gritic.outcomes import IneligibleSampleError
 
 
 class InputPreparationTest(unittest.TestCase):
@@ -519,7 +520,7 @@ class InputPreparationTest(unittest.TestCase):
 
         sample = sampletools.Sample(
             mutations, cn_table, None, 'TEST', 0.8, sex='XX',
-            min_mutation_count=1,
+            min_mutation_count=1, min_nrpcc=0,
         )
 
         self.assertEqual(sample.copy_number_table['Segment_ID'].tolist(), ['1-0-1200'])
@@ -725,7 +726,8 @@ class MinimumMutationCountTest(unittest.TestCase):
         for kwargs, expected in (({}, [8]), ({'min_mutation_count': 3}, [4, 3, 4])):
             with self.subTest(kwargs=kwargs):
                 sample = sampletools.Sample(
-                    mutations, cn_table, None, 'TEST', 0.8, sex='XX', **kwargs,
+                    mutations, cn_table, None, 'TEST', 0.8, sex='XX',
+                    min_nrpcc=0, **kwargs,
                 )
                 self.assertEqual([segment.n_mutations for segment in sample.segments], expected)
 
@@ -742,6 +744,130 @@ class MinimumMutationCountTest(unittest.TestCase):
                 with self.subTest(threshold=threshold):
                     with self.assertRaisesRegex(ValueError, 'min_mutation_count'):
                         prepare()
+
+
+class MinimumNrpccTest(unittest.TestCase):
+    @staticmethod
+    def tables(ref_counts, alt_counts, *, major_cn=3, minor_cn=1, chromosome='1'):
+        cn_table = pd.DataFrame({
+            'Chromosome': [chromosome],
+            'Segment_Start': [0],
+            'Segment_End': [100],
+            'Major_CN': [major_cn],
+            'Minor_CN': [minor_cn],
+            'Segment_ID': ['seg-1'],
+        })
+        mutations = pd.DataFrame({
+            'Chromosome': [chromosome] * len(ref_counts),
+            'Position': list(range(len(ref_counts))),
+            'Tumor_Ref_Count': list(ref_counts),
+            'Tumor_Alt_Count': list(alt_counts),
+            'Mutation_ID': [f'm-{index}' for index in range(len(ref_counts))],
+            'Segment_ID': ['seg-1'] * len(ref_counts),
+        })
+        return cn_table, mutations
+
+    def test_default_threshold_is_inclusive_and_excludes_lower_nrpcc(self):
+        # Major=3, Minor=1 -> tumor_ploidy=4, normal_ploidy=2, purity=0.5 -> sample_ploidy=3.
+        # Mean coverage 30 -> NRPCC = 0.5 * 30 / 3 = 5.0 (passes).
+        cn_table, mutations = self.tables([20] * 4, [10] * 4)
+        sample = sampletools.Sample(
+            mutations, cn_table, None, 'TEST', 0.5, sex='XX',
+        )
+        self.assertEqual(sample.min_nrpcc, 5.0)
+        self.assertAlmostEqual(sample.nrpcc, 5.0)
+        self.assertAlmostEqual(sample.mean_coverage, 30.0)
+        self.assertAlmostEqual(sample.tumor_ploidy, 4.0)
+
+        # Mean coverage 29 -> NRPCC = 0.5 * 29 / 3 = 4.8333... (fails default 5).
+        cn_low, mut_low = self.tables([19] * 4, [10] * 4)
+        with self.assertRaises(IneligibleSampleError) as error:
+            sampletools.Sample(mut_low, cn_low, None, 'TEST', 0.5, sex='XX')
+        self.assertEqual(error.exception.reason, 'nrpcc_below_minimum')
+        self.assertIn('4.83333', str(error.exception))
+
+    def test_custom_and_zero_min_nrpcc_control_filtering(self):
+        # Mean coverage 21 -> NRPCC = 0.5 * 21 / 3 = 3.5.
+        cn_table, mutations = self.tables([15] * 4, [6] * 4)
+        sample_exact = sampletools.Sample(
+            mutations, cn_table, None, 'TEST', 0.5, sex='XX', min_nrpcc=3.5,
+        )
+        self.assertAlmostEqual(sample_exact.nrpcc, 3.5)
+
+        sample_disabled = sampletools.Sample(
+            mutations, cn_table, None, 'TEST', 0.5, sex='XX', min_nrpcc=0,
+        )
+        self.assertEqual(sample_disabled.min_nrpcc, 0.0)
+        self.assertAlmostEqual(sample_disabled.nrpcc, 3.5)
+
+        with self.assertRaises(IneligibleSampleError) as error:
+            sampletools.Sample(
+                mutations, cn_table, None, 'TEST', 0.5, sex='XX', min_nrpcc=3.6,
+            )
+        self.assertEqual(error.exception.reason, 'nrpcc_below_minimum')
+
+    def test_nrpcc_uses_pre_read_filter_coverage(self):
+        # Diploid (1+1), purity=0.8 -> sample_ploidy=2.
+        # 8 low-depth SNVs (cov=5) + 4 high-depth SNVs (cov=20):
+        # Pre-filter mean depth = 10 -> NRPCC = 0.8 * 10 / 2 = 4.0 (< 5).
+        # Post-read-filter (cov>=10) mean depth would be 20 -> NRPCC = 8.0 (>= 5).
+        cn_table, mutations = self.tables(
+            [3] * 8 + [12] * 4,
+            [2] * 8 + [8] * 4,
+            major_cn=1,
+            minor_cn=1,
+        )
+        with self.assertRaises(IneligibleSampleError) as error:
+            sampletools.Sample(mutations, cn_table, None, 'TEST', 0.8, sex='XX')
+        self.assertEqual(error.exception.reason, 'nrpcc_below_minimum')
+
+        sample = sampletools.Sample(
+            mutations, cn_table, None, 'TEST', 0.8, sex='XX', min_nrpcc=4.0,
+        )
+        self.assertAlmostEqual(sample.mean_coverage, 10.0)
+        self.assertAlmostEqual(sample.nrpcc, 4.0)
+        self.assertEqual(len(sample.mutation_table), 4)
+
+    def test_prepare_sample_inputs_skips_nrpcc_when_purity_is_omitted(self):
+        cn_table, mutations = self.tables([6] * 4, [4] * 4)
+        prepared = dataloader.prepare_sample_inputs(
+            cn_table, mutations, sex='XX',
+        )
+        self.assertIsNone(prepared.nrpcc)
+        self.assertIsNone(prepared.mean_coverage)
+        self.assertIsNone(prepared.tumor_ploidy)
+
+    def test_near_boundary_message_does_not_round_to_threshold(self):
+        # Purity 0.5, diploid (1+1) -> NRPCC = 0.25 * mean_cov.
+        # Set min_nrpcc slightly above 5 so nrpcc=5.0 rounds to threshold under :.6g.
+        cn_table, mutations = self.tables([15] * 4, [5] * 4, major_cn=1, minor_cn=1)
+        threshold = 5.0 + 1e-9
+        with self.assertRaises(IneligibleSampleError) as error:
+            sampletools.Sample(
+                mutations, cn_table, None, 'TEST', 0.5, sex='XX',
+                min_nrpcc=threshold,
+            )
+        self.assertEqual(error.exception.reason, 'nrpcc_below_minimum')
+        self.assertNotIn('(5) is below the configured minimum (5)', str(error.exception))
+
+    def test_min_nrpcc_rejects_invalid_programmatic_values(self):
+        cn_table, mutations = self.tables([20] * 4, [10] * 4)
+        for threshold in (-1, -0.1, True, '5', None, float('nan'), float('inf')):
+            for call in (
+                lambda: dataloader.prepare_sample_inputs(
+                    cn_table, mutations, sex='XX', purity=0.5, min_nrpcc=threshold,
+                ),
+                lambda: sampletools.Sample(
+                    mutations, cn_table, None, 'TEST', 0.5, sex='XX',
+                    min_nrpcc=threshold,
+                ),
+            ):
+                with self.subTest(threshold=threshold):
+                    with self.assertRaisesRegex(
+                        ValueError, 'min_nrpcc must be a finite non-negative number',
+                    ) as error:
+                        call()
+                    self.assertNotIsInstance(error.exception, IneligibleSampleError)
 
 
 if __name__ == '__main__':

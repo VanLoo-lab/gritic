@@ -139,6 +139,8 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                 {'width': 0.95, 'method': 'hpd'},
             )
             self.assertEqual(diagnostics['settings']['sample_preprocessing']['purity'], 0.8)
+            self.assertEqual(diagnostics['settings']['sample_preprocessing']['min_nrpcc'], 5.0)
+            self.assertAlmostEqual(diagnostics['analysis']['nrpcc'], sample.nrpcc)
             self.assertEqual(diagnostics['analysis']['processed_mutations'], 12)
             self.assertEqual(diagnostics['analysis']['processed_segments'], 1)
             self.assertEqual(diagnostics['analysis']['timed_segments'], 1)

@@ -195,7 +195,8 @@ flowchart TD
     B --> C[Preserve original validated CN profile]
     C --> W[Autosomal major-CN mode for WGD assessment]
     C --> D[Remove zero-copy analysis regions and their mutations]
-    D --> E[Filter mutations by alternate reads and total coverage]
+    D --> N[Check sample NRPCC against minimum threshold]
+    N --> E[Filter mutations by alternate reads and total coverage]
     E --> F[Remove source CN intervals below the mutation-count threshold and their mutations]
     F --> G[Optionally merge consecutive equal-CN segments]
     G --> H[Assign mutations to final segments and generate GRITIC IDs]
@@ -220,12 +221,13 @@ The order below matters: a malformed mutation can fail validation even if its re
 5. **Validate mutation values and identity.** Read counts must be finite nonnegative signed-64-bit integers; their sum must be positive and fit signed 64-bit. If `Position` is present, every value must be a finite nonnegative signed-64-bit integer, including in supplied-ID mode. The selected mutation identity must be nonblank.
 6. **Validate supplied segment IDs, when used.** Check nonblank IDs, unique CN IDs, and chromosome agreement. Check mutation-identity uniqueness within each input segment before dropping unknown-ID or zero-copy mutations. Unknown IDs cause an error or are dropped with `--drop-unmatched-snvs`; missing IDs and chromosome mismatches remain errors.
 7. **Remove zero-copy regions from analysis.** Resolve mutation ownership against the original profile, using IDs in supplied-ID mode or original half-open intervals in coordinate mode. Drop these mutations with a warning, independently of `--drop-unmatched-snvs`, and remove `0+0` rows from the analysis CN profile.
-8. **Filter reads.** Keep mutations satisfying both `Tumor_Alt_Count >= 3` and `Tumor_Ref_Count + Tumor_Alt_Count >= 10` by default; both thresholds are configurable and inclusive. Empty retained mutation sets are errors.
-9. **Apply the source-segment mutation-count threshold.** Count retained mutations by original supplied segment IDs or by original half-open coordinates. Remove positive-CN intervals with fewer than `--min-mutation-count` mutations (default: 4), together with mutations assigned to those intervals, even when merging is disabled. Mutations in uncovered gaps do not establish source-interval support, but can still match a merged span later. Preserve the original CN profile separately for genome-wide statistics.
-10. **Apply the selected segment-merging behavior.** Merge consecutive equal-CN retained intervals unless disabled, respecting `--max-merge-gap` when supplied. The gap includes any removed intervals. Generate final `Chromosome-Start-End` segment IDs even when merging is disabled; retain an input-to-final ID map in supplied-ID mode. See [segment merging](#segment-merging).
-11. **Assign mutations and generate GRITIC IDs.** Map supplied IDs or match coordinates to final analysis spans, then attach CN annotations. Unmatched coordinates cause an error or are dropped with `--drop-unmatched-snvs`. In coordinate mode, check mutation-identity uniqueness within each final assigned segment. Form `GRITIC_Mutation_ID` from URL-escaped `Source_Segment_ID`, a colon, and the URL-escaped selected mutation identity.
-12. **Validate phasing against assigned CN.** A retained mutation marked `minor` in a segment with `Minor_CN=0` is an error.
-13. **Format the retained rows.** Fill absent optional canonical columns with missing values and assign dense zero-based `Segment_Mutation_Index` values by sorting `GRITIC_Mutation_ID` lexically within each final segment. These indices are not genomic-position ranks.
+8. **Check sample NRPCC.** Calculate the number of reads per chromosome copy ($\mathrm{NRPCC} = \rho \overline{D} / (\rho\psi_T + (1-\rho)\psi_N)$) using the original validated CN profile and the remaining pre-read-filter mutations. Samples below `--min-nrpcc` (default: 5) are excluded as biologically ineligible (exit code 3).
+9. **Filter reads.** Keep mutations satisfying both `Tumor_Alt_Count >= 3` and `Tumor_Ref_Count + Tumor_Alt_Count >= 10` by default; both thresholds are configurable and inclusive. Empty retained mutation sets are errors.
+10. **Apply the source-segment mutation-count threshold.** Count retained mutations by original supplied segment IDs or by original half-open coordinates. Remove positive-CN intervals with fewer than `--min-mutation-count` mutations (default: 4), together with mutations assigned to those intervals, even when merging is disabled. Mutations in uncovered gaps do not establish source-interval support, but can still match a merged span later. Preserve the original CN profile separately for genome-wide statistics.
+11. **Apply the selected segment-merging behavior.** Merge consecutive equal-CN retained intervals unless disabled, respecting `--max-merge-gap` when supplied. The gap includes any removed intervals. Generate final `Chromosome-Start-End` segment IDs even when merging is disabled; retain an input-to-final ID map in supplied-ID mode. See [segment merging](#segment-merging).
+12. **Assign mutations and generate GRITIC IDs.** Map supplied IDs or match coordinates to final analysis spans, then attach CN annotations. Unmatched coordinates cause an error or are dropped with `--drop-unmatched-snvs`. In coordinate mode, check mutation-identity uniqueness within each final assigned segment. Form `GRITIC_Mutation_ID` from URL-escaped `Source_Segment_ID`, a colon, and the URL-escaped selected mutation identity.
+13. **Validate phasing against assigned CN.** A retained mutation marked `minor` in a segment with `Minor_CN=0` is an error.
+14. **Format the retained rows.** Fill absent optional canonical columns with missing values and assign dense zero-based `Segment_Mutation_Index` values by sorting `GRITIC_Mutation_ID` lexically within each final segment. These indices are not genomic-position ranks.
 
 The read filter also warns when the minimum alternate-read count before filtering is greater than 10, because the upstream mutation caller's threshold may differ from GRITIC's detection assumption. The temporary total-read-count column is not retained in the canonical mutation table.
 
@@ -277,6 +279,7 @@ Dictionary IDs are zero-based, consecutive, and deterministic. Count groups sort
 - `--min-mutation-count` Minimum retained mutations needed to keep each source copy-number segment (default: 4). Counted after alternate-read and coverage filtering, before segment merging. Dropped segments' mutations are also removed. Accepts nonnegative integers; `0` disables this count threshold.
 - `--min-mutation-alt-count` Minimum `Tumor_Alt_Count` needed to retain a mutation (default: 3).
 - `--min-mutation-coverage` Minimum `Tumor_Ref_Count + Tumor_Alt_Count` needed to retain a mutation (default: 10).
+- `--min-nrpcc` Minimum number of reads per chromosome copy (NRPCC) required to analyze the sample (default: 5). Computed from the validated genome-wide copy-number profile and pre-read-filter mutations; samples below this threshold exit with code 3 (`nrpcc_below_minimum`). Accepts finite nonnegative numbers; `0` disables this filter.
 - `--coverage-vaf-quantile` Observed-SNV VAF quantile used to select mutations for the mean-coverage estimate in the detection correction (default: 0.9). See [detection correction and mutation-share priors](#detection-correction-and-mutation-share-priors).
 
 ### Subclone handling
@@ -641,7 +644,7 @@ gritictimer.process_sample(
 
 `dataloader.load_input_tables` reads the two input files while preserving identifier text and exact numeric values. `sampletools.Sample` performs the shared validation, filtering, mutation assignment, and segment merging for file and DataFrame inputs. Pass `drop_unmatched_snvs=True` to `sampletools.Sample` to drop unmatched mutations in either assignment mode.
 
-For [segment merging](#segment-merging), `sampletools.Sample` accepts `max_merge_gap` to limit gaps and `merge_cn=False` to keep retained input intervals separate. Both settings still remove zero-copy intervals and apply `min_mutation_count` (default: 4) to source intervals after read filtering and before merging. Mutations assigned to source intervals below the threshold are removed with them.
+For [segment merging](#segment-merging), `sampletools.Sample` accepts `max_merge_gap` to limit gaps and `merge_cn=False` to keep retained input intervals separate. Both settings still remove zero-copy intervals, check sample NRPCC against `min_nrpcc` (default: 5; `0` disables the check), and apply `min_mutation_count` (default: 4) to source intervals after read filtering and before merging. Mutations assigned to source intervals below the threshold are removed with them.
 
 `min_subclone_ccf` must be greater than 0.
 

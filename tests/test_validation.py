@@ -109,6 +109,34 @@ class ScalarParameterValidationTest(unittest.TestCase):
                         value, 'min_subclone_ccf', allow_zero=False,
                     )
 
+    def test_non_negative_number_validation(self):
+        for value in (0, 5, 0.25, np.int64(3), np.float64(7.5), Fraction(5, 2)):
+            with self.subTest(valid=value):
+                validated = validation.validate_nonnegative_number(
+                    value, 'min_nrpcc',
+                )
+                self.assertIs(type(validated), float)
+                self.assertEqual(validated, float(value))
+
+        for value in (
+            -0.01,
+            -1,
+            True,
+            np.bool_(False),
+            np.nan,
+            np.inf,
+            -np.inf,
+            '5',
+            None,
+            10**400,
+        ):
+            with self.subTest(invalid=value):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    'min_nrpcc must be a finite non-negative number',
+                ):
+                    validation.validate_nonnegative_number(value, 'min_nrpcc')
+
 
 class PortableSampleIdTest(unittest.TestCase):
     def test_ordinary_ascii_and_unicode_ids_are_preserved(self):

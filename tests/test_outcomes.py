@@ -98,3 +98,36 @@ def test_segment_mutation_threshold_uses_structured_exclusion(tmp_path, capsys):
     assert cli.main(args) == EXIT_INELIGIBLE
     outcome = json.loads(capsys.readouterr().err.splitlines()[-1])
     assert outcome['reason'] == 'no_segments_meeting_mutation_count'
+
+
+def test_real_cli_returns_reserved_status_for_low_nrpcc(tmp_path):
+    mutations = tmp_path / 'mutations.tsv'
+    copy_number = tmp_path / 'copy-number.tsv'
+    pd.DataFrame({
+        'Chromosome': ['1'] * 4, 'Position': [10, 20, 30, 40],
+        'Mutation_ID': ['m1', 'm2', 'm3', 'm4'],
+        'Tumor_Ref_Count': [7] * 4, 'Tumor_Alt_Count': [4] * 4,
+    }).to_csv(mutations, sep='\t', index=False)
+    pd.DataFrame({
+        'Chromosome': ['1'], 'Segment_Start': [0], 'Segment_End': [100],
+        'Major_CN': [1], 'Minor_CN': [1],
+    }).to_csv(copy_number, sep='\t', index=False)
+    args = [
+        '--sample-id', 'SA1', '--sample-dir', str(tmp_path / 'output'),
+        '--purity', '0.5', '--mutation-table', str(mutations),
+        '--copy-number-table', str(copy_number),
+    ]
+    env = {**os.environ, 'PYTHONPATH': str(Path(cli.__file__).resolve().parents[1])}
+    result = subprocess.run(
+        [sys.executable, '-m', 'gritic.cli', *args],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == EXIT_INELIGIBLE == 3
+    outcome = json.loads(result.stderr.splitlines()[-1])
+    assert outcome == {
+        'format': 'gritic-outcome', 'status': 'ineligible', 'sample_id': 'SA1',
+        'reason': 'nrpcc_below_minimum',
+        'message': 'Sample NRPCC (2.75) is below the configured minimum (5)',
+    }
+    assert not (tmp_path / 'output').exists()
+    assert 'Traceback' not in result.stderr

@@ -82,6 +82,7 @@ class PhasingLabelTest(unittest.TestCase):
             0.8,
             sex='XX',
             min_mutation_count=1,
+            min_nrpcc=0,
         )
 
         self.assertNotIn('Phasing', validated.columns)
@@ -172,6 +173,7 @@ class PhasingLabelTest(unittest.TestCase):
             0.8,
             sex='XX',
             min_mutation_count=1,
+            min_nrpcc=0,
         )
 
         self.assertEqual(
@@ -198,6 +200,7 @@ class PhasingLabelTest(unittest.TestCase):
                 0.8,
                 sex='XX',
                 min_mutation_count=1,
+                min_nrpcc=0,
                 drop_unrecognized_phasing=True,
             )
 
