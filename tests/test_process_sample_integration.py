@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from importlib.metadata import version
 from pathlib import Path
 from unittest import mock
 
@@ -149,7 +150,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             self.assertFalse(diagnostics['analysis']['wgd']['WGD_Status'])
             self.assertEqual(diagnostics['execution']['scope'], 'gritic.process_sample')
             self.assertGreaterEqual(diagnostics['execution']['elapsed_seconds'], 0)
-            self.assertEqual(diagnostics['package_version'], '0.1.0')
+            self.assertEqual(diagnostics['package_version'], version('gritic'))
             self.assertNotIn('software', diagnostics)
             self.assertNotIn('version', diagnostics)
 
