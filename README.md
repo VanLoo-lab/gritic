@@ -303,7 +303,7 @@ Every run requires configured autosomal segments with a segment-width-weighted m
 
 ### Timing intervals
 
-Intervals default to highest posterior density (HPD, `hpd`); `equal-tailed` is also available. Interval widths specify probability mass.
+Intervals default to `equal-tailed`, with equal posterior probability in each tail. Choose `hpd` for the shortest contiguous credible interval. Interval widths specify probability mass.
 
 | Interval family | Options | Default width | Controls |
 | --- | --- | --- | --- |

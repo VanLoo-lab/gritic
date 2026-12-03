@@ -137,7 +137,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             self.assertEqual(diagnostics['settings']['random_seed'], 20260828)
             self.assertEqual(
                 diagnostics['settings']['intervals']['posterior_summary'],
-                {'width': 0.95, 'method': 'hpd'},
+                {'width': 0.95, 'method': 'equal-tailed'},
             )
             self.assertEqual(diagnostics['settings']['sample_preprocessing']['purity'], 0.8)
             self.assertEqual(diagnostics['settings']['sample_preprocessing']['min_nrpcc'], 5.0)

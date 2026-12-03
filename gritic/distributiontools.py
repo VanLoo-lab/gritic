@@ -7,13 +7,13 @@ from gritic import validation
 
 HPD = 'hpd'
 EQUAL_TAILED = 'equal-tailed'
-INTERVAL_METHODS = (HPD, EQUAL_TAILED)
+INTERVAL_METHODS = (EQUAL_TAILED, HPD)
 
 
 @dataclass(frozen=True)
 class IntervalSpec:
     width: float
-    method: str = HPD
+    method: str = EQUAL_TAILED
 
     def __post_init__(self):
         object.__setattr__(
@@ -76,8 +76,7 @@ def get_interval_bounds(samples, interval):
     if not np.isfinite(values).all():
         return np.nan, np.nan
 
-    # MUTIC imports the configuration but computes its continuous intervals
-    # directly, so load ArviZ only when sample intervals are requested.
+    # Load ArviZ only when intervals on posterior draws are requested.
     from arviz_stats.base import array_stats
 
     # ArviZ's nearest HDI requires prob < 1. At full probability both
@@ -89,6 +88,75 @@ def get_interval_bounds(samples, interval):
             values, prob=interval.width, axis=0, method='nearest',
         )
     return float(bounds[0]), float(bounds[1])
+
+
+def clonal_timing_quantiles(breakpoints, piece_masses, probabilities, *, side='left'):
+    """Invert a normalized piecewise-uniform clonal timing CDF on [0, 1].
+
+    The side chooses the end of a zero-density gap at a quantile boundary.
+    """
+    positive = piece_masses > 0.0
+    starts = breakpoints[:-1][positive]
+    ends = breakpoints[1:][positive]
+    masses = piece_masses[positive]
+    cumulative = np.cumsum(masses)
+    cumulative[-1] = 1.0
+    previous = np.concatenate(([0.0], cumulative[:-1]))
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    indices = np.searchsorted(cumulative, probabilities, side=side)
+    indices = np.minimum(indices, cumulative.size - 1)
+    mass_in_bin = np.clip(probabilities - previous[indices], 0.0, masses[indices])
+    quantiles = starts[indices] + (mass_in_bin / masses[indices]) * (ends[indices] - starts[indices])
+    return np.clip(quantiles, 0.0, 1.0)
+
+
+def clonal_timing_interval(breakpoints, piece_masses, interval):
+    """Find exact equal-tailed or shortest contiguous credible bounds.
+
+    Within each pair of breakpoints timing is uniform, with its normalized
+    probability given by piece_masses. No sampling is needed.
+    """
+    positive = piece_masses > 0.0
+    starts = breakpoints[:-1][positive]
+    ends = breakpoints[1:][positive]
+    if interval.width == 1.0:
+        return float(starts[0]), float(min(ends[-1], 1.0))
+    if interval.method == EQUAL_TAILED:
+        tail = (1.0 - interval.width) / 2.0
+        return clonal_timing_quantiles(
+            breakpoints, piece_masses, [tail, 1.0 - tail],
+        )
+
+    cumulative = np.cumsum(piece_masses[positive])
+    cumulative[-1] = 1.0
+    previous = np.concatenate(([0.0], cumulative[:-1]))
+
+    # Between density breakpoints, Q(p + width) - Q(p) is linear.
+    # Its minimum therefore has at least one endpoint at a breakpoint.
+    # Check both endpoint families; skip zero-density gaps at either end.
+    left_candidates = previous <= 1.0 - interval.width
+    right_candidates = cumulative >= interval.width
+    lows = np.concatenate((
+        starts[left_candidates],
+        clonal_timing_quantiles(
+            breakpoints, piece_masses,
+            cumulative[right_candidates] - interval.width, side='right',
+        ),
+    ))
+    highs = np.concatenate((
+        clonal_timing_quantiles(
+            breakpoints, piece_masses,
+            previous[left_candidates] + interval.width,
+        ),
+        ends[right_candidates],
+    ))
+    lengths = highs - lows
+    # Break numerical ties toward the earliest interval, as in GRITIC.
+    tied = np.flatnonzero(
+        lengths <= lengths.min() + 8 * np.finfo(np.float64).eps
+    )
+    best = tied[np.argmin(lows[tied])]
+    return float(lows[best]), float(min(highs[best], 1.0))
 
 
 #thanks to 

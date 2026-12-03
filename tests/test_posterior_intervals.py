@@ -35,11 +35,11 @@ class IntervalWidthValidationTest(unittest.TestCase):
 
 
 class IntervalConfigurationTest(unittest.TestCase):
-    def test_interval_spec_defaults_to_hpd_and_is_frozen(self):
+    def test_interval_spec_defaults_to_equal_tailed_and_is_frozen(self):
         spec = distributiontools.IntervalSpec(1)
 
         self.assertEqual(spec.width, 1.0)
-        self.assertEqual(spec.method, distributiontools.HPD)
+        self.assertEqual(spec.method, distributiontools.EQUAL_TAILED)
         with self.assertRaises(dataclasses.FrozenInstanceError):
             spec.width = 0.5
 
@@ -98,7 +98,7 @@ class EmpiricalIntervalBoundsTest(unittest.TestCase):
     def test_hpd_selects_the_shortest_contiguous_window(self):
         bounds = distributiontools.get_interval_bounds(
             [101.0, 1.0, 100.0, 0.0, 2.0],
-            distributiontools.IntervalSpec(0.5),
+            distributiontools.IntervalSpec(0.5, distributiontools.HPD),
         )
 
         # ArviZ's nearest HDI uses endpoints floor(n * width) indices apart.
@@ -108,7 +108,7 @@ class EmpiricalIntervalBoundsTest(unittest.TestCase):
     def test_hpd_tie_selects_the_lowest_sorted_window(self):
         bounds = distributiontools.get_interval_bounds(
             [3.0, 1.0, 0.0, 2.0],
-            distributiontools.IntervalSpec(0.5),
+            distributiontools.IntervalSpec(0.5, distributiontools.HPD),
         )
 
         self.assertEqual(bounds, (0.0, 2.0))
@@ -123,7 +123,7 @@ class EmpiricalIntervalBoundsTest(unittest.TestCase):
                 self.assertEqual(
                     distributiontools.get_interval_bounds(
                         values,
-                        distributiontools.IntervalSpec(width),
+                        distributiontools.IntervalSpec(width, distributiontools.HPD),
                     ),
                     expected,
                 )
@@ -131,7 +131,7 @@ class EmpiricalIntervalBoundsTest(unittest.TestCase):
     def test_duplicate_samples_can_form_zero_width_hpd(self):
         bounds = distributiontools.get_interval_bounds(
             [0.0, 4.0, 4.0, 4.0, 4.0, 10.0],
-            distributiontools.IntervalSpec(0.5),
+            distributiontools.IntervalSpec(0.5, distributiontools.HPD),
         )
 
         self.assertEqual(bounds, (4.0, 4.0))

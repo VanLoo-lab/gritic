@@ -425,9 +425,9 @@ def build_parser():
         choices=distributiontools.INTERVAL_METHODS,
         default=defaults.wgd_overlap.method,
         help=(
-            'Hidden WGD-candidate overlap; changing this can change WGD inference'
-            ' interval method; HPD is the shortest contiguous credible '
-            f'interval (default: {defaults.wgd_overlap.method}).'
+            f'Method for WGD candidate overlap intervals (default: {defaults.wgd_overlap.method}). '
+            'HPD selects the shortest contiguous credible interval.'
+            ' This choice can change WGD inference.'
         ),
     )
     inference_arguments.add_argument(
@@ -462,9 +462,8 @@ def build_parser():
         choices=distributiontools.INTERVAL_METHODS,
         default=defaults.route_gain.method,
         help=(
-            'Route-conditional gain-table and WGD-candidate display'
-            ' interval method; HPD is the shortest contiguous credible '
-            f'interval (default: {defaults.route_gain.method}).'
+            f'Method for route-conditional gain and displayed WGD candidate intervals (default: {defaults.route_gain.method}). '
+            'HPD selects the shortest contiguous credible interval.'
         ),
     )
     reported_interval_arguments.add_argument(
@@ -485,9 +484,8 @@ def build_parser():
         choices=distributiontools.INTERVAL_METHODS,
         default=defaults.sample_wgd.method,
         help=(
-            'Final sample-level WGD timing'
-            ' interval method; HPD is the shortest contiguous credible '
-            f'interval (default: {defaults.sample_wgd.method}).'
+            f'Method for the final sample-level WGD interval (default: {defaults.sample_wgd.method}). '
+            'HPD selects the shortest contiguous credible interval.'
         ),
     )
     reported_interval_arguments.add_argument(
@@ -508,9 +506,8 @@ def build_parser():
         choices=distributiontools.INTERVAL_METHODS,
         default=defaults.posterior_summary.method,
         help=(
-            'Route-marginalized posterior summary'
-            ' interval method; HPD is the shortest contiguous credible '
-            f'interval (default: {defaults.posterior_summary.method}).'
+            f'Method for route-marginalized posterior summary intervals (default: {defaults.posterior_summary.method}). '
+            'HPD selects the shortest contiguous credible interval.'
         ),
     )
 
