@@ -1,8 +1,13 @@
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
+from fractions import Fraction
+from itertools import accumulate
+from operator import index as integer_index
 
 import numpy as np
 
 from gritic import validation
+from gritic.timingio import ROUTE_PARTICLE_TIMING_TOLERANCE
 
 
 HPD = 'hpd'
@@ -90,73 +95,90 @@ def get_interval_bounds(samples, interval):
     return float(bounds[0]), float(bounds[1])
 
 
-def clonal_timing_quantiles(breakpoints, piece_masses, probabilities, *, side='left'):
+def binary64_units(values):
+    """Express dyadic values as integers on a common power-of-two scale."""
+    ratios = [value.as_integer_ratio() for value in values]
+    bits = max(denominator.bit_length() for _, denominator in ratios)
+    units = [numerator << (bits - denominator.bit_length()) for numerator, denominator in ratios]
+    return units, 1 << (bits - 1)
+
+
+def clonal_timing_quantiles(
+    breakpoints, piece_masses, probabilities, *, side='left', mass_scale=None,
+):
     """Invert a normalized piecewise-uniform clonal timing CDF on [0, 1].
 
     The side chooses the end of a zero-density gap at a quantile boundary.
+    Fractional probabilities can identify a tail between adjacent floats.
+    With a positive integer mass_scale, piece_masses are nonnegative integer
+    numerators over that common denominator and are inverted exactly.
+    Total mass must be within 1e-12 of one. The supplied masses are used
+    directly so that representable boundaries on either side of a gap survive.
     """
-    positive = piece_masses > 0.0
+    breakpoints = np.asarray(breakpoints, dtype=np.float64)
+    if side not in ('left', 'right'):
+        raise ValueError("side must be 'left' or 'right'")
+    if (breakpoints.ndim != 1 or breakpoints.size < 2 or not np.isfinite(breakpoints).all()
+            or not np.all(breakpoints[1:] > breakpoints[:-1])):
+        raise ValueError('breakpoints must be a finite, strictly increasing vector')
+    if breakpoints[0] < -ROUTE_PARTICLE_TIMING_TOLERANCE or breakpoints[-1] > 1 + ROUTE_PARTICLE_TIMING_TOLERANCE:
+        raise ValueError('clonal breakpoints must lie in [0, 1] within timing tolerance')
+    piece_masses = np.asarray(piece_masses, dtype=np.float64 if mass_scale is None else object)
+    if piece_masses.shape != (breakpoints.size - 1,):
+        raise ValueError('expected one mass per piece between consecutive breakpoints')
+    if mass_scale is None:
+        if not np.isfinite(piece_masses).all():
+            raise ValueError('piece masses must be finite')
+    else:
+        mass_scale = validation.validate_integer(mass_scale, 'mass_scale', minimum=1)
+        # Convert fixed-width NumPy integers to Python integers before adding.
+        try:
+            piece_masses = np.fromiter(map(integer_index, piece_masses), dtype=object)
+        except TypeError as error:
+            raise ValueError('scaled piece masses must be integer numerators') from error
+    if (piece_masses < 0).any():
+        raise ValueError('piece masses must be nonnegative')
+    positive = piece_masses > 0
+    if not positive.any():
+        raise ValueError('at least one piece must have positive mass')
     starts = breakpoints[:-1][positive]
     ends = breakpoints[1:][positive]
-    masses = piece_masses[positive]
-    cumulative = np.cumsum(masses)
-    cumulative[-1] = 1.0
-    previous = np.concatenate(([0.0], cumulative[:-1]))
-    probabilities = np.asarray(probabilities, dtype=np.float64)
-    indices = np.searchsorted(cumulative, probabilities, side=side)
-    indices = np.minimum(indices, cumulative.size - 1)
-    mass_in_bin = np.clip(probabilities - previous[indices], 0.0, masses[indices])
-    quantiles = starts[indices] + (mass_in_bin / masses[indices]) * (ends[indices] - starts[indices])
-    return np.clip(quantiles, 0.0, 1.0)
-
-
-def clonal_timing_interval(breakpoints, piece_masses, interval):
-    """Find exact equal-tailed or shortest contiguous credible bounds.
-
-    Within each pair of breakpoints timing is uniform, with its normalized
-    probability given by piece_masses. No sampling is needed.
-    """
-    positive = piece_masses > 0.0
-    starts = breakpoints[:-1][positive]
-    ends = breakpoints[1:][positive]
-    if interval.width == 1.0:
-        return float(starts[0]), float(min(ends[-1], 1.0))
-    if interval.method == EQUAL_TAILED:
-        tail = (1.0 - interval.width) / 2.0
-        return clonal_timing_quantiles(
-            breakpoints, piece_masses, [tail, 1.0 - tail],
-        )
-
-    cumulative = np.cumsum(piece_masses[positive])
-    cumulative[-1] = 1.0
-    previous = np.concatenate(([0.0], cumulative[:-1]))
-
-    # Between density breakpoints, Q(p + width) - Q(p) is linear.
-    # Its minimum therefore has at least one endpoint at a breakpoint.
-    # Check both endpoint families; skip zero-density gaps at either end.
-    left_candidates = previous <= 1.0 - interval.width
-    right_candidates = cumulative >= interval.width
-    lows = np.concatenate((
-        starts[left_candidates],
-        clonal_timing_quantiles(
-            breakpoints, piece_masses,
-            cumulative[right_candidates] - interval.width, side='right',
-        ),
-    ))
-    highs = np.concatenate((
-        clonal_timing_quantiles(
-            breakpoints, piece_masses,
-            previous[left_candidates] + interval.width,
-        ),
-        ends[right_candidates],
-    ))
-    lengths = highs - lows
-    # Break numerical ties toward the earliest interval, as in GRITIC.
-    tied = np.flatnonzero(
-        lengths <= lengths.min() + 8 * np.finfo(np.float64).eps
-    )
-    best = tied[np.argmin(lows[tied])]
-    return float(lows[best]), float(min(highs[best], 1.0))
+    units = piece_masses[positive]
+    if mass_scale is None:
+        units, mass_scale = binary64_units(units)
+    cumulative_units = list(accumulate(units))
+    if abs(cumulative_units[-1] - mass_scale) * 10**12 > mass_scale:
+        raise ValueError('piece masses must be normalized to one within 1e-12')
+    targets = np.asarray(probabilities)
+    quantiles = np.empty(targets.shape)
+    for i, target in enumerate(targets.flat):
+        if target <= 0:
+            quantiles.flat[i] = starts[0]
+            continue
+        if target >= 1:
+            quantiles.flat[i] = ends[-1]
+            continue
+        if np.isnan(float(target)):
+            quantiles.flat[i] = np.nan
+            continue
+        numerator, denominator = target.as_integer_ratio()
+        target_units, remainder = divmod(numerator * mass_scale, denominator)
+        search = bisect_right if remainder or side == 'right' else bisect_left
+        index = search(cumulative_units, target_units)
+        if index == len(units):
+            quantiles.flat[i] = ends[-1]
+        elif remainder == 0 and target_units == cumulative_units[index]:
+            quantiles.flat[i] = ends[index]
+        else:
+            previous = cumulative_units[index] - units[index]
+            fraction = Fraction(
+                numerator * mass_scale - previous * denominator,
+                units[index] * denominator,
+            )
+            # Interpolate only the two selected breakpoints and round once.
+            start, end = Fraction(starts[index]), Fraction(ends[index])
+            quantiles.flat[i] = start + fraction * (end - start)
+    return np.clip(quantiles, 0.0, 1.0)[()]
 
 
 #thanks to 

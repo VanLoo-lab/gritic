@@ -1,9 +1,79 @@
 import dataclasses
+from fractions import Fraction
 import unittest
 
 import numpy as np
 
 from gritic import distributiontools
+
+
+class ClonalTimingQuantileTest(unittest.TestCase):
+    def test_rejects_invalid_distributions_before_inverting(self):
+        for edges, masses, scale in (
+            ([0, .2, .6, 1], [2, 0, 2], None),
+            ([0, .5, 1], [-1, 2], None), ([0, .5, 1], [np.nan, 1], None),
+            ([0, 1], [np.inf], None), ([0, 1], [0], None),
+            ([0, .5, 1], [1], None), ([0, 1], [[1]], 1),
+            ([0, 1], [.5], 1), ([0, 1], [2], 1), ([0, 1], [-1], 1),
+            ([0, 1, .5], [.5, .5], None), ([0, 0, 1], [0, 1], None),
+            ([np.nan, 1], [1], None), ([0, 1.01], [1], None),
+        ):
+            with self.subTest(edges=edges, masses=masses, scale=scale), self.assertRaises(ValueError):
+                distributiontools.clonal_timing_quantiles(edges, masses, .5, mass_scale=scale)
+
+    def test_accepts_roundoff_without_rescaling_positive_pieces(self):
+        edges = [0, .25, .75, 1 + 5e-13]
+        for masses, scale in (([.5, 0., .5 + 5e-13], None), ([10**12, 0, 10**12 + 1], 2 * 10**12)):
+            with self.subTest(scale=scale):
+                actual = distributiontools.clonal_timing_quantiles(edges, masses, [.5, 1.], mass_scale=scale)
+                np.testing.assert_array_equal(actual, [.25, 1.])
+
+    def test_small_positive_pieces_accumulate_through_the_median(self):
+        edges = np.arange(19) / 18
+        masses = [.5 - 2.**-53, *([2.**-56] * 16), .5 - 2.**-53]
+        self.assertEqual(distributiontools.clonal_timing_quantiles(edges, masses, .5), .5)
+
+    def test_quantile_side_and_endpoints_use_the_positive_support(self):
+        edges = [0, .125, .25, .5, .75, .875, 1.]
+        masses = [0, .5, 0, .5, 2.**-100, 0]
+        for side, boundary in [('left', .25), ('right', .5)]:
+            with self.subTest(side=side):
+                actual = distributiontools.clonal_timing_quantiles(edges, masses, [0, .5, 1], side=side)
+                np.testing.assert_array_equal(actual, [.125, boundary, .875])
+
+    def test_exact_query_either_side_of_a_gap_can_round_to_the_same_float(self):
+        half = Fraction(1, 2)
+        delta = Fraction(1, 2**60)
+        actual = distributiontools.clonal_timing_quantiles(
+            [0., .25, .75, 1.], [.5, 0., .5], [half - delta, half + delta],
+        )
+        np.testing.assert_array_equal(actual, [.25, .75])
+
+    def test_integer_mass_units_preserve_underflowing_tails_and_gap_sides(self):
+        scale = 1 << 1100
+        edges = [0., .0625, .125, .25, .375, .5, .625, .75, .875, 1.]
+        masses = [0, 1, 0, scale // 2 - 1, 0, scale // 2 - 1, 0, 1, 0]
+        tail = Fraction(1, 2 * scale)
+        for side, boundary in [('left', .375), ('right', .5)]:
+            with self.subTest(side=side):
+                actual = distributiontools.clonal_timing_quantiles(
+                    edges, masses, [0, tail, .5, 1 - tail, 1],
+                    side=side, mass_scale=scale,
+                )
+                np.testing.assert_array_equal(actual, [.0625, .09375, boundary, .8125, .875])
+
+    def test_numpy_integer_mass_units_can_accumulate_beyond_the_dtype(self):
+        actual = distributiontools.clonal_timing_quantiles(
+            [0., .25, 1.], np.array([2**62, 2**62], dtype=np.int64),
+            .75, mass_scale=2**63,
+        )
+        self.assertEqual(actual, .625)
+
+    def test_interpolation_rounds_only_the_reported_coordinate(self):
+        # The exact midpoint of these binary64 breakpoints rounds upward.
+        expected = float((Fraction(.01) + Fraction(.05)) / 2)
+        actual = distributiontools.clonal_timing_quantiles([.01, .05], [1.], .5)
+        self.assertEqual(actual, expected)
 
 
 class IntervalWidthValidationTest(unittest.TestCase):
