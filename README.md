@@ -11,6 +11,7 @@ The method is described in [Baker et al. (2024), *The History of Chromosomal Ins
 ## Table of contents
 
 - [Installation](#installation)
+- [Release notes](docs/release-notes.md)
 - [Quick start](#quick-start)
 - [Input tables](#input-tables)
   - [Mutation table](#mutation-table)
