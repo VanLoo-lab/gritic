@@ -1,9 +1,10 @@
 [build-system]
-requires = ["setuptools>=77.0.3"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.32"]
+build-backend = "hatchling.build"
 
 [project]
 name = "gritic"
+import-names = ["gritic"]
 version = "0.1.3"
 description = "A module to time complex copy number gains in cancer genomes"
 readme = "README.md"
@@ -37,9 +38,13 @@ Source = "https://github.com/VanLoo-lab/gritic"
 [project.scripts]
 gritic = "gritic.cli:main"
 
-[tool.setuptools]
-packages = ["gritic", "gritic.route_catalogue"]
-include-package-data = false
+[tool.hatch.build]
+include = [
+    "/gritic/*.py",
+    "/gritic/route_catalogue/*.py",
+    "/gritic/route_catalogue/data/*.json.gz",
+    "/tests/test*.py",
+]
 
-[tool.setuptools.package-data]
-"gritic.route_catalogue" = ["data/*.json.gz"]
+[tool.hatch.build.targets.wheel]
+exclude = ["/tests"]
