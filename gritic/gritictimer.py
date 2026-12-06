@@ -1781,26 +1781,25 @@ def add_wgd_info_to_route_table(route_table,wgd_info,wgd_status:bool):
     return route_table
 
 
+def _read_timing_table(table_path, columns):
+    return dataloader.read_tsv(
+        table_path,
+        text_columns=('Sample_ID', 'Segment_ID', 'Sample', 'Segment', 'Chromosome', 'Route'),
+        columns=columns,
+    )
+
+
 def _append_table(table, table_path, columns, column_dtypes=None):
     table = table[columns]
-    if os.path.exists(table_path):
-        string_converters = {
-            column: str
-            for column in (
-                'Sample_ID', 'Segment_ID', 'Sample', 'Segment',
-                'Chromosome', 'Route',
-            )
-            if column in columns
-        }
-        previous_table = pd.read_csv(
-            table_path,
-            sep='\t',
-            converters=string_converters,
-        )
-        table = pd.concat([previous_table, table], ignore_index=True)
     if column_dtypes is not None:
         table = table.astype(column_dtypes)
-    _write_tsv(table, table_path)
+    with open(table_path, 'a+b') as output:
+        write_header = output.tell() == 0
+        if not write_header and not table.empty:
+            output.seek(-1, os.SEEK_END)
+            if output.read(1) not in (b'\n', b'\r'):
+                output.write(b'\n')
+        table.to_csv(output, sep='\t', index=False, header=write_header)
 
 
 def _write_tsv(table, table_path):
@@ -2519,46 +2518,42 @@ def _prepare_group_output_tables(sample, mutation_table):
                 'Every count-group likelihood row must sum to one'
             )
 
+    count_group_table = count_group_table.sort_values(
+        'Count_Group_ID', kind='stable', ignore_index=True
+    )
+    phase_group_table = phase_group_table.sort_values(
+        'Phase_Group_ID', kind='stable', ignore_index=True
+    )
+    likelihood_context_table = likelihood_context_table.sort_values(
+        'Likelihood_Context_ID', kind='stable', ignore_index=True
+    )
+    count_group_likelihood_table = count_group_likelihood_table.sort_values(
+        ['Likelihood_Context_ID', 'Count_Group_ID'],
+        kind='stable',
+        ignore_index=True,
+    )
     segment_order = {
         segment_id: index
         for index, segment_id in enumerate(
             dict.fromkeys(mutation_table['Segment_ID'].tolist())
         )
     }
-    count_group_table.sort_values(
-        'Count_Group_ID', kind='stable', inplace=True
-    )
-    phase_group_table.sort_values(
-        'Phase_Group_ID', kind='stable', inplace=True
-    )
-    likelihood_context_table.sort_values(
-        'Likelihood_Context_ID', kind='stable', inplace=True
-    )
-    count_group_likelihood_table.sort_values(
-        ['Likelihood_Context_ID', 'Count_Group_ID'],
-        kind='stable',
-        inplace=True,
-    )
-    for table, id_column in (
-        (segment_context_table, 'Likelihood_Context_ID'),
-        (segment_group_table, 'Phase_Group_ID'),
-    ):
-        table['_Segment_Order'] = table['Segment_ID'].map(segment_order)
-        table.sort_values(
-            ['_Segment_Order', id_column],
-            kind='stable',
-            inplace=True,
+
+    def sort_segment_table(table, id_column):
+        return (
+            table.assign(_Segment_Order=table['Segment_ID'].map(segment_order))
+            .sort_values(
+                ['_Segment_Order', id_column], kind='stable', ignore_index=True
+            )
+            .drop(columns='_Segment_Order')
         )
-        table.drop(columns='_Segment_Order', inplace=True)
-    for table in (
-        count_group_table,
-        phase_group_table,
-        likelihood_context_table,
-        segment_context_table,
-        count_group_likelihood_table,
-        segment_group_table,
-    ):
-        table.reset_index(drop=True, inplace=True)
+
+    segment_context_table = sort_segment_table(
+        segment_context_table, 'Likelihood_Context_ID'
+    )
+    segment_group_table = sort_segment_table(
+        segment_group_table, 'Phase_Group_ID'
+    )
 
     repeated_columns = [
         column
@@ -3624,7 +3619,7 @@ def process_sample(
         return
     route_table_path = output_dir / f'{sample.sample_id}_route_table.tsv'
     route_table = (
-        pd.read_csv(route_table_path, sep='\t')
+        _read_timing_table(route_table_path, ROUTE_TABLE_COLUMNS)
         if route_table_path.is_file() else pd.DataFrame()
     )
     calling_info_path = output_dir / f'{sample.sample_id}_wgd_calling_info.json'

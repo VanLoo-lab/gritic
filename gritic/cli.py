@@ -4,8 +4,6 @@ import logging
 import sys
 from contextlib import contextmanager
 
-import pandas as pd
-
 from gritic import dataloader, gritictimer, distributiontools, sampletools, validation
 from gritic.outcomes import EXIT_INELIGIBLE, IneligibleSampleError
 
@@ -89,13 +87,7 @@ def build_interval_config(args):
 
 
 def load_subclone_table(subclone_table_path):
-    return pd.read_csv(
-        subclone_table_path,
-        sep='\t',
-        dtype={
-            'Cluster': str,
-        },
-    )
+    return dataloader.read_tsv(subclone_table_path, text_columns=('Cluster',))
 
 
 def build_parser():

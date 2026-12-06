@@ -137,6 +137,16 @@ class NormalizedOutputContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'canonical phasing order'):
             gritictimer._prepare_group_output_tables(sample, mutation_table)
 
+    def test_group_output_order_is_independent_of_input_row_order(self):
+        sample, mutation_table, tables = self.make_sample()
+        expected = gritictimer._prepare_group_output_tables(sample, mutation_table)
+        for name, table in tables.items():
+            tables[name] = table.iloc[::-1].reset_index(drop=True)
+
+        actual = gritictimer._prepare_group_output_tables(sample, mutation_table)
+        for reference, result in zip(expected, actual, strict=True):
+            pd.testing.assert_frame_equal(reference, result, check_exact=True)
+
     def test_segment_group_fanout_must_match_mutations(self):
         sample, mutation_table, tables = self.make_sample()
         tables['segment_group'].loc[0, 'N_Mutations'] = 2
@@ -153,7 +163,7 @@ class NormalizedOutputContractTest(unittest.TestCase):
 
     def test_sparse_likelihood_keys_must_exactly_cover_segment_usage(self):
         sample, mutation_table, tables = self.make_sample()
-        tables['count_group_likelihood'].drop(index=1, inplace=True)
+        tables['count_group_likelihood'] = tables['count_group_likelihood'].drop(index=1)
 
         with self.assertRaisesRegex(ValueError, 'exactly cover observed'):
             gritictimer._prepare_group_output_tables(sample, mutation_table)

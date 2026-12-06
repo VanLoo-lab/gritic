@@ -381,6 +381,42 @@ class RouteClassifierOutputTest(unittest.TestCase):
 
 
 class TimerHelperTest(unittest.TestCase):
+    def test_aggregate_writers_append_one_segment_without_rewriting_rows(self):
+        writers = [
+            (gritictimer.write_route_table, gritictimer.ROUTE_TABLE_COLUMNS,
+             'Sample_ID', 'Segment_ID', 'Probability'),
+            (gritictimer.write_gain_timing_table,
+             gritictimer.GAIN_TIMING_TABLE_COLUMNS, 'Sample', 'Segment', 'Timing'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for writer, columns, sample, segment, value in writers:
+                path = Path(directory) / f'{writer.__name__}.tsv'
+                first = {
+                    sample: '001', segment: '0002', 'Route': 'NA',
+                    value: 0.12345678901234568,
+                }
+                second = {
+                    sample: '001', segment: '0003', 'Route': 'NULL', value: 0.5,
+                }
+                if 'Node' in columns:
+                    first['Node'] = 0
+                    second['Node'] = 2
+                writer(pd.DataFrame([first], columns=columns), path)
+                header, first_row = path.read_bytes().splitlines()
+                self.assertEqual(header, '\t'.join(columns).encode())
+                self.assertIn(b'0.12345678901234568', first_row)
+
+                # Preserve existing quoting even if the file lacks a final newline.
+                prefix = header + b'\n' + first_row.replace(b'\tNA\t', b'\t"NA"\t')
+                path.write_bytes(prefix)
+                writer(pd.DataFrame([second], columns=columns), path)
+                expected_row = '\t'.join(
+                    str(second.get(column, '')) for column in columns
+                ).encode()
+                self.assertEqual(
+                    path.read_bytes(), prefix + b'\n' + expected_row + b'\n'
+                )
+
     def test_classifier_output_byte_estimate_uses_all_retained_arrays(self):
         tree = SimpleNamespace(
             major_cn=3,

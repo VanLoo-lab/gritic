@@ -842,6 +842,32 @@ def drop_unmatched_segment_id_mutations(copy_number_table, mutation_table):
     return mutation_table.loc[matched_mutations].copy()
 
 
+# pandas' standard TSV missing-value spellings apply to inferred columns.
+# Identifiers and exact numeric input text must reach their validators verbatim.
+_TSV_MISSING_VALUES = (
+    '', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan',
+    '1.#IND', '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None',
+    'n/a', 'nan', 'null',
+)
+
+
+def read_tsv(path, *, text_columns, columns=None, usecols=None):
+    """Read literal text columns and infer values and missingness in the rest."""
+    if columns is None:
+        columns = pd.read_csv(path, sep='\t', nrows=0).columns
+    return pd.read_csv(
+        path,
+        sep='\t',
+        dtype={column: str for column in text_columns},
+        keep_default_na=False,
+        na_values={
+            column: _TSV_MISSING_VALUES for column in columns
+            if column not in text_columns
+        },
+        usecols=usecols,
+    )
+
+
 def load_input_tables(
     copy_number_path,
     mutation_table_path,
@@ -851,42 +877,13 @@ def load_input_tables(
     Pass the returned tables to ``Sample`` or ``prepare_sample_inputs`` for
     joint normalization, validation, filtering, and segment assignment.
     """
-    copy_number_header = pd.read_csv(copy_number_path, sep='\t', nrows=0)
-    mutation_header = pd.read_csv(mutation_table_path, sep='\t', nrows=0)
-
-    copy_number_dtypes = {'Chromosome': str}
-    mutation_dtypes = {'Chromosome': str}
-    copy_number_converters = {}
-    mutation_converters = {}
-    if 'Segment_ID' in copy_number_header.columns:
-        copy_number_converters['Segment_ID'] = str
-    if 'Segment_ID' in mutation_header.columns:
-        mutation_converters['Segment_ID'] = str
-    for column in (
-        'Segment_Start',
-        'Segment_End',
-        'Major_CN',
-        'Minor_CN',
-    ):
-        copy_number_converters[column] = str
-    if 'Position' in mutation_header.columns:
-        mutation_converters['Position'] = str
-    if 'Mutation_ID' in mutation_header.columns:
-        mutation_converters['Mutation_ID'] = str
-    for column in ('Tumor_Ref_Count', 'Tumor_Alt_Count'):
-        mutation_converters[column] = str
-
-    copy_number_table = pd.read_csv(
+    copy_number_table = read_tsv(
         copy_number_path,
-        sep='\t',
-        dtype=copy_number_dtypes,
-        converters=copy_number_converters,
+        text_columns=(*COPY_NUMBER_REQUIRED_COLUMNS, 'Segment_ID'),
     )
-    mutation_table = pd.read_csv(
+    mutation_table = read_tsv(
         mutation_table_path,
-        sep='\t',
-        dtype=mutation_dtypes,
-        converters=mutation_converters,
+        text_columns=(*MUTATION_REQUIRED_COLUMNS, 'Segment_ID', 'Position', 'Mutation_ID'),
         usecols=lambda column: (
             column not in MUTATION_COPY_NUMBER_ANNOTATION_COLUMNS
         ),

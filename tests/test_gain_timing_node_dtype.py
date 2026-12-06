@@ -34,7 +34,7 @@ class GainTimingNodeDtypeTest(unittest.TestCase):
             {
                 'Sample': ['001', '001'],
                 'Segment': ['0002', '0002'],
-                'Route': ['route', 'route'],
+                'Route': ['NA', 'NULL'],
                 'Node': [0, 2],
                 'Node_Phasing': ['Major', 'Major'],
                 'Timing': [0.1, 0.9],
@@ -61,6 +61,7 @@ class GainTimingNodeDtypeTest(unittest.TestCase):
                 table_path,
                 sep='\t',
                 dtype={'Sample': str, 'Segment': str},
+                keep_default_na=False,
             )
             node_column = [
                 line.split('\t')[3]
@@ -71,6 +72,7 @@ class GainTimingNodeDtypeTest(unittest.TestCase):
         self.assertEqual(written_table.columns.tolist(), GAIN_TIMING_TABLE_COLUMNS)
         self.assertEqual(written_table['Sample'].tolist(), ['001', '001'])
         self.assertEqual(written_table['Segment'].tolist(), ['0002', '0002'])
+        self.assertEqual(written_table['Route'].tolist(), ['NA', 'NULL'])
         self.assertTrue(pd.api.types.is_integer_dtype(written_table['Node']))
         self.assertEqual(written_table['Node'].tolist(), [0, 2])
 

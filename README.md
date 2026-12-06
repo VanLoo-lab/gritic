@@ -58,7 +58,9 @@ The method is described in [Baker et al. (2024), *The History of Chromosomal Ins
 
 ## Installation
 
-Python 3.12 or newer is required. Activate your existing virtual environment and install from this repository checkout:
+GRITIC requires Python 3.13 or newer and follows [SPEC 0](https://scientific-python.org/specs/spec-0000/) for minimum Python and core scientific package versions.
+
+Activate your existing virtual environment and install from this repository checkout:
 
 ```bash
 python -m pip install .

@@ -359,11 +359,11 @@ class NumericTableValidationTest(DataloaderFixtures, unittest.TestCase):
             str(maximum + 1),
             None,
             '-1',
-        ])
+        ], dtype=object)
         with self.assertRaisesRegex(
             ValueError,
             'invalid value\\(s\\): -1, 1.5, nan, Infinity, '
-            f'{maximum + 1}$',
+            f'{maximum + 1}, None$',
         ):
             dataloader.parse_positions(positions)
 
@@ -988,6 +988,8 @@ class DataloaderIOAndPloidyTest(DataloaderFixtures, unittest.TestCase):
             'Tumor_Alt_Count': ['3'],
             'Mutation_ID': ['NULL'],
             'Segment_ID': ['NA'],
+            'Phasing': ['NULL'],
+            'Context': ['NA'],
         })
         with tempfile.TemporaryDirectory() as directory:
             paths = self.write_tables(directory, copy_number, mutations)
@@ -1001,6 +1003,8 @@ class DataloaderIOAndPloidyTest(DataloaderFixtures, unittest.TestCase):
 
         self.assertEqual(loaded_cn['Segment_ID'].tolist(), ['NA'])
         self.assertEqual(loaded_mutations['Mutation_ID'].tolist(), ['NULL'])
+        self.assertTrue(pd.isna(loaded_mutations.loc[0, 'Phasing']))
+        self.assertTrue(pd.isna(loaded_mutations.loc[0, 'Context']))
         self.assertEqual(loaded_mutations['Position'].tolist(), [str(start + 1)])
         self.assertEqual(prepared.mutation_table['Position'].tolist(), [start + 1])
         self.assertEqual(

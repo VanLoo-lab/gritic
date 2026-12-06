@@ -58,20 +58,19 @@ has no separate schema or identity version fields.
 `catalogue_metadata()` describes coverage, hash construction, and node order.
 There are no alternate hash conventions or compatibility tables in the runtime.
 
-Generate data from the suite root using the existing environment. Install the
-catalogue build requirement first: route identifiers depend on NetworkX's graph
-hashing implementation, so catalogue generation uses NetworkX 3.6.1. This build
-pin does not change GRITIC's runtime dependency range or add version fields to
-the catalogue.
+The catalogue generator uses GRITIC's NetworkX dependency, declared in
+[`pyproject.toml`](../pyproject.toml). NetworkX 3.5, 3.6, 3.6.1, and 3.7 each
+reproduced the committed catalogue byte for byte. To install the local checkout
+and verify the catalogue, run these commands from the suite root.
 
 ```bash
-.venv/bin/python -m pip install -r gritic/tools/requirements-catalogue.txt
-.venv/bin/python gritic/tools/build_route_catalogue.py
+.venv/bin/python -m pip install -e ./gritic
 .venv/bin/python gritic/tools/build_route_catalogue.py --check
 .venv/bin/python -m pytest gritic/tests/test_route_catalogue_data.py
 ```
 
-The generator writes a deterministic compressed JSON resource. It checks
+To regenerate the data, run the generator without `--check`. It writes a
+deterministic compressed JSON resource and checks
 structural validity, full and shortened ID uniqueness within each state,
 and reciprocal mirror mappings. Tests compare every supported state and
 restriction against the reference enumerator, including node IDs, edges,

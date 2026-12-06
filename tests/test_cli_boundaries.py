@@ -292,17 +292,17 @@ class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
 
     def test_subclone_loader_preserves_cluster_text(self):
         table = pd.DataFrame({
-            'Cluster': ['001', 'A'],
-            'Subclone_CCF': [0.5, 0.25],
-            'Subclone_Fraction': [0.2, 0.1],
+            'Cluster': ['001', 'NA', 'NULL'],
+            'Subclone_CCF': [0.5, 0.25, 0.1],
+            'Subclone_Fraction': [0.2, 0.1, 0.05],
         })
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'subclones.tsv'
             table.to_csv(path, sep='\t', index=False)
             loaded = cli.load_subclone_table(path)
 
-        self.assertEqual(loaded['Cluster'].tolist(), ['001', 'A'])
-        self.assertEqual(loaded['Subclone_CCF'].tolist(), [0.5, 0.25])
+        self.assertEqual(loaded['Cluster'].tolist(), ['001', 'NA', 'NULL'])
+        self.assertEqual(loaded['Subclone_CCF'].tolist(), [0.5, 0.25, 0.1])
 
 
 class CliProgressLoggingTest(unittest.TestCase):
