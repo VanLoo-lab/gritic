@@ -1,3 +1,4 @@
+import io
 import tempfile
 import unittest
 import warnings
@@ -242,32 +243,33 @@ class ScalarAndChromosomeValidationTest(DataloaderFixtures, unittest.TestCase):
             dataloader.get_allowed_chromosome_labels(2, None)
 
     def test_invalid_chromosomes_raise_or_are_dropped_with_one_warning(self):
-        table = pd.DataFrame({'Chromosome': ['chr1', '3', 'Y', '3']})
-        with self.assertRaisesRegex(
-            ValueError,
-            r'numbered autosomes 1 through 2 or X for sex XX.*3, Y',
+        for labels, description, dropped in (
+            (['3', 'Y', '3'], "'3', 'Y'", '3 mutation table rows'),
+            ([''], "''", '1 mutation table row'),
+            (['NA', ''], "'', 'NA'", '2 mutation table rows'),
         ):
-            dataloader.validate_or_drop_chromosome_rows(
-                table,
-                2,
-                'XX',
-                table_name='Mutation table',
-            )
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always')
-            result = dataloader.validate_or_drop_chromosome_rows(
-                table,
-                2,
-                'XX',
-                table_name='Mutation table',
-                drop_unmatched_chromosomes=True,
-            )
-
-        self.assertEqual(result['Chromosome'].tolist(), ['1'])
-        self.assertEqual(len(caught), 1)
-        self.assertRegex(str(caught[0].message), r'Dropping 3 mutation table rows')
-        self.assertIn('3, Y', str(caught[0].message))
+            with self.subTest(labels=labels):
+                table = pd.DataFrame({'Chromosome': ['chr1', *labels]})
+                with self.assertRaises(ValueError) as error:
+                    dataloader.validate_or_drop_chromosome_rows(
+                        table, 2, 'XX', table_name='Mutation table',
+                    )
+                self.assertEqual(
+                    str(error.exception),
+                    'Mutation table Chromosome values must be numbered autosomes '
+                    f'1 through 2 or X for sex XX; unmatched value(s): {description}',
+                )
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    result = dataloader.validate_or_drop_chromosome_rows(
+                        table, 2, 'XX', table_name='Mutation table',
+                        drop_unmatched_chromosomes=True,
+                    )
+                self.assertEqual(result['Chromosome'].tolist(), ['1'])
+                self.assertEqual(
+                    [str(item.message) for item in caught],
+                    [f'Dropping {dropped} with unmatched Chromosome value(s): {description}.'],
+                )
 
     def test_chromosome_drop_can_be_silent(self):
         with warnings.catch_warnings(record=True) as caught:
@@ -907,6 +909,30 @@ class SubcloneValidationTest(unittest.TestCase):
 
 
 class DataloaderIOAndPloidyTest(DataloaderFixtures, unittest.TestCase):
+    def test_header_reader_read_none_replays_the_remaining_table(self):
+        text = 'ID\n' + '1\n' * 200_000
+        for source in (io.StringIO(text), io.BytesIO(text.encode())):
+            with self.subTest(source=type(source).__name__):
+                data = source.getvalue()
+                reader = dataloader._TableHeaderReader(source)
+                reader.columns()
+                self.assertEqual(reader.read(3), data[:3])
+                self.assertEqual(reader.read(None), data[3:])
+                self.assertEqual(reader.read(None), data[:0])
+
+    def test_stream_header_replay_preserves_rows_and_annotation_missing_values(self):
+        class ReadOnlyStream:
+            def __init__(self, source):
+                self.read = source.read
+
+        labels = ['001', 'NA', 'NULL'] * 20000
+        text = 'Mutation_ID\tOther\n' + ''.join(label + '\tNA\n' for label in labels)
+        for source in (io.StringIO(text), io.BytesIO(text.encode())):
+            with self.subTest(source=type(source).__name__):
+                table = dataloader.read_tsv(ReadOnlyStream(source), text_columns=('Mutation_ID',))
+                self.assertEqual(table['Mutation_ID'].tolist(), labels)
+                self.assertTrue(table['Other'].isna().all())
+
     def write_tables(self, directory, copy_number, mutations):
         copy_path = Path(directory) / 'copy-number.tsv'
         mutation_path = Path(directory) / 'mutations.tsv'

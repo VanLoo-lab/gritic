@@ -206,7 +206,7 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
             return_value=classifier,
         ) as route_classifier, mock.patch.object(
             gritictimer,
-            '_initialize_table',
+            '_open_segment_table',
         ), mock.patch.object(
             gritictimer,
             'fit_route_classifiers',

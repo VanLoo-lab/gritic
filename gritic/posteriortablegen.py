@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from gritic import timingio, validation
+from gritic import tableio, timingio, validation
 from gritic.distributiontools import DEFAULT_TIMING_INTERVALS, get_interval_bounds
 from gritic.tableschemas import (
     GAIN_DRAW_COLUMNS,
@@ -170,7 +170,7 @@ def add_penalized_probability(route_table):
 
 def _read_table(path, table_name):
     try:
-        table = pd.read_csv(
+        table = tableio.read_csv(
             path,
             sep='\t',
             dtype={

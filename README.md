@@ -54,6 +54,7 @@ The method is described in [Baker et al. (2024), *The History of Chromosomal Ins
   - [Running GRITIC](#running-gritic)
   - [Input handling](#input-handling)
   - [Timing intervals and WGD inference](#timing-intervals-and-wgd-inference)
+  - [Writing route and gain timing tables](#writing-route-and-gain-timing-tables)
   - [Reading timing archives](#reading-timing-archives)
 
 ## Installation
@@ -87,6 +88,8 @@ Use `gritic --help` for command-line help or see [run options](#run-options). Fo
 ## Input tables
 
 Supply tab-separated copy-number and mutation tables, plus an optional subclone table. Inputs from any caller are accepted if they follow these schemas; see [`examples/`](examples/).
+
+Pass `-` to `--mutation-table`, `--copy-number-table`, or `--subclone-table` to read that table from standard input. Each option also accepts a named pipe. Empty physical lines in a table raise an error with the line number. Each run writes its output bundle to `--sample-dir`.
 
 Column names are case-sensitive. Additional caller-supplied columns are accepted, but only the canonical mutation fields described below are retained after formatting. See [input processing](#input-processing) for the order of validation, filtering, segment assignment, and likelihood construction.
 
@@ -613,19 +616,13 @@ Each `Route_Particles` entry contains the following numeric arrays:
 Run this example from the repository root. It writes directly to `examples/output/TEST_ID`. Pass `overwrite=True` to `gritictimer.process_sample` to reuse an existing sample directory; files with matching names are overwritten and other files are preserved.
 
 ```python
-import pandas as pd
-
 from gritic import dataloader, gritictimer, sampletools
 
 copy_number_table, mutation_table = dataloader.load_input_tables(
     'examples/cn_table_example.tsv',
     'examples/snv_table_example.tsv',
 )
-subclone_table = pd.read_csv(
-    'examples/subclone_table_example.tsv',
-    sep='\t',
-    dtype={'Cluster': str},
-)
+subclone_table = dataloader.load_subclone_table('examples/subclone_table_example.tsv')
 
 sample = sampletools.Sample(
     mutation_table,
@@ -646,6 +643,15 @@ gritictimer.process_sample(
 
 `dataloader.load_input_tables` reads the two input files while preserving identifier text and exact numeric values. `sampletools.Sample` performs the shared validation, filtering, mutation assignment, and segment merging for file and DataFrame inputs. Pass `drop_unmatched_snvs=True` to `sampletools.Sample` to drop unmatched mutations in either assignment mode.
 
+To read a TSV in chunks, iterate inside the `open_csv_reader` context. The reader also supports `get_chunk(n)` for choosing the size of each chunk.
+
+```python
+from gritic.tableio import open_csv_reader
+
+with open_csv_reader('examples/snv_table_example.tsv', sep='\t', chunksize=50_000) as chunks:
+    row_count = sum(len(chunk) for chunk in chunks)
+```
+
 For [segment merging](#segment-merging), `sampletools.Sample` accepts `max_merge_gap` to limit gaps and `merge_cn=False` to keep retained input intervals separate. Both settings still remove zero-copy intervals, check sample NRPCC against `min_nrpcc` (default: 5; `0` disables the check), and apply `min_mutation_count` (default: 4) to source intervals after read filtering and before merging. Mutations assigned to source intervals below the threshold are removed with them.
 
 `min_subclone_ccf` must be greater than 0.
@@ -655,6 +661,12 @@ For [segment merging](#segment-merging), `sampletools.Sample` accepts `max_merge
 Python callers configure intervals through the `interval_config` argument to `process_sample`, using `distributiontools.TimingIntervalConfig` and `distributiontools.IntervalSpec`.
 
 Set the [WGD overlap threshold](#wgd-timing-estimation) with `process_sample(..., min_wgd_overlap=...)`; the default is 0.6.
+
+### Writing route and gain timing tables
+
+GRITIC opens both sample-wide TSVs once, writes their headers, and writes each segment's rows as the fit completes. A sample with no timeable segments produces two header-only tables.
+
+The Python functions `gritictimer.write_route_table(rows, destination)` and `gritictimer.write_gain_timing_table(rows, destination)` accept `'-'` for standard output, a named pipe, or an open writable stream. To send several segments through one pipe, keep the stream open, write the first segment with its header, and pass `header=False` for each subsequent segment.
 
 ### Reading timing archives
 

@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 import warnings
@@ -381,6 +382,27 @@ class RouteClassifierOutputTest(unittest.TestCase):
 
 
 class TimerHelperTest(unittest.TestCase):
+    def test_aggregate_writers_send_one_header_on_stdout_or_an_open_pipe(self):
+        for writer, columns in (
+            (gritictimer.write_route_table, gritictimer.ROUTE_TABLE_COLUMNS),
+            (gritictimer.write_gain_timing_table, gritictimer.GAIN_TIMING_TABLE_COLUMNS),
+        ):
+            with self.subTest(writer=writer.__name__), tempfile.TemporaryDirectory() as directory:
+                rows = pd.DataFrame([{'Route': 'NA'}, {'Route': 'NULL'}], columns=columns)
+                path = Path(directory) / 'output.tsv'
+                writer(rows, path)
+                for chunks in (False, True):
+                    reader, writer_fd = os.pipe()
+                    with os.fdopen(reader, 'rb') as source:
+                        with os.fdopen(writer_fd, 'wb') as sink:
+                            if chunks:
+                                writer(rows.iloc[:1], sink)
+                                writer(rows.iloc[1:], sink, header=False)
+                            else:
+                                with mock.patch.object(sys, 'stdout', sink):
+                                    writer(rows, '-')
+                        self.assertEqual(source.read(), path.read_bytes())
+
     def test_aggregate_writers_append_one_segment_without_rewriting_rows(self):
         writers = [
             (gritictimer.write_route_table, gritictimer.ROUTE_TABLE_COLUMNS,

@@ -2,6 +2,7 @@ import os
 import json
 import logging
 import secrets
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from numbers import Integral, Real
 
@@ -23,7 +24,7 @@ from gritic.sampletools import (
     Segment,
     get_major_cn_mode,
 )
-from gritic import dataloader, outputtools, timingio, validation
+from gritic import dataloader, outputtools, tableio, timingio, validation
 from gritic.diagnostics import RunDiagnostics, write_diagnostics as publish_diagnostics
 from gritic.outcomes import IneligibleSampleError
 from gritic.distributiontools import (
@@ -1789,17 +1790,22 @@ def _read_timing_table(table_path, columns):
     )
 
 
-def _append_table(table, table_path, columns, column_dtypes=None):
+def _append_table(table, table_path, columns, column_dtypes=None, *, header=None):
     table = table[columns]
     if column_dtypes is not None:
         table = table.astype(column_dtypes)
+    if tableio.is_output_stream(table_path):
+        stream = nullcontext(table_path) if hasattr(table_path, 'write') else tableio.open_table_output(table_path)
+        with stream as output:
+            table.to_csv(output, sep='\t', index=False, header=True if header is None else header)
+        return
     with open(table_path, 'a+b') as output:
-        write_header = output.tell() == 0
-        if not write_header and not table.empty:
+        empty = output.tell() == 0
+        if not empty and not table.empty:
             output.seek(-1, os.SEEK_END)
             if output.read(1) not in (b'\n', b'\r'):
                 output.write(b'\n')
-        table.to_csv(output, sep='\t', index=False, header=write_header)
+        table.to_csv(output, sep='\t', index=False, header=empty if header is None else header)
 
 
 def _write_tsv(table, table_path):
@@ -2591,25 +2597,27 @@ def _prepare_group_output_tables(sample, mutation_table):
     )
 
 
-def write_route_table(route_table, route_table_path):
-    _append_table(route_table, route_table_path, ROUTE_TABLE_COLUMNS)
+def write_route_table(route_table, route_table_path, *, header=None):
+    _append_table(route_table, route_table_path, ROUTE_TABLE_COLUMNS, header=header)
 
 
-def write_gain_timing_table(timing_table, timing_table_path):
+def write_gain_timing_table(timing_table, timing_table_path, *, header=None):
     _append_table(
         timing_table,
         timing_table_path,
         GAIN_TIMING_TABLE_COLUMNS,
         column_dtypes={'Node': 'Int64'},
+        header=header,
     )
 
 
-def _initialize_table(table_path, columns):
-    """Start an aggregate table for this run, replacing any previous rows."""
-    _write_tsv(
-        pd.DataFrame(columns=columns),
-        table_path,
-    )
+@contextmanager
+def _open_segment_table(path, columns):
+    """Start the sample-wide TSV with its header, including for an empty sample."""
+    with path.open('w', encoding='utf-8', newline='') as output:
+        _write_tsv(pd.DataFrame(columns=columns), output)
+        yield output
+
 
 def get_wgd_info(
     wgd_timing_distribution,
@@ -3150,8 +3158,8 @@ def _write_segment_results(
     wgd_status,
     wgd_info,
     interval_config,
-    route_table_path,
-    timing_table_path,
+    route_output,
+    timing_output,
 ):
     segment_route_table = classifier.get_route_table()
     segment_timing_table = classifier.get_timing_table(
@@ -3189,8 +3197,8 @@ def _write_segment_results(
     segment_timing_table['Segment'] = segment.segment_id
     segment_timing_table['Sample'] = sample_id
 
-    write_route_table(segment_route_table, route_table_path)
-    write_gain_timing_table(segment_timing_table, timing_table_path)
+    write_route_table(segment_route_table, route_output, header=False)
+    write_gain_timing_table(segment_timing_table, timing_output, header=False)
 
 
 def process_segments(
@@ -3219,105 +3227,106 @@ def process_segments(
     route_table_path = output_dir/f"{sample_id}_route_table.tsv"
     timing_table_path = output_dir/f"{sample_id}_gain_timing_table.tsv"
 
-    _initialize_table(route_table_path, ROUTE_TABLE_COLUMNS)
-    _initialize_table(timing_table_path, GAIN_TIMING_TABLE_COLUMNS)
+    with (
+        _open_segment_table(route_table_path, ROUTE_TABLE_COLUMNS) as route_output,
+        _open_segment_table(timing_table_path, GAIN_TIMING_TABLE_COLUMNS) as timing_output,
+    ):
+        for cn_state, state_segments in segments.items():
+            state_segments = list(state_segments)
+            if not state_segments:
+                continue
 
-    for cn_state, state_segments in segments.items():
-        state_segments = list(state_segments)
-        if not state_segments:
-            continue
-
-        prototype_classifier = RouteClassifier(
-            cn_state[0],
-            cn_state[1],
-            wgd_status,
-            'Default',
-            subclone_fraction_prior=subclone_fraction_prior,
-            unordered_balanced_route_prior=unordered_balanced_route_prior,
-            rng=rng,
-        )
-        route_trees = {
-            route_id: route.route_tree
-            for route_id, route in prototype_classifier.routes.items()
-        }
-        max_subclones = max(
-            0
-            if getattr(segment, 'subclone_table', None) is None
-            else len(segment.subclone_table.index)
-            for segment in state_segments
-        )
-        estimated_output_bytes = estimate_classifier_output_bytes(
-            route_trees,
-            max_subclones,
-        )
-        batch_size = max(
-            1,
-            SHARED_FIT_OUTPUT_MEMORY_BUDGET
-            // max(estimated_output_bytes, 1),
-        )
-        batch_size = min(len(state_segments), batch_size)
-        logger.info(
-            'Sharing route geometry for copy-number state %s across batches '
-            'of at most %d segments',
-            cn_state,
-            batch_size,
-        )
-
-        prototype_available = True
-        for batch_start in range(0, len(state_segments), batch_size):
-            segment_batch = state_segments[
-                batch_start:batch_start + batch_size
-            ]
-            classifier_jobs = []
-            for segment in segment_batch:
-                logger.info('Preparing gained segment: %s', segment)
-                if prototype_available:
-                    classifier = prototype_classifier
-                    prototype_classifier = None
-                    prototype_available = False
-                else:
-                    classifier = RouteClassifier(
-                        cn_state[0],
-                        cn_state[1],
-                        wgd_status,
-                        'Default',
-                        subclone_fraction_prior=subclone_fraction_prior,
-                        unordered_balanced_route_prior=(
-                            unordered_balanced_route_prior
-                        ),
-                        route_trees=route_trees,
-                        rng=rng,
-                    )
-                classifier_jobs.append((
-                    classifier,
-                    segment.multiplicity_probabilities,
-                    getattr(segment, 'subclone_table', None),
-                ))
-
-            fit_route_classifiers(
-                classifier_jobs,
-                wgd_timing_distribution,
+            prototype_classifier = RouteClassifier(
+                cn_state[0],
+                cn_state[1],
+                wgd_status,
+                'Default',
+                subclone_fraction_prior=subclone_fraction_prior,
+                unordered_balanced_route_prior=unordered_balanced_route_prior,
+                rng=rng,
+            )
+            route_trees = {
+                route_id: route.route_tree
+                for route_id, route in prototype_classifier.routes.items()
+            }
+            max_subclones = max(
+                0
+                if getattr(segment, 'subclone_table', None) is None
+                else len(segment.subclone_table.index)
+                for segment in state_segments
+            )
+            estimated_output_bytes = estimate_classifier_output_bytes(
+                route_trees,
+                max_subclones,
+            )
+            batch_size = max(
+                1,
+                SHARED_FIT_OUTPUT_MEMORY_BUDGET
+                // max(estimated_output_bytes, 1),
+            )
+            batch_size = min(len(state_segments), batch_size)
+            logger.info(
+                'Sharing route geometry for copy-number state %s across batches '
+                'of at most %d segments',
+                cn_state,
+                batch_size,
             )
 
-            for segment, (classifier, _, _) in zip(
-                segment_batch,
-                classifier_jobs,
-            ):
-                logger.info('Writing gained segment: %s', segment)
-                _write_segment_results(
-                    segment,
-                    classifier,
-                    output_dir,
-                    timing_dict_dir,
-                    sample_id,
-                    wgd_status,
-                    wgd_info,
-                    interval_config,
-                    route_table_path,
-                    timing_table_path,
+            prototype_available = True
+            for batch_start in range(0, len(state_segments), batch_size):
+                segment_batch = state_segments[
+                    batch_start:batch_start + batch_size
+                ]
+                classifier_jobs = []
+                for segment in segment_batch:
+                    logger.info('Preparing gained segment: %s', segment)
+                    if prototype_available:
+                        classifier = prototype_classifier
+                        prototype_classifier = None
+                        prototype_available = False
+                    else:
+                        classifier = RouteClassifier(
+                            cn_state[0],
+                            cn_state[1],
+                            wgd_status,
+                            'Default',
+                            subclone_fraction_prior=subclone_fraction_prior,
+                            unordered_balanced_route_prior=(
+                                unordered_balanced_route_prior
+                            ),
+                            route_trees=route_trees,
+                            rng=rng,
+                        )
+                    classifier_jobs.append((
+                        classifier,
+                        segment.multiplicity_probabilities,
+                        getattr(segment, 'subclone_table', None),
+                    ))
+
+                fit_route_classifiers(
+                    classifier_jobs,
+                    wgd_timing_distribution,
                 )
-            del classifier_jobs
-            del classifier
+
+                for segment, (classifier, _, _) in zip(
+                    segment_batch,
+                    classifier_jobs,
+                ):
+                    logger.info('Writing gained segment: %s', segment)
+                    _write_segment_results(
+                        segment,
+                        classifier,
+                        output_dir,
+                        timing_dict_dir,
+                        sample_id,
+                        wgd_status,
+                        wgd_info,
+                        interval_config,
+                        route_output,
+                        timing_output,
+                    )
+                del classifier_jobs
+                del classifier
 
 
 def _run_sample(
@@ -3503,7 +3512,7 @@ def process_sample(
         random_seed, 'random_seed', maximum=2**64 - 1, allow_none=True,
     )
     input_paths = {
-        name: str(pathlib.Path(path).resolve())
+        name: tableio.input_path_label(path)
         for name, path in (input_paths or {}).items()
         if path is not None
     }

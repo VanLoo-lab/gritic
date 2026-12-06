@@ -722,44 +722,26 @@ class CombinedWGDSegmentTest(unittest.TestCase):
 
 class ProcessSegmentsBatchingTest(unittest.TestCase):
     def test_empty_copy_number_state_only_initializes_output_tables(self):
-        with mock.patch.object(
-            gritictimer,
-            '_initialize_table',
-        ) as initialize_table, mock.patch.object(
-            gritictimer,
-            'RouteClassifier',
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            gritictimer, 'RouteClassifier',
         ) as route_classifier, mock.patch.object(
-            gritictimer,
-            'fit_route_classifiers',
+            gritictimer, 'fit_route_classifiers',
         ) as fit_classifiers, mock.patch.object(
-            gritictimer,
-            '_write_segment_results',
+            gritictimer, '_write_segment_results',
         ) as write_results:
+            output = Path(directory)
+            paths = {
+                output / 'sample_route_table.tsv': gritictimer.ROUTE_TABLE_COLUMNS,
+                output / 'sample_gain_timing_table.tsv': gritictimer.GAIN_TIMING_TABLE_COLUMNS,
+            }
+            for path in paths:
+                path.write_text('stale rows\n')
             gritictimer.process_segments(
-                {(3, 1): []},
-                np.array([0.4, 0.6]),
-                Path('output'),
-                Path('timing'),
-                'sample',
-                True,
-                {'WGD_Timing': 0.5},
+                {(3, 1): []}, np.array([0.4, 0.6]), output, Path('timing'),
+                'sample', True, {'WGD_Timing': 0.5},
             )
-
-        self.assertEqual(initialize_table.call_count, 2)
-        self.assertEqual(
-            initialize_table.call_args_list[0].args,
-            (
-                Path('output/sample_route_table.tsv'),
-                gritictimer.ROUTE_TABLE_COLUMNS,
-            ),
-        )
-        self.assertEqual(
-            initialize_table.call_args_list[1].args,
-            (
-                Path('output/sample_gain_timing_table.tsv'),
-                gritictimer.GAIN_TIMING_TABLE_COLUMNS,
-            ),
-        )
+            for path, columns in paths.items():
+                self.assertEqual(path.read_text(), '\t'.join(columns) + '\n')
         route_classifier.assert_not_called()
         fit_classifiers.assert_not_called()
         write_results.assert_not_called()
@@ -794,7 +776,7 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
             classifiers.append(classifier)
             return classifier
 
-        with mock.patch.object(
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
             gritictimer,
             'RouteClassifier',
             side_effect=classifier_factory,
@@ -808,9 +790,6 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
             100,
         ), mock.patch.object(
             gritictimer,
-            '_initialize_table',
-        ), mock.patch.object(
-            gritictimer,
             'fit_route_classifiers',
         ) as fit_classifiers, mock.patch.object(
             gritictimer,
@@ -819,13 +798,20 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
             gritictimer.process_segments(
                 {(3, 1): segments},
                 np.array([0.4, 0.6]),
-                Path('output'),
+                Path(directory),
                 Path('timing'),
                 'sample',
                 True,
                 {'WGD_Timing': 0.5},
             )
 
+        # Each batch uses the same two open handles. Both close at the end of the run.
+        route_output, timing_output = write_results.call_args.args[-2:]
+        for call in write_results.call_args_list:
+            self.assertIs(call.args[-2], route_output)
+            self.assertIs(call.args[-1], timing_output)
+        self.assertTrue(route_output.closed)
+        self.assertTrue(timing_output.closed)
         self.assertEqual(route_classifier.call_count, 3)
         shared_route_trees = {
             route_id: route.route_tree

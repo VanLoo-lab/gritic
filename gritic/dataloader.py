@@ -1,3 +1,4 @@
+import io
 import warnings
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -6,7 +7,7 @@ from urllib.parse import quote
 import numpy as np
 import pandas as pd
 
-from gritic import validation
+from gritic import tableio, validation
 from gritic.outcomes import IneligibleSampleError
 
 DEFAULT_MIN_MUTATION_ALT_COUNT = 3
@@ -195,7 +196,7 @@ def validate_or_drop_chromosome_rows(
     if not invalid_chromosomes:
         return table
 
-    invalid_description = ', '.join(invalid_chromosomes)
+    invalid_description = ', '.join(map(repr, invalid_chromosomes))
     allowed_sex_chromosomes = '/'.join(PRESENT_SEX_CHROMOSOMES[sex])
     requirement = (
         f'numbered autosomes 1 through {autosome_count} or '
@@ -851,21 +852,53 @@ _TSV_MISSING_VALUES = (
 )
 
 
+class _TableHeaderReader:
+    """Replay only what pandas consumed during header inspection on a one-shot input."""
+
+    def __init__(self, source):
+        self.source = source
+        self.prefix = io.StringIO() if isinstance(source.read(0), str) else io.BytesIO()
+        self.inspecting = True
+
+    def columns(self):
+        columns = pd.read_csv(self, sep='\t', nrows=0).columns
+        self.inspecting = False
+        self.prefix.seek(0)
+        return columns
+
+    def read(self, size=-1):
+        if size is None:
+            size = -1
+        if self.inspecting:
+            chunk = self.source.read(size)
+            self.prefix.write(chunk)
+            return chunk
+        head = self.prefix.read(size)
+        return head + self.source.read(-1 if size < 0 else size - len(head))
+
+
 def read_tsv(path, *, text_columns, columns=None, usecols=None):
     """Read literal text columns and infer values and missingness in the rest."""
-    if columns is None:
-        columns = pd.read_csv(path, sep='\t', nrows=0).columns
-    return pd.read_csv(
-        path,
-        sep='\t',
-        dtype={column: str for column in text_columns},
-        keep_default_na=False,
-        na_values={
-            column: _TSV_MISSING_VALUES for column in columns
-            if column not in text_columns
-        },
-        usecols=usecols,
-    )
+    with tableio.pandas_table_input(path) as stream:
+        if columns is None:
+            stream = _TableHeaderReader(stream)
+            columns = stream.columns()
+        return pd.read_csv(
+            stream,
+            sep='\t',
+            dtype={column: str for column in text_columns},
+            keep_default_na=False,
+            na_values={
+                column: _TSV_MISSING_VALUES for column in columns
+                if column not in text_columns
+            },
+            usecols=usecols,
+        )
+
+
+def load_subclone_table(path):
+    """Read optional subclone priors, retaining the literal cluster labels."""
+    return read_tsv(path, text_columns=('Cluster',))
 
 
 def load_input_tables(

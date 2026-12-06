@@ -1,4 +1,5 @@
 import os
+import gzip
 import json
 import subprocess
 import sys
@@ -31,6 +32,33 @@ class CliModuleIntegrationTest(unittest.TestCase):
             'Tumor_Alt_Count': [5] * 24,
         }).to_csv(mutation_path, sep='\t', index=False)
         return copy_number_path, mutation_path
+
+    def test_each_input_table_can_arrive_on_a_pipe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cn, mutations = self.write_input_tables(root)
+            subclones = root / 'subclones.tsv'
+            subclones.write_text('Cluster\tSubclone_CCF\tSubclone_Fraction\nNULL\t0.5\t0.2\n')
+            paths = {'--copy-number-table': cn, '--mutation-table': mutations, '--subclone-table': subclones}
+            expected = None
+            for streamed in (None, *paths):
+                with self.subTest(streamed=streamed):
+                    dest = root / (streamed or 'files')
+                    flags = ['--purity', '0.8', '--sample-id', 'S', '--sample-dir', str(dest),
+                             '--wgd-count', '0', '--random-seed', '17', '--keep-adjacent-segments']
+                    for flag, path in paths.items():
+                        flags.extend((flag, '-' if flag == streamed else str(path)))
+                    payload = paths[streamed].read_bytes() if streamed else b''
+                    if streamed == '--mutation-table':
+                        payload = gzip.compress(payload)
+                    run = subprocess.run([sys.executable, '-m', 'gritic.cli', *flags], input=payload,
+                                         capture_output=True, timeout=120)
+                    self.assertEqual(run.returncode, 0, run.stderr.decode())
+                    products = [(dest / f'S_{name}.tsv').read_bytes() for name in
+                                ('mutation_table', 'gain_timing_table', 'subclone_table')]
+                    if expected is None:
+                        expected = products
+                    self.assertEqual(products, expected)
 
     def test_python_module_guard_runs_real_argv_to_data_only_outputs(self):
         project_root = Path(__file__).resolve().parents[1]

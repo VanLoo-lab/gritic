@@ -47,15 +47,9 @@ class GainTimingNodeDtypeTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             table_path = Path(directory) / 'gain_timing_table.tsv'
-            gritictimer._initialize_table(
-                table_path,
-                GAIN_TIMING_TABLE_COLUMNS,
-            )
-            gritictimer.write_gain_timing_table(timing_table, table_path)
-            gritictimer.write_gain_timing_table(
-                empty_timing_table,
-                table_path,
-            )
+            with gritictimer._open_segment_table(table_path, GAIN_TIMING_TABLE_COLUMNS) as output:
+                gritictimer.write_gain_timing_table(timing_table, output, header=False)
+                gritictimer.write_gain_timing_table(empty_timing_table, output, header=False)
 
             written_table = pd.read_csv(
                 table_path,

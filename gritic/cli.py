@@ -4,7 +4,8 @@ import logging
 import sys
 from contextlib import contextmanager
 
-from gritic import dataloader, gritictimer, distributiontools, sampletools, validation
+from gritic import dataloader, gritictimer, distributiontools, sampletools, tableio, validation
+from gritic.dataloader import load_subclone_table
 from gritic.outcomes import EXIT_INELIGIBLE, IneligibleSampleError
 
 
@@ -86,16 +87,12 @@ def build_interval_config(args):
     )
 
 
-def load_subclone_table(subclone_table_path):
-    return dataloader.read_tsv(subclone_table_path, text_columns=('Cluster',))
-
-
 def build_parser():
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
         description=(
             'Time copy-number gains from mutation, copy-number, and optional '
-            'subclone tables.'
+            'subclone tables. Use - for one table on standard input.'
         ),
     )
     required_arguments = parser.add_argument_group('Required run arguments')
@@ -509,6 +506,8 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if tableio.have_duplicate_input_streams((args.copy_number_table, args.mutation_table, args.subclone_table)):
+        parser.error('Each piped input table requires a distinct stream')
     if args.min_subclone_ccf > args.max_subclone_ccf:
         parser.error(
             '--min-subclone-ccf must be less than or equal to '
