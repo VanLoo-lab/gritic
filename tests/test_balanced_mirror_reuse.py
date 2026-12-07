@@ -9,6 +9,21 @@ import pandas as pd
 from gritic import gritictimer, timingio
 
 
+class TimingLikelihood:
+    """One likelihood per candidate; optional data distinguish the major allele."""
+
+    def __init__(self, offset, phased=False):
+        self.offset = offset
+        self.use_major = phased
+        self.use_minor = False
+
+    def evaluate_likelihood_array(self, states):
+        if self.use_major:
+            # A balanced 4-copy tree has no multiplicity-3 branch; a comb does.
+            return self.offset + np.log1p(4 * states[:, 4 + 2])
+        return np.full(len(states), self.offset)
+
+
 class BalancedMirrorReuseTest(unittest.TestCase):
     def get_classifier_and_mirror_pair(self):
         classifier = gritictimer.RouteClassifier(
@@ -16,6 +31,7 @@ class BalancedMirrorReuseTest(unittest.TestCase):
             4,
             False,
             'No_WGD',
+            rng=np.random.default_rng(5831),
         )
         source = next(
             route
@@ -156,163 +172,55 @@ class BalancedMirrorReuseTest(unittest.TestCase):
             )
         )
 
-    def test_fit_route_classifiers_shares_one_geometry_per_route_unit(self):
-        first = gritictimer.RouteClassifier(4, 4, False, 'No_WGD')
-        route_trees = {
-            route_id: route.route_tree
-            for route_id, route in first.routes.items()
-        }
-        second = gritictimer.RouteClassifier(
-            4,
-            4,
-            False,
-            'No_WGD',
-            route_trees=route_trees,
-        )
-        first_probabilities = SimpleNamespace(
-            use_major=True,
-            use_minor=False,
-        )
-        second_probabilities = SimpleNamespace(
-            use_major=True,
-            use_minor=False,
-        )
-        sampling_calls = []
-        fitting_calls = []
+    def test_grouped_gained_routes_use_each_segments_likelihood(self):
+        # The same one-gain geometry supports two independently normalized
+        # segment fits. A constant log likelihood gives its exact evidence.
+        first = gritictimer.RouteClassifier(2, 1, False, 'No_WGD', rng=np.random.default_rng(70))
+        second = gritictimer.RouteClassifier(2, 1, False, 'No_WGD', rng=np.random.default_rng(71))
+        gritictimer.fit_route_classifiers([
+            (first, TimingLikelihood(-2.), None),
+            (second, TimingLikelihood(-8.), None),
+        ], None)
 
-        def sample_geometry(route, _wgd_distribution):
-            sampling_calls.append(route.route_id)
-            return self.proposal_geometry(
-                route,
-                offset=float(len(sampling_calls) * 10000),
-            )
+        for clf, expected in ((first, -2.), (second, -8.)):
+            self.assertAlmostEqual(sum(clf.route_probabilities.values()), 1.)
+            for route in clf.routes.values():
+                self.assertAlmostEqual(route.log_evidence, expected, places=10)
+                self.assertEqual(route.inference_method, 'Quadrature')
+                self.assertEqual(route.node_timing.shape[1], gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT)
 
-        def fit_route(
-            route,
-            mult_probabilities,
-            _subclone_table,
-            _wgd_distribution,
-            _fraction_prior,
-            *,
-            mirror_route=None,
-            proposal_geometry=None,
-            clone_share=None,
-            shared_geometry_time=0.0,
-        ):
-            del shared_geometry_time
-            fitting_calls.append((
-                route.route_id,
-                mult_probabilities,
-                proposal_geometry,
-                mirror_route,
-            ))
-            route.log_evidence = 0.0
-            probability_id = id(mult_probabilities)
-            if mirror_route is None:
-                generated_share = object()
-                source_clone_shares[probability_id] = generated_share
-                return generated_share
-            test_case.assertIs(
-                clone_share,
-                source_clone_shares[probability_id],
-            )
-            return clone_share
+    def test_zero_gain_wgd_segments_share_geometry_but_score_separately(self):
+        classifiers = [gritictimer.RouteClassifier(2, 1, True, 'Only_WGD',
+                       rng=np.random.default_rng(seed)) for seed in (80, 81)]
+        route, = classifiers[0].routes.values()
+        self.assertFalse(route.route_tree.timeable_nodes)
+        with mock.patch.object(route, 'run_geometry_sampling',
+                               wraps=route.run_geometry_sampling) as sample:
+            gritictimer.fit_route_classifiers([
+                (classifiers[0], TimingLikelihood(-3.), None),
+                (classifiers[1], TimingLikelihood(-9.), None),
+            ], np.array([.4]))
+        sample.assert_called_once()
+        for clf, offset in zip(classifiers, (-3., -9.)):
+            fitted, = clf.routes.values()
+            self.assertEqual(fitted.inference_method, 'Importance_Sampling')
+            self.assertAlmostEqual(fitted.log_evidence, offset)
+            np.testing.assert_array_equal(fitted.wgd_timing_store, .4)
 
-        test_case = self
-        source_clone_shares = {}
-        with mock.patch.object(
-            gritictimer.Route,
-            'run_geometry_sampling',
-            autospec=True,
-            side_effect=sample_geometry,
-        ), mock.patch.object(
-            gritictimer.Route,
-            'run_sampling',
-            autospec=True,
-            side_effect=fit_route,
-        ):
-            gritictimer.fit_route_classifiers(
-                [
-                    (first, first_probabilities, None),
-                    (second, second_probabilities, None),
-                ],
-                None,
-            )
-
-        route_units = {
-            frozenset((route.route_id, route.mirror_route_id))
-            if route.mirror_route_id is not None
-            else frozenset((route.route_id,))
-            for route in first.routes.values()
-        }
-        self.assertEqual(len(sampling_calls), len(route_units))
-        self.assertEqual(len(fitting_calls), 2 * len(first.routes))
-        for route_id in first.routes:
-            route_fits = [
-                call for call in fitting_calls if call[0] == route_id
-            ]
-            self.assertEqual(len(route_fits), 2)
-            self.assertIs(route_fits[0][2], route_fits[1][2])
-            self.assertIsNotNone(route_fits[0][2])
-        self.assertAlmostEqual(sum(first.route_probabilities.values()), 1.0)
-        self.assertAlmostEqual(sum(second.route_probabilities.values()), 1.0)
-
-    def test_run_sampling_keeps_scalar_evidence_not_full_likelihood(self):
-        classifier = gritictimer.RouteClassifier(3, 1, False, 'No_WGD')
-        route = next(iter(classifier.routes.values()))
-        geometry = self.proposal_geometry(route)
-        likelihoods = np.array([-4.0, -1.0, -2.0])
-        test_case = self
-
-        class ProbabilityStore:
-            use_major = False
-            use_minor = False
-
-            @staticmethod
-            def evaluate_likelihood_array(mult_store):
-                test_case.assertEqual(mult_store.shape[0], likelihoods.size)
-                return likelihoods.copy()
-
-        event_store = {
-            'N_Events': np.array([2]),
-            'Pre_WGD_Losses': np.array([np.nan]),
-            'Post_WGD_Losses': np.array([np.nan]),
-        }
-        with mock.patch.object(
-            route,
-            'get_weighted_arrays',
-            return_value=(
-                geometry.timing_store,
-                geometry.wgd_timing_store,
-                geometry.mult_store,
-            ),
-        ), mock.patch.object(
-            route,
-            'get_n_events_estimate',
-            return_value=event_store,
-        ):
-            route.run_sampling(
-                ProbabilityStore(),
-                None,
-                None,
-                proposal_geometry=geometry,
-            )
-
-        expected = np.log(np.mean(np.exp(likelihoods)))
-        self.assertAlmostEqual(route.log_evidence, expected)
+    def test_run_sampling_keeps_scalar_evidence_and_joint_archive(self):
+        classifier = gritictimer.RouteClassifier(2, 1, False, 'No_WGD', rng=np.random.default_rng(481))
+        route, = classifier.routes.values()
+        route.run_sampling(TimingLikelihood(-4.), None, None)
+        self.assertAlmostEqual(route.log_evidence, -4., places=10)
         self.assertFalse(hasattr(route, 'll_store'))
-        np.testing.assert_array_equal(
-            route.node_timing,
-            geometry.timing_store,
-        )
-        np.testing.assert_array_equal(
-            route.wgd_timing_store,
-            geometry.wgd_timing_store,
-        )
-        np.testing.assert_array_equal(
-            route.mult_store,
-            geometry.mult_store,
-        )
+        self.assertEqual(len(route.wgd_timing_store), gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT)
+        self.assertTrue(np.isnan(route.wgd_timing_store).all())
+        times = route.get_node_timing(route.route_tree.timeable_nodes[0])
+        # Under a constant likelihood this gain has a U(0,1) posterior.
+        np.testing.assert_allclose(np.quantile(times, [.025, .5, .975]), [.025, .5, .975], atol=.02)
+        mult_two = route.mult_store[:, 1]
+        # Exposure at multiplicity 2 is t, total unphased exposure is 3-t.
+        np.testing.assert_allclose(mult_two, times / (3. - times), atol=1e-12)
 
     def test_unphased_fitted_mirror_reuses_scalar_and_swaps_outputs(self):
         source, target = self.get_mirror_pair()
@@ -374,43 +282,8 @@ class BalancedMirrorReuseTest(unittest.TestCase):
     def test_unphased_mirrors_have_equal_posteriors_and_archived_samples(self):
         classifier, source, target = self.get_classifier_and_mirror_pair()
 
-        class UnphasedProbabilityStore:
-            use_major = False
-            use_minor = False
-
-            @staticmethod
-            def evaluate_likelihood_array(_mult_store):
-                return np.array([-3.0, -1.0, -2.0])
-
-        def sample_geometry(route, _wgd_distribution):
-            geometry = self.proposal_geometry(route)
-            geometry.timing_store[:] = np.linspace(
-                0.1,
-                0.9,
-                geometry.timing_store.size,
-            ).reshape(geometry.timing_store.shape)
-            return geometry
-
-        with mock.patch.object(
-            gritictimer.Route,
-            'run_geometry_sampling',
-            autospec=True,
-            side_effect=sample_geometry,
-        ), mock.patch.object(
-            gritictimer.Route,
-            'get_n_events_estimate',
-            autospec=True,
-            return_value={
-                'N_Events': np.array([2]),
-                'Pre_WGD_Losses': np.array([np.nan]),
-                'Post_WGD_Losses': np.array([np.nan]),
-            },
-        ):
-            classifier.fit_routes(
-                UnphasedProbabilityStore(),
-                None,
-                None,
-            )
+        classifier.routes = {r.route_id:r for r in (source, target)}
+        classifier.fit_routes(TimingLikelihood(-2.), None, None)
 
         self.assertEqual(
             classifier.route_probabilities[source.route_id],
@@ -475,188 +348,39 @@ class BalancedMirrorReuseTest(unittest.TestCase):
 
     def test_repeated_fit_replaces_scalar_evidence_and_stale_probabilities(self):
         classifier, source, target = self.get_classifier_and_mirror_pair()
+        classifier.routes = {r.route_id:r for r in (source, target)}
+        classifier.fit_routes(TimingLikelihood(-2.), None, None)
+        self.assertAlmostEqual(source.log_evidence, -2.)
+        classifier.route_probabilities['stale-route'] = 1.0
 
-        class ChangingUnphasedProbabilityStore:
-            use_major = False
-            use_minor = False
-
-            def __init__(self, likelihoods):
-                self.likelihoods = np.asarray(likelihoods, dtype=float)
-
-            def evaluate_likelihood_array(self, _mult_store):
-                return self.likelihoods.copy()
-
-        def sample_geometry(route, _wgd_distribution):
-            return self.proposal_geometry(route)
-
-        event_store = {
-            'N_Events': np.array([2]),
-            'Pre_WGD_Losses': np.array([np.nan]),
-            'Post_WGD_Losses': np.array([np.nan]),
-        }
-        with mock.patch.object(
-            gritictimer.Route,
-            'run_geometry_sampling',
-            autospec=True,
-            side_effect=sample_geometry,
-        ), mock.patch.object(
-            gritictimer.Route,
-            'get_n_events_estimate',
-            autospec=True,
-            return_value=event_store,
-        ):
-            classifier.fit_routes(
-                ChangingUnphasedProbabilityStore([-3.0, -1.0, -2.0]),
-                None,
-                None,
-            )
-            first_evidence = source.log_evidence
-            classifier.route_probabilities['stale-route'] = 1.0
-
-            classifier.fit_routes(
-                ChangingUnphasedProbabilityStore([-12.0, -8.0, -10.0]),
-                None,
-                None,
-            )
-
-        expected = np.log(np.mean(np.exp([-12.0, -8.0, -10.0])))
+        classifier.fit_routes(TimingLikelihood(-8.), None, None)
         self.assertNotIn('stale-route', classifier.route_probabilities)
-        self.assertNotEqual(source.log_evidence, first_evidence)
-        self.assertAlmostEqual(source.log_evidence, expected)
+        self.assertAlmostEqual(source.log_evidence, -8.)
         self.assertEqual(target.log_evidence, source.log_evidence)
 
-    def test_phased_mirror_reuses_geometry_but_recomputes_evidence(self):
-        source, target = self.get_mirror_pair()
-        source_geometry = self.proposal_geometry(source)
-        target_geometry = target.transform_mirror_geometry(
-            source,
-            source_geometry,
-        )
-        self.populate_fitted_route(source, n_subclones=0)
-
-        class PhasedProbabilityStore:
-            use_major = True
-            use_minor = False
-
-            def __init__(self):
-                self.observed_mult_store = None
-
-            def evaluate_likelihood_array(self, mult_store):
-                self.observed_mult_store = mult_store.copy()
-                return np.array([-4.0, -1.0, -2.0])
-
-        mult_probabilities = PhasedProbabilityStore()
-        with mock.patch.object(
-            target,
-            'run_geometry_sampling',
-            side_effect=AssertionError('mirror geometry should be supplied'),
-        ), mock.patch.object(
-            target,
-            'get_weighted_arrays',
-            wraps=target.get_weighted_arrays,
-        ) as get_weighted_arrays, mock.patch.object(
-            target,
-            'get_n_events_estimate',
-            return_value={
-                'N_Events': np.array([2]),
-                'Pre_WGD_Losses': np.array([np.nan]),
-                'Post_WGD_Losses': np.array([np.nan]),
-            },
-        ):
-            target.run_sampling(
-                mult_probabilities,
-                None,
-                None,
-                mirror_route=source,
-                proposal_geometry=target_geometry,
-            )
-
-        expected_mult = self.expected_mirror_mult(
-            source_geometry.mult_store,
-            source.major_cn,
-        )
-        np.testing.assert_array_equal(
-            mult_probabilities.observed_mult_store,
-            expected_mult,
-        )
-        expected_evidence = np.log(np.mean(np.exp([-4.0, -1.0, -2.0])))
-        self.assertAlmostEqual(target.log_evidence, expected_evidence)
-        self.assertNotEqual(target.log_evidence, source.log_evidence)
-        self.assertIsNone(target.unphased_mirror_source)
-        self.assertFalse(hasattr(target, 'll_store'))
-        get_weighted_arrays.assert_called_once()
-        np.testing.assert_allclose(
-            get_weighted_arrays.call_args.args[3],
-            np.exp(np.array([-3.0, 0.0, -1.0])),
-        )
-
-    def test_phased_mirror_pair_reuses_one_clone_share_draw(self):
+    def test_phased_mirrors_use_oriented_multiplicities_and_aligned_clone_shares(self):
         classifier, first, second = self.get_classifier_and_mirror_pair()
-        source_route_id = min(first.route_id, second.route_id)
-        source = classifier.routes[source_route_id]
-        target = classifier.routes[source.mirror_route_id]
-        classifier.routes = {
-            source.route_id: source,
-            target.route_id: target,
-        }
+        classifier.routes = {r.route_id:r for r in (first, second)}
         classifier.subclone_fraction_prior = 'supplied'
-        source_geometry = self.proposal_geometry(source)
-        clone_share = np.array([
-            [0.8, 0.2],
-            [0.7, 0.3],
-            [0.6, 0.4],
-        ])
-        likelihood_inputs = []
+        table = pd.DataFrame({'Subclone_Fraction': [0.2]})
 
-        class PhasedProbabilityStore:
-            use_major = True
-            use_minor = False
-
-            @staticmethod
-            def evaluate_likelihood_array(mult_store):
-                likelihood_inputs.append(mult_store.copy())
-                return np.array([-3.0, -1.0, -2.0])
-
-        subclone_table = pd.DataFrame({
-            'Subclone_Fraction': [0.2],
-        })
-        with mock.patch.object(
-            source,
-            'run_geometry_sampling',
-            return_value=source_geometry,
-        ), mock.patch.object(
-            gritictimer.Route,
-            'simulate_clone_share',
-            autospec=True,
-            return_value=clone_share,
-        ) as simulate_clone_share:
-            gritictimer.fit_route_classifiers(
-                [(classifier, PhasedProbabilityStore(), subclone_table)],
-                None,
-            )
-
-        simulate_clone_share.assert_called_once()
-        self.assertEqual(len(likelihood_inputs), 2)
-        source_mult, target_mult = likelihood_inputs
-        np.testing.assert_allclose(
-            source_mult[:, :-1],
-            source_geometry.mult_store * clone_share[:, :1],
-        )
-        np.testing.assert_array_equal(
-            source_mult[:, -1],
-            clone_share[:, -1],
-        )
-        np.testing.assert_array_equal(
-            target_mult[:, -1],
-            source_mult[:, -1],
-        )
-        np.testing.assert_allclose(
-            target_mult[:, :-1],
-            self.expected_mirror_mult(
-                source_mult[:, :-1],
-                source.major_cn,
-            ),
-        )
+        classifier.fit_routes(TimingLikelihood(-2., phased=True), table, None)
+        evidences = []
+        for route in (first, second):
+            self.assertIsNone(route.unphased_mirror_source)
+            self.assertEqual(route.inference_method, 'Waste_Free_SMC')
+            states = route.mult_store
+            clone_share = states[:, -1]
+            self.assertTrue(np.all((clone_share > 0) & (clone_share < 1)))
+            for start in (0, 4, 8):
+                np.testing.assert_allclose(states[:, start:start+4].sum(axis=1), 1-clone_share)
+            major_three = states[:, 4+2]
+            evidences.append((major_three.max(), route.log_evidence))
+        (absent, uninformative), (present, informative) = sorted(evidences)
+        self.assertAlmostEqual(absent, 0.)
+        self.assertGreater(present, .05)
+        self.assertAlmostEqual(uninformative, -2., places=9)
+        self.assertGreater(informative, uninformative + .01)
 
     def test_wgd_decorated_mirror_node_map_preserves_wgd_structure(self):
         classifier = gritictimer.RouteClassifier(

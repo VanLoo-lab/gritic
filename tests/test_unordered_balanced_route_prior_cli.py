@@ -32,6 +32,7 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
     def classifier_mock():
         route = SimpleNamespace(
             get_node_timing=lambda _node: np.array([0.5]),
+            timing_marginal=mock.sentinel.marginal,
             route_tree=SimpleNamespace(
                 major_cn=4,
                 minor_cn=4,
@@ -52,7 +53,6 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
                 return_value=pd.DataFrame({'Route': ['route-id']})
             ),
             get_timing_dict=mock.Mock(return_value={}),
-            get_best_timing=mock.Mock(return_value=np.array([[0.5]])),
         )
 
     def test_parser_defaults_off_and_enables_semantic_flag(self):
@@ -166,7 +166,7 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
             gritictimer,
             'write_timing_archive',
         ):
-            gritictimer._time_combined_wgd_segment(
+            marginal = gritictimer._time_combined_wgd_segment(
                 minor_cn=2,
                 mutation_table=pd.DataFrame({'Mutation_ID': ['mutation']}),
                 combined_width=100,
@@ -183,6 +183,7 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
                 rng=np.random.default_rng(8128),
             )
 
+        self.assertIs(marginal, mock.sentinel.marginal)
         self.assertIs(
             route_classifier.call_args.kwargs[
                 'unordered_balanced_route_prior'

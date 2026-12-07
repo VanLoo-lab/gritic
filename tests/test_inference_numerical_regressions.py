@@ -59,7 +59,7 @@ class CloneSharePriorValidationTest(unittest.TestCase):
 class DensityRetryTest(unittest.TestCase):
     def setUp(self):
         self.route = next(iter(
-            gritictimer.RouteClassifier(2, 1, False, 'No_WGD').routes.values()
+            gritictimer.RouteClassifier(2, 1, True, 'Only_WGD').routes.values()
         ))
 
     @staticmethod
@@ -154,7 +154,7 @@ class DensityRetryTest(unittest.TestCase):
             side_effect=clock,
         ):
             geometry = self.route.run_geometry_sampling(
-                None,
+                np.array([0.4]),
                 samples_per_run=1,
                 max_samples=250,
                 density_cut_off=0.9,
@@ -206,29 +206,10 @@ class HighCopyNumberFitTest(unittest.TestCase):
             'No_WGD',
             rng=np.random.default_rng(1_907),
         )
-        original_sampling = gritictimer.Route.run_geometry_sampling
-
-        def bounded_real_sampling(route, wgd_timing_distribution):
-            return original_sampling(
-                route,
-                wgd_timing_distribution,
-                samples_per_run=40,
-                max_samples=40,
-                density_cut_off=0.0,
-            )
-
-        with mock.patch.object(
-            gritictimer.Route,
-            'run_geometry_sampling',
-            autospec=True,
-            side_effect=bounded_real_sampling,
-        ), mock.patch.object(
-            gritictimer.Route,
-            'get_density_estimate',
-            autospec=True,
-            return_value=(1.0, 1.0),
-        ):
-            classifier.fit_routes(mult_probabilities, None, None)
+        # Two distinct real high-copy route trees suffice to check the
+        # joint segment normalization. The flat likelihood has known evidence.
+        classifier.routes = dict(list(classifier.routes.items())[:2])
+        classifier.fit_routes(mult_probabilities, None, None)
 
         self.assertGreater(len(classifier.routes), 1)
         self.assertEqual(
@@ -240,7 +221,8 @@ class HighCopyNumberFitTest(unittest.TestCase):
         self.assertTrue((probabilities >= 0).all())
         self.assertAlmostEqual(probabilities.sum(), 1.0)
         for route in classifier.routes.values():
-            self.assertTrue(np.isfinite(route.log_evidence))
+            self.assertAlmostEqual(route.log_evidence, -5 * np.log(major_cn))
+            self.assertAlmostEqual(classifier.route_probabilities[route.route_id], 0.5)
             self.assertEqual(route.node_timing.shape[1], 1_000)
             self.assertTrue(np.isfinite(route.node_timing).all())
             self.assertTrue(
@@ -268,9 +250,10 @@ class HighCopyNumberFitTest(unittest.TestCase):
 
 class EmptyProposalValidationTest(unittest.TestCase):
     def test_route_fit_rejects_empty_geometry_before_posterior_sampling(self):
-        route = next(iter(
-            gritictimer.RouteClassifier(2, 1, False, 'No_WGD').routes.values()
-        ))
+        # A 2+1 WGD timing route with zero ordinary gains still uses the
+        # original fixed-geometry importance path.
+        route = next(r for r in gritictimer.RouteClassifier(2, 1, True, 'Default').routes.values()
+                     if not r.route_tree.timeable_nodes)
         geometry = gritictimer.ProposalGeometry(
             mult_store=np.empty((0, 5)),
             timing_store=np.empty((

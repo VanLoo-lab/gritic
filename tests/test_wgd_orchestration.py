@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from gritic import gritictimer, sampletools, timingio
+from gritic.route_quadrature import TimingMarginal
 
 
 def _candidate_timing_table(segment):
@@ -41,23 +42,28 @@ def _fake_candidate(segment_id, minor_cn, width):
     )
 
 
+def _uniform_posterior(low, high):
+    marginal = TimingMarginal([low], [high], np.array([[.25, .5, .25]]))
+    return gritictimer.WGDPosterior([marginal])
+
+
 class AutomaticWGDIntegrationTest(unittest.TestCase):
     @staticmethod
     def make_sample():
         copy_number_table = pd.DataFrame({
-            'Chromosome': ['1', '1'],
-            'Segment_Start': [0, 1_000],
-            'Segment_End': [1_000, 1_200],
-            'Major_CN': [2, 3],
-            'Minor_CN': [1, 1],
+            'Chromosome': ['1', '1', '2'],
+            'Segment_Start': [0, 1_000, 0],
+            'Segment_End': [1_000, 1_200, 1_000],
+            'Major_CN': [2, 3, 2],
+            'Minor_CN': [1, 1, 2],
         })
         mutation_table = pd.DataFrame({
-            'Chromosome': ['1'] * 24,
+            'Chromosome': ['1'] * 24 + ['2'] * 12,
             'Position': (
-                list(range(10, 22)) + list(range(1_010, 1_022))
+                list(range(10, 22)) + list(range(1_010, 1_022)) + list(range(10, 22))
             ),
-            'Tumor_Ref_Count': [20] * 24,
-            'Tumor_Alt_Count': [5] * 24,
+            'Tumor_Ref_Count': [20] * 36,
+            'Tumor_Alt_Count': [5] * 36,
         })
         return sampletools.Sample(
             mutation_table,
@@ -70,59 +76,16 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
 
     def test_automatic_call_times_a_real_wgd_constrained_3_plus_1_gain(self):
         sample = self.make_sample()
-        original_geometry_sampling = (
-            gritictimer.Route.run_geometry_sampling
-        )
-        original_sample_mults = gritictimer.Route.sample_mults
-        constrained_geometry_calls = []
-
-        def bounded_geometry_sampling(
-            route,
-            wgd_timing_distribution,
-            *args,
-            **kwargs,
-        ):
-            return original_geometry_sampling(
-                route,
-                wgd_timing_distribution,
-                samples_per_run=32,
-                max_samples=32,
-                density_cut_off=0.0,
-            )
-
-        def track_constraint_use(route, wgd_timing, n_samples):
-            if route.wgd_status and route.major_cn == 3:
-                combined_matrix, combined_sum = (
-                    route.route_tree.get_combined_constraints(wgd_timing)
-                )
-                wgd_matrix = route.route_tree.wgd_constraint_matrix
-                constrained_geometry_calls.append((
-                    wgd_timing,
-                    combined_matrix.shape[0],
-                    combined_sum.copy(),
-                    0 if wgd_matrix is None else wgd_matrix.shape[0],
-                    route.route_tree.sum_constraint_matrix.shape[0],
-                ))
-            return original_sample_mults(route, wgd_timing, n_samples)
-
-        with tempfile.TemporaryDirectory() as temporary_directory, (
-            mock.patch.object(
-                gritictimer.Route,
-                'run_geometry_sampling',
-                autospec=True,
-                side_effect=bounded_geometry_sampling,
-            )
-        ), mock.patch.object(
-            gritictimer.Route,
-            'sample_mults',
-            autospec=True,
-            side_effect=track_constraint_use,
-        ):
+        classifier = gritictimer.RouteClassifier(3, 1, True, 'Default')
+        route_trees = {r.short_id:r.route_tree for r in classifier.routes.values()}
+        constrained = 0
+        with tempfile.TemporaryDirectory() as temporary_directory:
             gritictimer.process_sample(
                 sample,
                 sample_dir=Path(temporary_directory) / sample.sample_id,
                 wgd_count=None,
                 random_seed=8128,
+                write_diagnostics=True,
             )
             output_directory = Path(temporary_directory) / sample.sample_id
 
@@ -152,10 +115,20 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
                 / 'AUTO_WGD_COMPLEX_gain_timing_table_wgd_segments.tsv',
                 sep='\t',
             )
-            self.assertEqual(candidate_table['Segment_ID'].tolist(), [
-                '1-0-1000',
-            ])
+            self.assertEqual(set(candidate_table['Segment_ID']), {'1-0-1000', '2-0-1000'})
             self.assertTrue(candidate_table['Intersecting'].all())
+
+            timing_directory = output_directory / 'AUTO_WGD_COMPLEX_timing_dicts'
+            wgd_grid = np.load(timing_directory / 'WGD_timing_quantiles.npy', allow_pickle=False)
+            self.assertEqual(wgd_grid.shape, (500,))
+            self.assertTrue(np.all(np.diff(wgd_grid) > 0))
+            self.assertTrue(np.all((0 <= wgd_grid) & (wgd_grid <= 1)))
+            for minor_cn in (1, 2):
+                paths = timingio.get_timing_archive_paths(timing_directory, f'WGD_minor_cn_{minor_cn}')
+                pooled, = timingio.load_timing_archive(*paths).values()
+                self.assertEqual(pooled['Timing'].shape, (1_000, 1))
+                self.assertEqual(pooled['Target_Minor_CN'].item(), minor_cn)
+                self.assertEqual(pooled['Model_Minor_CN'].item(), 0 if minor_cn == 2 else minor_cn)
 
             route_table = pd.read_csv(
                 output_directory / 'AUTO_WGD_COMPLEX_route_table.tsv',
@@ -167,6 +140,20 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
                 {'1-1000-1200'},
             )
             self.assertTrue(route_table['WGD_Status'].all())
+            diagnostics_path = output_directory / 'AUTO_WGD_COMPLEX_gritic_diagnostics.json'
+            diagnostics = json.loads(diagnostics_path.read_text())
+            info = diagnostics['analysis']['route_inference']['1-1000-1200']
+            self.assertEqual(set(info['methods']), {'Quadrature', 'Waste_Free_SMC'})
+            for method, routes in info['methods'].items():
+                expected = {key for key, tree in route_trees.items()
+                            if (len(tree.timeable_nodes) == 1) == (method == 'Quadrature')}
+                self.assertEqual(set(routes), expected)
+            precision = info['precision']
+            self.assertEqual((precision['ancestors'], precision['populations']), (256, 4))
+            self.assertEqual(set(precision), {'ancestors', 'populations', 'odds_se', 'timing_se', 'met'})
+            self.assertIsInstance(precision['met'], bool)
+            for field in ('odds_se', 'timing_se'):
+                self.assertTrue(np.isfinite(precision[field]))
             self.assertTrue(
                 route_table[
                     ['WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High']
@@ -189,33 +176,29 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
                 manifest_path,
             )
             self.assertEqual(set(timing_hierarchy), set(route_table['Route']))
-            for route_timing in timing_hierarchy.values():
+            for route_id, route_timing in timing_hierarchy.items():
                 wgd_timing = route_timing['WGD_Timing']
                 self.assertEqual(
                     wgd_timing.shape,
                     (gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT,),
                 )
                 self.assertTrue(np.isfinite(wgd_timing).all())
-                self.assertTrue(((0 <= wgd_timing) & (wgd_timing <= 1)).all())
+                self.assertTrue(np.isin(wgd_timing, wgd_grid).all())
 
-        self.assertTrue(constrained_geometry_calls)
-        self.assertTrue(
-            all(np.isfinite(observation[0]) for observation in constrained_geometry_calls)
-        )
-        actual_wgd_constraints = [
-            observation
-            for observation in constrained_geometry_calls
-            if observation[3] > 0
-        ]
-        self.assertTrue(actual_wgd_constraints)
-        for wgd_timing, row_count, constraint_sum, wgd_rows, sum_rows in (
-            actual_wgd_constraints
-        ):
-            self.assertEqual(row_count, sum_rows + wgd_rows)
-            np.testing.assert_allclose(
-                constraint_sum[-wgd_rows:],
-                wgd_timing,
-            )
+                # Reconstruct the archived joint draw and verify every edge
+                # against the WGD time of that same particle.
+                tree = route_trees[route_id]
+                self.assertGreater(np.unique(wgd_timing).size, 1)
+                if tree.wgd_nodes:
+                    constrained += 1
+                    gains = dict(zip(route_timing['Timing_Node_ID'].tolist(), route_timing['Timing'].T))
+                    self.assertEqual(set(gains), set(tree.timeable_nodes))
+                    ends = {node:np.ones_like(wgd_timing) for node in tree.non_phased_node_order}
+                    ends.update(gains)
+                    ends.update({node:wgd_timing for node in tree.wgd_nodes})
+                    for parent, child in tree.main_tree.edges:
+                        self.assertTrue(np.all(ends[parent] <= ends[child] + 1e-8))
+        self.assertGreater(constrained, 0)
 
 
 class WGDRunDecisionTest(unittest.TestCase):
@@ -239,25 +222,28 @@ class WGDRunDecisionTest(unittest.TestCase):
         )
         active = [patcher.start() for patcher in patchers]
         try:
-            gritictimer._run_sample(
-                sample,
-                Path('output'),
-                Path('timing'),
-                0.6,
-                wgd_count,
-                gritictimer.DEFAULT_TIMING_INTERVALS,
-                gritictimer.DEFAULT_SUBCLONE_FRACTION_PRIOR,
-                gritictimer.DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
-                major_cn_mode,
-                rng=np.random.default_rng(8128),
-            )
+            with tempfile.TemporaryDirectory() as directory:
+                timing_dir = Path(directory) / 'timing'
+                timing_dir.mkdir()
+                gritictimer._run_sample(
+                    sample,
+                    Path(directory),
+                    timing_dir,
+                    0.6,
+                    wgd_count,
+                    gritictimer.DEFAULT_TIMING_INTERVALS,
+                    gritictimer.DEFAULT_SUBCLONE_FRACTION_PRIOR,
+                    gritictimer.DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
+                    major_cn_mode,
+                    rng=np.random.default_rng(8128),
+                )
         finally:
             for patcher in reversed(patchers):
                 patcher.stop()
         return active
 
     def test_automatic_low_overlap_call_falls_back_to_non_wgd(self):
-        wgd_distribution = np.array([0.2, 0.4, 0.6])
+        wgd_distribution = _uniform_posterior(0.2, 0.6)
         with self.assertWarnsRegex(
             UserWarning,
             'overlap proportion is less than 0.6',
@@ -299,7 +285,7 @@ class WGDRunDecisionTest(unittest.TestCase):
             ) = self.run_sample_with_patches(
                 major_cn_mode=1,
                 wgd_count=None,
-                wgd_result=(np.array([0.5]), ['unused'], 1.0, 0.5),
+                wgd_result=None,
             )
 
         self.assertEqual(caught, [])
@@ -319,7 +305,7 @@ class WGDRunDecisionTest(unittest.TestCase):
         self.assertIs(write_args[4], False)
 
     def test_accepted_automatic_call_forwards_distribution_and_exclusions(self):
-        wgd_distribution = np.array([0.2, 0.4, 0.6])
+        wgd_distribution = _uniform_posterior(0.2, 0.6)
         with warnings.catch_warnings(record=True) as caught_warnings:
             warnings.simplefilter('always')
             (
@@ -347,7 +333,7 @@ class WGDRunDecisionTest(unittest.TestCase):
             excluded_segment_ids=['non-overlapping-segment'],
         )
         process_args = process_segments.call_args.args
-        self.assertIs(process_args[1], wgd_distribution)
+        np.testing.assert_allclose(process_args[1], 0.2 + 0.4 * (np.arange(500) + 0.5) / 500)
         self.assertIs(process_args[5], True)
         write_args = write_call.call_args.args
         self.assertEqual(write_args[1:4], (0.8, 0.35, 2))
@@ -367,7 +353,7 @@ class WGDRunDecisionTest(unittest.TestCase):
             ) = self.run_sample_with_patches(
                 major_cn_mode=1,
                 wgd_count=1,
-                wgd_result=(np.array([0.5]), [], 1.0, 0.5),
+                wgd_result=(_uniform_posterior(0.2, 0.6), [], 1.0, 0.5),
             )
 
         time_wgd.assert_called_once()
@@ -387,7 +373,7 @@ class WGDRunDecisionTest(unittest.TestCase):
             ) = self.run_sample_with_patches(
                 major_cn_mode=2,
                 wgd_count=0,
-                wgd_result=(np.array([0.5]), [], 1.0, 0.5),
+                wgd_result=None,
             )
 
         time_wgd.assert_not_called()
@@ -452,11 +438,8 @@ class WGDCandidateOrchestrationTest(unittest.TestCase):
             observed_overlap_inputs['width'] = dict(segment_width_store)
             return ['minor-1-a', 'minor-2'], 130, 0.3
 
-        pooled_distributions = [
-            np.array([0.25, 0.3]),
-            np.array([0.28, 0.32]),
-        ]
-        combined_distribution = np.array([0.275, 0.31])
+        pooled_distributions = [mock.sentinel.minor_one_marginal, mock.sentinel.minor_two_marginal]
+        combined_distribution = mock.sentinel.pooled_posterior
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
             gritictimer,
@@ -490,7 +473,7 @@ class WGDCandidateOrchestrationTest(unittest.TestCase):
             return_value=pooled_distributions,
         ) as pool_segments, mock.patch.object(
             gritictimer,
-            'get_combined_distribution',
+            'WGDPosterior',
             return_value=combined_distribution,
         ) as combine_distributions:
             result = gritictimer.time_wgd_major_cn_2(
@@ -503,7 +486,7 @@ class WGDCandidateOrchestrationTest(unittest.TestCase):
                 sep='\t',
             )
 
-        np.testing.assert_array_equal(result[0], combined_distribution)
+        self.assertIs(result[0], combined_distribution)
         self.assertEqual(result[1], [
             'minor-1-nonfinite',
             'minor-0',
@@ -551,9 +534,7 @@ class WGDCandidateOrchestrationTest(unittest.TestCase):
         )
         self.assertIs(pool_segments.call_args.args[1], sample.subclone_table)
         self.assertEqual(pool_segments.call_args.args[2], sample.purity)
-        combine_distributions.assert_called_once_with(
-            pooled_distributions, rng=mock.ANY,
-        )
+        combine_distributions.assert_called_once_with(pooled_distributions)
 
         self.assertEqual(len(candidate_output), 4)
         self.assertEqual(
@@ -656,8 +637,8 @@ class CombinedWGDSegmentTest(unittest.TestCase):
             self.segment('minor-0', 0, 30),
             self.segment('minor-1-b', 1, 40),
         ]
-        first_result = np.array([0.1, 0.2])
-        second_result = np.array([0.3, 0.4])
+        first_result = mock.sentinel.minor_zero_marginal
+        second_result = mock.sentinel.minor_one_marginal
         with mock.patch.object(
             gritictimer,
             '_time_combined_wgd_segment',

@@ -24,7 +24,10 @@ from gritic.sampletools import (
     Segment,
     get_major_cn_mode,
 )
-from gritic import dataloader, outputtools, tableio, timingio, validation
+from gritic import dataloader, outputtools, route_inference, tableio, timingio, validation
+from gritic.route_geometry import RouteProblem
+from gritic.route_quadrature import solve_quadrature
+from gritic.wgd_posterior import WGDPosterior
 from gritic.diagnostics import RunDiagnostics, write_diagnostics as publish_diagnostics
 from gritic.outcomes import IneligibleSampleError
 from gritic.distributiontools import (
@@ -67,7 +70,6 @@ logger = logging.getLogger(__name__)
 MIN_WGD_MUTATIONS = 10
 ROUTE_CONDITIONAL_SAMPLE_COUNT = 1000
 NO_GAIN_CLONE_SHARE_PROPOSAL_COUNT = 50_500
-COMBINED_WGD_SAMPLE_COUNT = 500
 _INITIAL_DENSITY_EVALUATION_BATCH_COUNT = 101
 _MAX_DENSITY_RETRY_DELAY_SECONDS = 30.0
 _DENSITY_RUNTIME_MULTIPLIER = 5.0
@@ -285,6 +287,9 @@ class Route:
         self.density = None
         self.density_high = None
         self.run_time = np.nan
+        self.inference_method = None
+        self.smc_precision = None
+        self.timing_marginal = None
 
     def get_average_events(self, event_type):
         if self.n_events_store is None:
@@ -787,6 +792,9 @@ class Route:
         self.density = mirror_route.density
         self.density_high = mirror_route.density_high
         self.unphased_mirror_source = mirror_route
+        self.inference_method = mirror_route.inference_method
+        self.smc_precision = mirror_route.smc_precision
+        self.timing_marginal = mirror_route.timing_marginal
 
     def run_sampling(
         self,
@@ -821,22 +829,21 @@ class Route:
             )
             return clone_share
 
-        alpha = None
-        if n_subclones > 0:
-            sample_clone_fractions = get_sample_clone_fractions(subclone_table)
-            subclonal_correction_array = None
-            if subclone_fraction_prior == 'adjusted':
-                subclonal_correction_array = (
-                    mult_probabilities.get_subclonal_correction_array(
-                        subclone_table
-                    )
-                )
-            alpha = get_clone_share_prior_alpha(
-                sample_clone_fractions,
-                subclonal_correction_array,
-                subclone_fraction_prior,
+        if self.route_tree.timeable_nodes:
+            if proposal_geometry is not None or clone_share is not None:
+                raise ValueError("Precomputed IS proposals apply only to zero-gain routes")
+            fit_gain_routes(
+                {self.route_id: self}, mult_probabilities, subclone_table,
+                wgd_timing_distribution, subclone_fraction_prior, {self.route_id: 1.0},
             )
+            return None
 
+        self.inference_method = (
+            'Uniform_No_Gain' if self.is_uniform_no_gain else 'Importance_Sampling'
+        )
+        alpha = _route_share_alpha(
+            mult_probabilities, subclone_table, subclone_fraction_prior,
+        )
         if self.is_uniform_no_gain:
             return self.run_uniform_no_gain_sampling(
                 mult_probabilities,
@@ -1628,13 +1635,102 @@ class RouteClassifier:
         return timing_dict
 
 
+def _route_share_alpha(mult_probabilities, subclone_table, mode):
+    if subclone_table is None or len(subclone_table.index) == 0:
+        return np.ones(1)
+    correction = None
+    if mode == 'adjusted':
+        correction = mult_probabilities.get_subclonal_correction_array(subclone_table)
+    fractions = get_sample_clone_fractions(subclone_table)
+    return get_clone_share_prior_alpha(fractions, correction, mode)
+
+
+def _store_gain_fit(route, problem, result, method, precision=None):
+    log_evidence, gains, wgd, shares, seconds = result
+    start = time.perf_counter()
+    if len(gains) != ROUTE_CONDITIONAL_SAMPLE_COUNT:
+        ids = route_inference.stratified_indices(
+            gains, ROUTE_CONDITIONAL_SAMPLE_COUNT, route.rng,
+        )
+        gains, wgd, shares = gains[ids], wgd[ids], shares[ids]
+    times, mults = problem.states(gains, wgd, shares)
+    route.log_evidence = float(log_evidence)
+    route.n_subclones = len(problem.alpha) - 1
+    route.node_timing = times.T
+    route.wgd_timing_store = wgd
+    route.mult_store = mults
+    route.n_events_store = route.get_n_events_estimate(route.node_timing, wgd)
+    route.density = route.density_high = np.nan
+    route.inference_method = method
+    route.smc_precision = precision
+    route.run_time = seconds + (time.perf_counter() - start)
+
+
+def fit_gain_routes(
+    routes, mult_probabilities, subclone_table, wgd, prior_mode, prior_weights,
+):
+    """Fit a segment's positive-dimensional routes, conditioning on completed zero-gain fits."""
+    alpha = _route_share_alpha(mult_probabilities, subclone_table, prior_mode)
+    phased = Route._contains_phased_mutations(mult_probabilities)
+    mixed_with_smc = any(len(route.route_tree.timeable_nodes) > 1 for route in routes.values())
+    quadrature_draws = route_inference.GRID if mixed_with_smc else ROUTE_CONDITIONAL_SAMPLE_COUNT
+    fixed = {}
+    problems = {}
+    aliases = {}
+    for key in sorted(routes):
+        route = routes[key]
+        if not route.route_tree.timeable_nodes:
+            fixed[key] = (route.log_evidence, None)
+            continue
+        mirror = route.mirror_route_id
+        if not phased and mirror in routes and mirror < key:
+            aliases[key] = mirror
+            continue
+        problem = RouteProblem(route, mult_probabilities, alpha, wgd)
+        if problem.n_gains == 1:
+            start = time.perf_counter()
+            logz, gains, wgds, shares, marginal = solve_quadrature(
+                problem, route.rng, quadrature_draws,
+            )
+            # Only the major-CN-two class fits supply a sample WGD density.
+            # The much larger WGD-conditioned meshes can be released here.
+            if route.major_cn == 2 and not route.wgd_status:
+                route.timing_marginal = marginal
+            del marginal
+            elapsed = time.perf_counter() - start
+            if mixed_with_smc:
+                # Quantile-stratified draws approximate the fixed route's
+                # gain CDF for the segment-level mixture precision check.
+                grid = route_inference.GRID
+                bins = np.clip(np.rint(gains[:, 0] * grid).astype(int), 0, grid)
+                fixed[key] = (logz, np.bincount(bins, minlength=grid + 1) / len(gains))
+            result = (logz, gains, wgds, shares, elapsed)
+            _store_gain_fit(route, problem, result, 'Quadrature')
+        else:
+            problems[key] = problem
+    if problems:
+        weights = [
+            (aliases.get(key, key), weight) for key, weight in prior_weights.items()
+        ]
+        results, diagnostics = route_inference.solve_routes(
+            problems, fixed, weights, ROUTE_CONDITIONAL_SAMPLE_COUNT,
+        )
+        for key, result in results.items():
+            _store_gain_fit(
+                routes[key], problems[key], result, 'Waste_Free_SMC', diagnostics,
+            )
+    for key, source in aliases.items():
+        start = time.perf_counter()
+        target = routes[key]
+        target.n_subclones = len(alpha) - 1
+        target._reuse_fitted_unphased_mirror(routes[source], target.n_subclones)
+        target.run_time = time.perf_counter() - start
+
 
 def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
-    """Fit equal-geometry classifiers while retaining one route store at a time.
+    """Fit classifiers sharing a catalogue, then check SMC precision per segment.
 
-    Each job is ``(classifier, multiplicity_probabilities, subclone_table)``.
-    Route geometry is generated once per copy-number state, then segment-specific
-    clone fractions and likelihoods are applied independently.
+    Zero-gain IS routes share their proposal geometry across compatible jobs.
     """
     classifier_jobs = list(classifier_jobs)
     if not classifier_jobs:
@@ -1678,6 +1774,12 @@ def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
                 'Every balanced ordered route must have its mirror in the '
                 'route classifier'
             )
+
+        if source_reference.route_tree.timeable_nodes:
+            if (mirror_route_id is not None
+                    and reference_classifier.routes[mirror_route_id].mirror_route_id != source_route_id):
+                raise ValueError('Balanced route mirror relationships must be reciprocal')
+            continue
 
         source_geometry = None
         shared_geometry_time = 0.0
@@ -1740,7 +1842,13 @@ def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
             processed_route_ids.add(mirror_route_id)
         del source_geometry, target_geometry
 
-    for classifier, _, _ in classifier_jobs:
+    for classifier, mult_probabilities, subclone_table in classifier_jobs:
+        if any(route.route_tree.timeable_nodes for route in classifier.routes.values()):
+            fit_gain_routes(
+                classifier.routes, mult_probabilities, subclone_table, wgd_timing_distribution,
+                classifier.subclone_fraction_prior,
+                {key: classifier.get_route_prior_weight(route) for key, route in classifier.routes.items()},
+            )
         classifier._finalize_fit()
 
 
@@ -2620,23 +2728,17 @@ def _open_segment_table(path, columns):
 
 
 def get_wgd_info(
-    wgd_timing_distribution,
+    wgd_posterior,
     interval=DEFAULT_TIMING_INTERVALS.sample_wgd,
     rounding_digits=3,
 ):
-    if wgd_timing_distribution is None:
+    if wgd_posterior is None:
         wgd_timing = np.nan
         wgd_timing_ci_high = np.nan
         wgd_timing_ci_low = np.nan
     else:
-        wgd_timing = np.round(
-            np.median(wgd_timing_distribution),
-            rounding_digits,
-        )
-        wgd_timing_ci_low, wgd_timing_ci_high = get_interval_bounds(
-            wgd_timing_distribution,
-            interval,
-        )
+        wgd_timing = np.round(wgd_posterior.quantile(0.5), rounding_digits)
+        wgd_timing_ci_low, wgd_timing_ci_high = wgd_posterior.interval(interval)
         wgd_timing_ci_low = np.round(
             wgd_timing_ci_low,
             rounding_digits,
@@ -2662,36 +2764,6 @@ def get_potential_wgd_segments(
         if segment.major_cn ==2 and segment.n_mutations >= min_wgd_mutations and segment.chromosome in valid_autosomes:
             potential_wgd_segments.append(segment)
     return potential_wgd_segments
-
-def get_combined_distribution(
-    distributions,
-    n_samples=COMBINED_WGD_SAMPLE_COUNT,
-    eps=1e-300,
-    *,
-    rng=None,
-):
-    if rng is None:
-        rng = np.random.default_rng()
-    bins = np.linspace(0,1,201)
-    bin_mid_points = (bins[1:]+bins[:(bins.size-1)])/2
-    binned_distributions = []
-    for distribution in distributions:
-        distribution = np.clip(distribution,eps,1.0-eps)
-        binned_distribution = np.histogram(distribution,bins=bins)[0]
-        binned_distribution = binned_distribution/np.sum(binned_distribution)
-        binned_distributions.append(binned_distribution)
-    binned_distributions = np.array(binned_distributions)
-    binned_distributions = np.log(binned_distributions+eps)
-    
-    combined_distribution = np.sum(binned_distributions,axis=0)
-
-    combined_distribution = np.exp(combined_distribution-logsumexp(combined_distribution))
-   
-    combined_distribution_samples = rng.choice(
-        bin_mid_points, p=combined_distribution, size=n_samples, replace=True,
-    )
-    return combined_distribution_samples
-
 
 def _get_wgd_timing_model(segment):
     """Return the copy-number geometry and likelihood store for WGD timing.
@@ -2896,7 +2968,7 @@ def time_wgd_major_cn_2(
     overlapping_segments = [segment for segment in potential_wgd_segments if segment.segment_id in segments_with_max_overlap]
     non_overlapping_segment_ids = [segment.segment_id for segment in potential_wgd_segments if segment.segment_id not in segments_with_max_overlap]
     
-    cn_distributions = get_combined_segment_timing_cn_2(
+    class_marginals = get_combined_segment_timing_cn_2(
         overlapping_segments,
         sample.subclone_table,
         sample.purity,
@@ -2905,11 +2977,8 @@ def time_wgd_major_cn_2(
         unordered_balanced_route_prior=unordered_balanced_route_prior,
         rng=rng,
     )
-    wgd_timing_distribution = get_combined_distribution(
-        cn_distributions, rng=rng,
-    )
-    
-    return wgd_timing_distribution,non_overlapping_segment_ids,overlap_proportion,best_overlap_timing
+    posterior = WGDPosterior(class_marginals)
+    return posterior, non_overlapping_segment_ids, overlap_proportion, best_overlap_timing
 
 
 def _time_combined_wgd_segment(
@@ -2976,7 +3045,8 @@ def _time_combined_wgd_segment(
         timing_dict_dir,
         f'WGD_minor_cn_{minor_cn}',
     )
-    return classifier.get_best_timing()[0]
+    route, = classifier.routes.values()
+    return route.timing_marginal
 
 
 
@@ -3037,10 +3107,10 @@ def get_combined_segment_timing_cn_2(
         )
     combined_mutation_table = pd.concat(mutation_tables)
     assert len(combined_mutation_table['Major_CN'].unique()) ==1
-    segment_timing_store = []
+    class_marginals = []
     grouped_mutations = combined_mutation_table.groupby('Minor_CN')
     for minor_cn, minor_cn_mutation_table in grouped_mutations:
-        segment_timing_store.append(
+        class_marginals.append(
             _time_combined_wgd_segment(
                 minor_cn,
                 minor_cn_mutation_table,
@@ -3057,7 +3127,7 @@ def get_combined_segment_timing_cn_2(
             )
         )
     
-    return segment_timing_store
+    return class_marginals
 
 
 def check_permitted_cn_state(major_cn,minor_cn,wgd_status):
@@ -3199,6 +3269,13 @@ def _write_segment_results(
 
     write_route_table(segment_route_table, route_output, header=False)
     write_gain_timing_table(segment_timing_table, timing_output, header=False)
+    methods = {}
+    precision = None
+    for route, _ in classifier._get_output_routes():
+        methods.setdefault(route.inference_method, []).append(route.short_id)
+        if route.smc_precision is not None:
+            precision = route.smc_precision
+    return {'methods': methods, 'precision': precision}
 
 
 def process_segments(
@@ -3226,6 +3303,7 @@ def process_segments(
 
     route_table_path = output_dir/f"{sample_id}_route_table.tsv"
     timing_table_path = output_dir/f"{sample_id}_gain_timing_table.tsv"
+    inference_summary = {}
 
     with (
         _open_segment_table(route_table_path, ROUTE_TABLE_COLUMNS) as route_output,
@@ -3313,7 +3391,7 @@ def process_segments(
                     classifier_jobs,
                 ):
                     logger.info('Writing gained segment: %s', segment)
-                    _write_segment_results(
+                    inference_summary[segment.segment_id] = _write_segment_results(
                         segment,
                         classifier,
                         output_dir,
@@ -3327,6 +3405,7 @@ def process_segments(
                     )
                 del classifier_jobs
                 del classifier
+    return inference_summary
 
 
 def _run_sample(
@@ -3355,7 +3434,7 @@ def _run_sample(
 
         if wgd_count == 1:
             (
-                wgd_timing_distribution,
+                wgd_posterior,
                 non_overlapping_segment_ids,
                 overlap_proportion,
                 best_overlap_timing,
@@ -3371,19 +3450,19 @@ def _run_sample(
             wgd_status = True
         else:
             wgd_status = False
-            wgd_timing_distribution = None
+            wgd_posterior = None
             non_overlapping_segment_ids = []
             best_overlap_timing = np.nan
             overlap_proportion = np.nan
     elif major_cn_mode == 1:
         wgd_status = False
-        wgd_timing_distribution = None
+        wgd_posterior = None
         non_overlapping_segment_ids = []
         best_overlap_timing = np.nan
         overlap_proportion = np.nan
     else:
         (
-            wgd_timing_distribution,
+            wgd_posterior,
             non_overlapping_segment_ids,
             overlap_proportion,
             best_overlap_timing,
@@ -3405,16 +3484,22 @@ def _run_sample(
                 'treated as a non-WGD sample. Proceed with caution in '
                 'downstream analysis for this sample'
             )
-            wgd_timing_distribution = None
+            wgd_posterior = None
             non_overlapping_segment_ids = []
             wgd_status = False
         else:
             wgd_status = True
 
     wgd_info = get_wgd_info(
-        wgd_timing_distribution,
+        wgd_posterior,
         interval=interval_config.sample_wgd,
     )
+    wgd_timing_distribution = None
+    if wgd_posterior is not None:
+        wgd_timing_distribution = wgd_posterior.representative_times()
+        timingio.write_wgd_timing_quantiles(timing_dict_dir, wgd_timing_distribution)
+    else:
+        (timing_dict_dir / timingio.WGD_TIMING_QUANTILES_FILE).unlink(missing_ok=True)
     write_wgd_calling_info(
         wgd_info,
         overlap_proportion,
@@ -3432,7 +3517,7 @@ def _run_sample(
 
     route_table_path = output_dir/f'{sample.sample_id}_route_table.tsv'
     timing_table_path = output_dir/f'{sample.sample_id}_gain_timing_table.tsv'
-    process_segments(
+    inference_summary = process_segments(
         timeable_complex_segments,
         wgd_timing_distribution,
         output_dir,
@@ -3475,6 +3560,7 @@ def _run_sample(
                 sample_posterior_table_summary,
                 posterior_table_summary_path,
             )
+    return inference_summary
 
 
 def process_sample(
@@ -3612,7 +3698,7 @@ def process_sample(
         )
     _write_tsv(sample_subclone_table, sample_subclone_table_path)
 
-    _run_sample(
+    inference_summary = _run_sample(
         sample,
         output_dir,
         timing_dict_dir,
@@ -3640,6 +3726,7 @@ def process_sample(
         pd.to_numeric(route_table['Density'], errors='coerce')
         if 'Density' in route_table else pd.Series(dtype=float)
     )
+    defined_density = density.dropna()
     preprocessing_names = (
         'purity', 'sex', 'autosome_count', 'merge_cn', 'max_merge_gap',
         'apply_reads_correction', 'drop_unmatched_snvs',
@@ -3704,9 +3791,10 @@ def process_sample(
                 if 'Segment_ID' in route_table else 0
             ),
             'routes': len(route_table),
+            'route_inference': inference_summary,
             'route_sampling_density': {
-                'minimum': None if density.empty else density.min(),
-                'median': None if density.empty else density.median(),
+                'minimum': None if defined_density.empty else defined_density.min(),
+                'median': None if defined_density.empty else defined_density.median(),
                 'undefined': int(density.isna().sum()),
             },
             'wgd': calling_info,

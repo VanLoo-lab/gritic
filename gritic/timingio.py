@@ -18,6 +18,8 @@ TIMING_ARCHIVE_FORMAT = 'gritic_timing_archive'
 # consumers do not need to import GRITIC's inference or route-tree machinery.
 TIMING_ARCHIVE_SUFFIX = '_timing_dict.npz'
 TIMING_MANIFEST_SUFFIX = '_timing_dict.manifest.json'
+WGD_TIMING_QUANTILES_FILE = 'WGD_timing_quantiles.npy'
+WGD_TIMING_QUANTILE_COUNT = 500
 
 # Finite route-particle timings within this absolute distance of the unit
 # interval are numerical boundary noise.  GRITIC serialization and MUTIC
@@ -169,6 +171,35 @@ def _temporary_path(target_path):
     )
     os.close(descriptor)
     return Path(temporary_name)
+
+
+def _validate_wgd_quantiles(values):
+    values = np.asarray(values)
+    if (values.dtype.kind != 'f' or values.shape != (WGD_TIMING_QUANTILE_COUNT,)
+            or not np.isfinite(values).all() or np.any(np.diff(values) < 0)
+            or values[0] < 0 or values[-1] > 1):
+        raise ValueError(f'{WGD_TIMING_QUANTILES_FILE} requires {WGD_TIMING_QUANTILE_COUNT} '
+                         'sorted, finite floating-point times in [0, 1]')
+    return values
+
+
+def write_wgd_timing_quantiles(directory, values):
+    """Save the exact equal-weight WGD times used by the segment fits."""
+    values = _validate_wgd_quantiles(values)
+    path = Path(directory) / WGD_TIMING_QUANTILES_FILE
+    temporary = _temporary_path(path)
+    try:
+        with temporary.open('wb') as stream:
+            np.save(stream, values, allow_pickle=False)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def load_wgd_timing_quantiles(directory):
+    path = Path(directory) / WGD_TIMING_QUANTILES_FILE
+    with path.open('rb') as stream:
+        return _validate_wgd_quantiles(np.load(stream, allow_pickle=False))
 
 
 def _file_sha256(path):

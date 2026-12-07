@@ -13,6 +13,7 @@ import pandas as pd
 
 from gritic import gritictimer
 from gritic.distributiontools import IntervalSpec
+from gritic.route_quadrature import TimingMarginal
 
 
 class CloneFractionAndRouteBasicsTest(unittest.TestCase):
@@ -42,6 +43,9 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
             'unphased_mirror_source',
             'density',
             'density_high',
+            'inference_method',
+            'smc_precision',
+            'timing_marginal',
         ):
             self.assertIsNone(getattr(route, attribute), attribute)
         self.assertTrue(np.isnan(route.run_time))
@@ -49,9 +53,15 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
         route.log_evidence = 5
         route.node_timing = np.ones((1, 1))
         route.run_time = 1
+        route.inference_method = 'Waste_Free_SMC'
+        route.smc_precision = {'met': True}
+        route.timing_marginal = mock.sentinel.marginal
         route.reset_fit()
         self.assertIsNone(route.log_evidence)
         self.assertIsNone(route.node_timing)
+        self.assertIsNone(route.inference_method)
+        self.assertIsNone(route.smc_precision)
+        self.assertIsNone(route.timing_marginal)
         self.assertTrue(np.isnan(route.run_time))
 
     def test_average_events_and_node_timing_before_and_after_fit(self):
@@ -164,7 +174,7 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
 
 class ProposalGeometryValidationTest(unittest.TestCase):
     def setUp(self):
-        classifier = gritictimer.RouteClassifier(2, 1, False, 'No_WGD')
+        classifier = gritictimer.RouteClassifier(2, 1, True, 'Only_WGD')
         self.route = next(iter(classifier.routes.values()))
         self.geometry = gritictimer.ProposalGeometry(
             mult_store=np.ones((2, 5)),
@@ -476,19 +486,23 @@ class TimerHelperTest(unittest.TestCase):
         self.assertEqual(result.loc[0, 'WGD_Timing_CI_High'], 0.8)
         self.assertTrue(result.loc[0, 'WGD_Status'])
 
-    def test_wgd_info_handles_absence_and_rounds_distribution_summary(self):
+    def test_wgd_info_uses_continuous_quantiles_and_configured_interval(self):
         missing = gritictimer.get_wgd_info(None)
         self.assertTrue(all(np.isnan(value) for value in missing.values()))
-        observed = gritictimer.get_wgd_info(
-            np.array([0.1111, 0.5555, 0.9999]),
-            interval=IntervalSpec(1),
-            rounding_digits=3,
-        )
-        self.assertEqual(observed, {
-            'WGD_Timing': 0.556,
-            'WGD_Timing_CI_Low': 0.111,
-            'WGD_Timing_CI_High': 1.0,
-        })
+        # Density 2t has quantile sqrt(q). Its shortest interval ends at 1.
+        posterior = gritictimer.WGDPosterior([TimingMarginal([0.], [1.], np.array([[0., .5, .5]]))])
+        for interval, bounds in (
+            (IntervalSpec(1), (0., 1.)),
+            (IntervalSpec(.8), (.316228, .948683)),
+            (IntervalSpec(.8, 'hpd'), (.447214, 1.)),
+        ):
+            with self.subTest(interval=interval):
+                observed = gritictimer.get_wgd_info(posterior, interval=interval, rounding_digits=6)
+                self.assertEqual(observed, {
+                    'WGD_Timing': .707107,
+                    'WGD_Timing_CI_Low': bounds[0],
+                    'WGD_Timing_CI_High': bounds[1],
+                })
 
     def test_potential_wgd_segments_filter_cn_mutations_and_autosomes(self):
         segments = [
