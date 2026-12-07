@@ -92,84 +92,47 @@ class UniformNoGainPredicateTest(unittest.TestCase):
 
 
 class UniformNoGainFitTest(unittest.TestCase):
-    def test_direct_fit_preserves_constant_geometry_state_order_and_weights(self):
-        proposals = np.array([
-            [0.8, 0.2],
-            [0.5, 0.5],
-            [0.3, 0.7],
-        ])
-        log_likelihoods = np.array([-2.0, -1.0, 0.0])
-        sampled_indices = np.resize(
-            np.array([2, 0, 1]),
-            gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT,
+    def test_wgd_atom_without_detectable_mutations_has_zero_posterior_mass(self):
+        probabilities = np.array([[.5, .5]])
+        corrections = np.array([1., 0.])
+        counts = np.ones(1, dtype=np.int64)
+        def unphased(value):
+            return dict(Non_Phased=value, Major=None, Minor=None, All=value)
+        store = MultProbabilityStore(unphased(probabilities), unphased(corrections),
+                                     unphased(counts), major_cn=2, minor_cn=0, n_subclones=0)
+        classifier = gritictimer.RouteClassifier(2, 0, True, 'Only_WGD',
+                                                 rng=np.random.default_rng(58081))
+        # At t=1 every mutation has multiplicity two and cannot be detected.
+        with np.errstate(invalid='raise', divide='raise'):
+            classifier.fit_routes(store, None, [.4, 1.])
+        route, = classifier.routes.values()
+        np.testing.assert_array_equal(route.wgd_timing_store, .4)
+        self.assertAlmostEqual(np.exp(route.log_evidence), .25, delta=.01)
+        with self.assertRaisesRegex(ValueError, 'All routes have zero'):
+            classifier.fit_routes(store, None, [1.])
+
+    def test_marked_zero_gain_route_samples_empirical_wgd_posterior(self):
+        class Likelihood:
+            use_major = use_minor = False
+
+            def evaluate_likelihood_array(self, states):
+                return np.log1p(6 * states[:, 1])
+
+        dates = np.array([.2, .2, .8])
+        classifier = gritictimer.RouteClassifier(
+            2, 0, True, 'Only_WGD', rng=np.random.default_rng(58031),
         )
-
-        class RecordingProbabilities:
-            def evaluate_likelihood_array(self, full_states):
-                self.full_states = full_states.copy()
-                return log_likelihoods.copy()
-
-        for minor_cn in (0, 1):
-            with self.subTest(minor_cn=minor_cn):
-                classifier = gritictimer.RouteClassifier(
-                    1,
-                    minor_cn,
-                    False,
-                    'Default',
-                )
-                route = next(iter(classifier.routes.values()))
-                probabilities = RecordingProbabilities()
-                expected_states = np.concatenate(
-                    [
-                        np.repeat(
-                            proposals[:, :1],
-                            2 + minor_cn,
-                            axis=1,
-                        ),
-                        proposals[:, 1:],
-                    ],
-                    axis=1,
-                )
-
-                with mock.patch.object(
-                    route,
-                    'simulate_clone_share',
-                    return_value=proposals.copy(),
-                ) as simulate_clone_share, mock.patch.object(
-                    route,
-                    'get_weighted_sample_indices',
-                    return_value=sampled_indices,
-                ) as get_weighted_sample_indices:
-                    route.run_uniform_no_gain_sampling(
-                        probabilities,
-                        alpha=np.array([1.8, 1.2]),
-                        n_subclones=1,
-                    )
-
-                simulate_clone_share.assert_called_once_with(
-                    mock.ANY,
-                    gritictimer.NO_GAIN_CLONE_SHARE_PROPOSAL_COUNT,
-                )
-                np.testing.assert_array_equal(
-                    probabilities.full_states,
-                    expected_states,
-                )
-                np.testing.assert_allclose(
-                    route.log_evidence,
-                    np.log(np.mean(np.exp(log_likelihoods))),
-                )
-                np.testing.assert_allclose(
-                    get_weighted_sample_indices.call_args.args[0],
-                    np.exp(log_likelihoods - np.max(log_likelihoods)),
-                )
-                self.assertEqual(
-                    get_weighted_sample_indices.call_args.args[1],
-                    proposals.shape[0],
-                )
-                np.testing.assert_array_equal(
-                    route.clone_share_store,
-                    proposals[sampled_indices],
-                )
+        classifier.fit_routes(Likelihood(), None, dates)
+        route, = classifier.routes.values()
+        self.assertEqual(route.inference_method, 'Waste_Free_SMC')
+        # Before this duplication a mutation has multiplicity two. After it,
+        # two copies accumulate multiplicity-one mutations.
+        likelihood = 1 + 6 * dates / (2 - dates)
+        self.assertAlmostEqual(np.exp(route.log_evidence), likelihood.mean(), delta=.07)
+        self.assertAlmostEqual(np.mean(route.wgd_timing_store == .8),
+                               likelihood[-1] / likelihood.sum(), delta=.035)
+        np.testing.assert_array_equal(route.get_node_timing(route.route_tree.wgd_nodes[0]),
+                                      route.wgd_timing_store)
 
     def test_clonal_fit_skips_geometry_and_has_no_particle_payload(self):
         classifier = gritictimer.RouteClassifier(
@@ -184,11 +147,8 @@ class UniformNoGainFitTest(unittest.TestCase):
         )
 
         with mock.patch.object(
-            gritictimer.Route,
-            'run_geometry_sampling',
-            side_effect=AssertionError(
-                'uniform no-gain fitting must not sample route geometry'
-            ),
+            gritictimer.route_inference, 'solve_routes',
+            side_effect=AssertionError('fully specified clonal state should be evaluated exactly'),
         ) as geometry_sampling:
             classifier.fit_routes(probabilities, None, None)
 
@@ -215,6 +175,7 @@ class UniformNoGainFitTest(unittest.TestCase):
             False,
             'Default',
             subclone_fraction_prior='supplied',
+            rng=np.random.default_rng(12588),
         )
         probabilities = make_multiplicity_probabilities(
             minor_cn=0,
@@ -225,32 +186,11 @@ class UniformNoGainFitTest(unittest.TestCase):
         })
         route = next(iter(classifier.routes.values()))
 
-        with mock.patch.object(
-            gritictimer.Route,
-            'run_geometry_sampling',
-            side_effect=AssertionError(
-                'uniform no-gain fitting must not sample route geometry'
-            ),
-        ) as geometry_sampling, mock.patch.object(
-            route,
-            'simulate_clone_share',
-            wraps=route.simulate_clone_share,
-        ) as simulate_clone_share:
-            classifier.fit_routes(
-                probabilities,
-                subclone_table,
-                None,
-            )
-
-        geometry_sampling.assert_not_called()
-        self.assertEqual(
-            simulate_clone_share.call_args.args[1],
-            gritictimer.NO_GAIN_CLONE_SHARE_PROPOSAL_COUNT,
-        )
-        self.assertEqual(
-            gritictimer.NO_GAIN_CLONE_SHARE_PROPOSAL_COUNT,
-            50_500,
-        )
+        classifier.fit_routes(probabilities, subclone_table, None)
+        self.assertEqual(route.inference_method, 'Waste_Free_SMC')
+        # With one mutation the evidence is the prior mean of its state mixture.
+        expected = (.25 * 1.8 + .75 * 1.2) / 3.
+        self.assertAlmostEqual(np.exp(route.log_evidence), expected, delta=.015)
         clone_shares = route.clone_share_store
         self.assertEqual(
             clone_shares.shape,

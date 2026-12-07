@@ -327,7 +327,8 @@ Append each suffix below to `SAMPLE_ID`. We recommend only considering gained se
 | [`_posterior_timing_table_summary_penalty_*.tsv`](#posterior-timing-summaries) | Main gain-timing summaries, with ordinary and penalized route weights. |
 | [`_route_table.tsv`](#_route_tabletsv) | Route probabilities and segment metadata. |
 | [`_gain_timing_table.tsv`](#_gain_timing_tabletsv) | Gain-node timing conditional on each route. |
-| [`_wgd_calling_info.json`](#_wgd_calling_infojson) | Sample WGD call and timing. |
+| [`_wgd_calling_info.json`](#_wgd_calling_infojson) | Sample WGD call, timing and interval settings. |
+| `_timing_dicts/WGD_timing_draws.npy` | Equal-weight SMC draws of the shared tumour WGD time for WGD-positive runs. |
 | [`_gritic_diagnostics.json`](#_gritic_diagnosticsjson) | Run settings, software, analysis summaries and execution measurements. |
 | [`_gain_timing_table_wgd_segments.tsv`](#_gain_timing_table_wgd_segmentstsv) | Preliminary segment timings used to evaluate WGD. |
 | [`_mutation_table.tsv`](#_mutation_tabletsv) | Processed mutations and downstream identifiers. |
@@ -365,7 +366,7 @@ Standard deviations describe the spread of the posterior draws, using the popula
 
 This table contains one row for each possible route of each timed segment, keyed by `(Sample_ID, Segment_ID, Route)`. Routes with no independently timeable gains are retained here.
 
-`Timing_Representation` is `Route_Particles` for ordinary gained routes and `Uniform_No_Gain` when every extant copy spans the `[0,1]` interval. The table stores ordinary `Probability` and post-hoc `Penalized_Probability`, average event and loss counts, runtime (`Time`), and segment and WGD metadata. `Density` records the timing-space density for routes using importance sampling.
+`Timing_Representation` is `Route_Particles` for ordinary gained routes and `Uniform_No_Gain` when every extant copy spans the `[0,1]` interval. The table stores ordinary `Probability` and post-hoc `Penalized_Probability`, average event and loss counts, runtime (`Time`), and segment and WGD metadata. Analytic uniform routes set `Density` to 1. Sampled routes leave it empty.
 
 `Route` is the nine-character identifier of the complete allele route in GRITIC's bundled [route catalogue](tools/README.md). The catalogue preserves ordered Major/Minor allele identity, parent–child edges, WGD labels, and the node identifiers used by gain timing tables and archives. GRITIC loads the precomputed topologies once per copy-number state and shares their structural data between segments. See [posterior sampling](#posterior-sampling) for the density diagnostic.
 
@@ -381,7 +382,7 @@ The remaining columns are `Node_Phasing`, `Timing` (the median), `Timing_Mean`, 
 
 ### _wgd_calling_info.json
 
-Keys are `WGD_Timing`, `WGD_Timing_CI_Low`, `WGD_Timing_CI_High`, `Major_CN_Mode`, `Overlap_Proportion`, `WGD_Status`, and `Best_Overlap_Timing`; missing or nonfinite numeric values are `null`.
+The JSON contains `WGD_Status`, `Major_CN_Mode`, `Overlap_Proportion`, `Best_Overlap_Timing`, `WGD_Timing`, `WGD_Timing_CI_Low`, and `WGD_Timing_CI_High`. Missing numeric values are `null`. A positive call also records `WGD_Timing_CI_Width` and `WGD_Timing_CI_Method`, so consumers can reproduce the interval from the saved draws.
 
 See [WGD timing estimation](#wgd-timing-estimation) for eligibility, the overlap decision, and the final timing estimate.
 
@@ -398,7 +399,8 @@ The report has format
 `gritic_run_diagnostics`. It records:
 
 - Sample identity, completion status and output paths.
-- For each timed segment, `analysis.route_inference` lists the route IDs fitted by each method. For SMC fits, `precision` records the ancestors per population (`ancestors`), independent populations per route (`populations`), estimated standard errors (`odds_se`, `timing_se`), and whether both precision checks passed (`met`).
+- For a called WGD, `analysis.wgd_inference` records the number of SMC populations and ancestors per population, the saved draw count, and the largest leave-one-population-out tail-equivalent CDF standard error (`timing_se`) evaluated at the pooled quantiles. `quantile_probabilities` gives the probabilities checked. `rejuvenation_steps` gives the number of posterior moves per saved draw. `max_start_correlation` measures the largest absolute correlation between starting and ending WGD times or their tail indicators. `met` records whether both precision checks passed.
+- For each timed segment, `analysis.route_inference` lists the route IDs fitted by each method. For SMC fits, `precision` records the ancestors per population (`ancestors`), independent populations per route (`populations`), estimated standard errors (`odds_se` in nats, `timing_se` as the endpoint CDF probability standard error at the pooled 2.5% and 97.5% limits), and whether both precision checks passed (`met`). With one supported route, `odds_se` is zero and `timing_se` determines whether the check passes.
 - The resolved random seed (including an automatically generated seed), WGD
   settings, timing intervals, priors and sample-preprocessing settings.
 - CLI input paths; Python API callers can supply these with the optional
@@ -493,9 +495,13 @@ GRITIC calculates the modal `Major_CN`, weighted by segment width, across the co
 
 `Best_Overlap_Timing` is the mutation-time point covered by the greatest total segment width across the candidate segments' internal WGD-overlap intervals. `Overlap_Proportion` is that covered width divided by the total width of eligible segments with finite intervals. An overlap of at least 60% gives an inferred WGD count of 1; a lower overlap gives 0 and emits a warning.
 
-GRITIC pools the overlapping segments by minor copy number and fits a timing density for each class, integrating over that class's clone shares. It multiplies the densities at the same continuous WGD time under a uniform timing prior. Each fitted density is piecewise linear. With up to three classes, two-point Gauss–Legendre quadrature integrates their product exactly between successive knots of the fitted curves.
+GRITIC pools the retained reads by minor copy number and fits one continuous WGD time shared by all contributing classes (`2+0`, `2+1`, and `2+2`). Each class has its own mutation-share vector with the configured Dirichlet prior. Each particle has a uniform prior on WGD time, and its log likelihood sums the grouped read log likelihoods of the classes at that time.
 
-For a WGD call, `WGD_Timing` is the pooled posterior median. Its configured equal-tailed or shortest contiguous interval is calculated directly from the continuous distribution. For downstream gain fits, GRITIC represents that distribution by 500 equally weighted times at the midpoints of equal-probability intervals (quantiles 0.001, 0.003, …, 0.999). The same times are saved in `SAMPLE_ID_timing_dicts/WGD_timing_quantiles.npy` for posterior histories. The per-class archives retain joint timing and multiplicity draws.
+The WGD fit starts with four independent SMC populations of 256 ancestors. GRITIC combines their terminal particles in proportion to each population's estimated evidence, weighting particles equally within a population. It estimates the Monte Carlo standard error of the empirical tail probability at the pooled 1st, 2.5th, 5th, 50th, 95th, 97.5th and 99th percentiles by leaving out each population in turn, scaling each probability $p$ by $\sqrt{0.025 \cdot 0.975 / (p(1-p))}$ so all seven checks enforce the same tail effective sample size. If any estimate exceeds 0.00375, it adds four populations at a time, up to sixteen.
+
+For a called WGD, GRITIC saves 4,096 equally weighted posterior draws in `SAMPLE_ID_timing_dicts/WGD_timing_draws.npy`. Each is the endpoint of a separate chain initialized from the pooled particles. A 1,024-chain pilot selects a chain length of 8 to 256 posterior moves. The pilot monitors the correlation of starting and ending WGD times and indicators for the seven quantile cutoffs, with a target absolute correlation of at most 0.08. The saved chains each use the selected length. An unmet quantile-precision or final correlation target produces a warning and is recorded in the [diagnostics](#_gritic_diagnosticsjson).
+
+`WGD_Timing` and its configured equal-tailed or shortest contiguous interval summarize the saved draws. Downstream gain fits use these same times, and PLOTIC can draw a shared time for a tumour history. The pooled archives for MUTIC preserve the correspondence between the shared time and each class's multiplicity states.
 
 ### Multiplicity likelihoods
 
@@ -551,17 +557,19 @@ The `supplied` prior follows [Baker et al. (2024)][publication], Supplementary M
 
 ### Posterior sampling
 
-The number of free gain times selects the inference method. A WGD marker and uncertain clone shares do not count as gains. For one free gain, GRITIC uses adaptive quadrature over the gain time and clone shares. For two or more, it uses likelihood-tempered waste-free SMC with reflected Gaussian hit-and-run moves. Both integrate over the supplied empirical WGD times with their observed frequencies and the uniform timing prior conditional on each WGD time. The route evidence and the joint posterior use the same likelihood and clone-share prior.
+GRITIC fits all routes with uncertain gain times, informative WGD times or clone shares by likelihood-tempered waste-free SMC. Each route draws from the shared empirical WGD posterior and uses a uniform timing prior conditional on that draw. Fully specified states require one likelihood evaluation. A clonal uniform no-gain route has an analytic solution.
 
-Each SMC population starts with 16 independent prior draws per ancestor. The next likelihood power targets an incremental effective sample size of 80%. Each power contributes the mean incremental likelihood weight over the previous population. Multiplying these means estimates the route evidence. At each power, resampled ancestors start parallel chains. GRITIC retains every state, including repeated states after a rejection. It checks chain lengths of 8, 16, 32 and 64 and extends the chains while the largest absolute start-to-current correlation exceeds 0.35. The monitored variables include gain times, clone-share log ratios, log likelihood, and variable WGD times when the route has a WGD marker. On these routes, a joint timing proposal allows the chain to change WGD slice. On routes without a marker the empirical WGD time is independent, so GRITIC draws it directly for the archive. The final population contains at least 4,096 states.
+Each SMC population starts with 16 independent prior draws per ancestor. The next likelihood power targets an incremental effective sample size of 80%. Each power contributes the mean incremental likelihood weight over the previous population. Multiplying these means estimates the route evidence. At each power, resampled ancestors start parallel chains. GRITIC retains every state, including repeated states after a rejection. It checks chain lengths of 8, 16, 32 and 64 and extends the chains while the largest absolute start-to-current correlation exceeds 0.35. The monitored variables include gain times, clone-share log ratios, log likelihood, and variable WGD times when the route has a WGD marker. The final population contains at least 4,096 states.
+
+For routes with independent gains, a WGD marker and an uncertain WGD time, GRITIC can move the gains and clone shares at fixed WGD, or move WGD while holding all gains and clone shares fixed. The WGD-only move proposes a jump along the sorted distinct tumour WGD draws. At each likelihood power the sampler sets the jump width from the spread of WGD ranks in the weighted population. It rejects dates that violate the route's event order. Among feasible dates, acceptance accounts for the tempered likelihood, the frequency of each WGD date in the saved draws, and the volume of gain times allowed at that date. Every fifth move proposes WGD and gains together from their prior, allowing access to endpoint dates that pin a gain. On a marked route with no independent gains, a timing proposal draws only WGD from the empirical distribution. On routes without a marker the empirical WGD time is independent, so GRITIC draws it directly for the archive.
 
 GRITIC runs **four independent populations of 256 ancestors per SMC route**. The route evidence is the arithmetic mean of the four evidence estimates on the original scale. Each population's posterior draws contribute in proportion to its evidence estimate.
 
-After the fourth population, GRITIC estimates Monte Carlo standard errors by leaving out one population from each sampled route in turn. For log odds it checks both the leading pair and the root-mean-square error estimate across all pairs. For timing it checks the route-probability-weighted errors in labeled gain endpoints and the endpoints of the route-mixture earliest-gain interval, conditional on a gain. These checks use central 95% intervals and treat quadrature and zero-gain fits as fixed. The selected interval method controls the intervals published in the tables.
+After the fourth population, GRITIC estimates Monte Carlo standard errors by leaving out one population from each sampled route in turn. For log odds it checks both the leading pair and the root-mean-square error estimate across all pairs. For timing it evaluates the leave-one-population-out tail probabilities at the pooled 2.5% and 97.5% endpoints, checking the route-probability-weighted errors for labeled gains, the route-mixture earliest-gain distribution (conditional on a gain), and WGD timings on marked routes with a variable WGD time. Because CDF error at fixed endpoints depends only on Monte Carlo effective sample size rather than local tail density, broad posteriors are judged on the same footing as sharp ones. The selected interval method controls the intervals published in the tables.
 
-The diagnostic passes when the estimated standard errors are at most **0.075 nat** for log odds and **0.00375** on the 0–1 time scale for timing, each 75% of its accuracy target (0.10 and 0.005, respectively). If either check fails, GRITIC emits a warning, records `met: false`, and returns the fit from all four populations.
+The segment diagnostic passes when the estimated standard errors are at most **0.075 nat** for log odds and **0.005** in endpoint tail probability for timing. The timing threshold corresponds to about 975 independent draws at a 2.5% tail probability. If either check fails, GRITIC emits a warning, records `met: false`, and returns the fit from all four populations.
 
-GRITIC stores 1,000 aligned joint posterior draws per sampled route. For SMC it stratifies the draws and selects the compression that best preserves the pooled labeled and earliest-gain interval endpoints. Route odds use the evidence estimates from the full populations. For zero free gains, the existing no-gain or importance-sampling fit applies. The IS `Density` records the fraction of tested timings with another proposal in the sampling neighborhood. Analytic uniform routes report 1. Quadrature and SMC leave `Density` empty.
+GRITIC stores 1,000 aligned joint posterior draws per sampled route. For SMC it stratifies the draws and selects the compression that best preserves the pooled labeled and earliest-gain interval endpoints. Route odds use the evidence estimates from the full populations.
 
 Each posterior-summary draw samples a route and its gain and WGD timings jointly, preserving dependence between events. The [gain timing table](#_gain_timing_tabletsv) supplies node identity and phasing metadata; the [timing archives](#timing-archives) contain the joint timing draws and route weights used for downstream inference.
 
@@ -602,7 +610,9 @@ The `_timing_dicts` directory contains compressed posterior archives for mutatio
 - `SEGMENT_ID_timing_dict.npz`
 - `SEGMENT_ID_timing_dict.manifest.json`
 
-Pooled WGD stores use the same pair with a `WGD_minor_cn_N` identifier in place of `SEGMENT_ID`. See [Reading timing archives](#reading-timing-archives) for a Python example.
+WGD-positive samples also save the tumour's equal-weight WGD posterior in `WGD_timing_draws.npy`. Read it with `gritic.timingio.load_wgd_timing_draws(directory)`. For ordinary WGD segments with route particles, `SEGMENT_ID_conditional_model.npz` stores grouped read likelihoods, detection corrections, clone fractions and the route prior settings. PLOTIC uses this model to estimate route probabilities and sample gains at the exact WGD time selected for a tumour history.
+
+Pooled WGD class stores use the same timing archive pair with a `WGD_minor_cn_N` identifier in place of `SEGMENT_ID`. See [Reading timing archives](#reading-timing-archives) for a Python example.
 
 The rows of `Timing`, `WGD_Timing`, and `Mult` are aligned; use the same row index for one joint posterior draw.
 

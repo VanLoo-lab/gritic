@@ -140,6 +140,34 @@ def _timing_refresh(problem, gains, wgd, shares, ll, beta, rng):
     gains[take], wgd[take], ll[take] = candidate[take], new_wgd[take], new_ll[take]
 
 
+def _wgd_move(problem, gains, wgd, shares, ll, beta, scale, rng):
+    """Move on the sorted empirical WGD atoms at fixed gain times and shares."""
+    atoms = problem.wgd_values
+    current = np.searchsorted(atoms, wgd)
+    proposed = current + np.rint(scale * rng.standard_normal(len(wgd))).astype(int)
+    # Reject out-of-range jumps to keep the proposal symmetric at the edges.
+    rows = np.flatnonzero((proposed >= 0) & (proposed < len(atoms)) & (proposed != current))
+    if not rows.size:
+        return
+    old, new = current[rows], proposed[rows]
+    log_volume = problem.wgd_log_volumes
+    # An endpoint that pins gains has a lower-dimensional conditional prior.
+    # The joint prior refresh can enter and leave these slices.
+    valid = (np.isfinite(log_volume[old]) & np.isfinite(log_volume[new])
+             & problem.wgd_feasible(gains[rows], atoms[new]))
+    rows, old, new = rows[valid], old[valid], new[valid]
+    if not rows.size:
+        return
+    new_ll = _likelihood(problem, gains[rows], atoms[new], shares[rows])
+    # At fixed gains the joint prior density is the atom mass divided by
+    # the volume of its feasible gain region.
+    mass = problem.wgd_probs
+    ratio = (beta * (new_ll - ll[rows]) + np.log(mass[new] / mass[old])
+             + (log_volume[old] - log_volume[new]))
+    take = np.log(rng.random(len(rows))) < ratio
+    wgd[rows[take]], ll[rows[take]] = atoms[new[take]], new_ll[take]
+
+
 def _features(gains, wgd, shares, ll, update_wgd):
     coords = _coordinates(gains, shares)
     if update_wgd:
@@ -169,9 +197,16 @@ def _stage(problem, population, weights, beta, ancestors, rng):
     gains, wgd, shares, ll = population
     coords = _coordinates(gains, shares)
     factor = _factor(coords, weights) if coords.shape[1] else np.empty((0, 0))
+    update_wgd = problem.variable_wgd and not problem.independent_wgd
+    # On a route without independent gains the timing refresh already moves WGD alone.
+    move_wgd_at_fixed_gains = update_wgd and problem.n_gains > 0
+    if move_wgd_at_fixed_gains:
+        # Freeze the rank-space proposal width for all chains at this power.
+        ranks = np.searchsorted(problem.wgd_values, wgd)
+        rank_variance = weights @ (ranks - weights @ ranks)**2
+        wgd_scale = max(1.0, 2.38 * np.sqrt(rank_variance))
     parents = _parents(weights, ancestors, rng)
     gains, wgd, shares, ll = [part[parents] for part in population]
-    update_wgd = problem.variable_wgd and not problem.independent_wgd
     origin = _features(gains, wgd, shares, ll, update_wgd)
     free = problem.free_gains(wgd)
 
@@ -179,9 +214,11 @@ def _stage(problem, population, weights, beta, ancestors, rng):
              for a in (gains, wgd, shares, ll)]
     for step in range(_CHECKPOINTS[-1]):
         if step:
-            if update_wgd and step % 5 == 0:
+            if update_wgd and (not len(factor) or step % 5 == 0):
                 _timing_refresh(problem, gains, wgd, shares, ll, beta, rng)
                 free = problem.free_gains(wgd)
+            elif move_wgd_at_fixed_gains and step % 5 == 2:
+                _wgd_move(problem, gains, wgd, shares, ll, beta, wgd_scale, rng)
             else:
                 _gaussian_move(problem, gains, wgd, shares, ll, beta, factor, free, rng)
         for path, value in zip(paths, (gains, wgd, shares, ll)):

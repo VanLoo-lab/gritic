@@ -21,6 +21,11 @@ class RouteGeometryTest(unittest.TestCase):
         gains, wgd, shares = problem.draw_prior(90_000, np.random.default_rng(82))
         self.assertTrue(problem.variable_wgd)
         np.testing.assert_allclose(problem.wgd_probs, [.2, .4, .2, .2])
+        w = problem.wgd_values
+        np.testing.assert_allclose(np.exp(problem.wgd_log_volumes), w - w**2 / 2)
+        # The second gain may cross WGD as long as its parent precedes it.
+        np.testing.assert_array_equal(problem.wgd_feasible(np.tile([.2, .6], (4, 1)), w),
+                                      [False, True, True, True])
         for w, prior_mass in zip(problem.wgd_values, problem.wgd_probs):
             rows = wgd == w
             x, y = gains[rows].T
@@ -54,6 +59,22 @@ class RouteGeometryTest(unittest.TestCase):
         np.testing.assert_allclose(low, [-.1, -.1, -np.inf])
         np.testing.assert_allclose(high, [.1, .175, np.inf])
 
+    def test_wgd_move_bounds_and_single_cut_volumes(self):
+        # With one gain strictly on each side the permitted rectangle has
+        # area w * (1-w). Both endpoints pin a gain.
+        route = get_route(4, 0, True, '6e3f333cb')
+        problem = RouteProblem(route, None, [1.], [0., .2, .6, 1.])
+        w = problem.wgd_values
+        np.testing.assert_allclose(np.exp(problem.wgd_log_volumes), w * (1 - w))
+        np.testing.assert_array_equal(problem.wgd_feasible(np.tile([.2, .6], (4, 1)), w),
+                                      [False, True, True, False])
+        # Two ordered gains before WGD form a triangle of area w**2 / 2.
+        # Its log volume remains finite even where the area would underflow.
+        route = get_route(4, 0, True, 'ea1eb3040')
+        problem = RouteProblem(route, None, [1.], [0., 1e-250, 1.])
+        np.testing.assert_allclose(problem.wgd_log_volumes,
+                                   [-np.inf, 2*np.log(1e-250)-np.log(2), -np.log(2)])
+
     def test_bounds_zero_dimensions_and_unmarked_routes_in_wgd_samples(self):
         route = get_route(4, 0, True, '63a90ee3a')
         problem = RouteProblem(route, None, [1.], [0., .5, 1.])
@@ -64,6 +85,8 @@ class RouteGeometryTest(unittest.TestCase):
         problem = RouteProblem(route, None, [1.], [.17, .41])
         gains, wgd, shares = problem.draw_prior(50, np.random.default_rng(70))
         self.assertEqual(gains.shape, (50, 0))
+        np.testing.assert_array_equal(problem.wgd_log_volumes, [0., 0.])
+        self.assertTrue(problem.wgd_feasible(gains, wgd).all())
         times, _ = problem.states(gains, wgd, shares)
         timing_index = route.route_tree.non_phased_node_order.index(route.route_tree.wgd_nodes[0])
         np.testing.assert_array_equal(times[:, timing_index], wgd)

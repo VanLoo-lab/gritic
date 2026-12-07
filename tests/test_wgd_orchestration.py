@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from gritic import gritictimer, sampletools, timingio
-from gritic.route_quadrature import TimingMarginal
+from gritic.wgd_posterior import WGDPosterior
 
 
 def _candidate_timing_table(segment):
@@ -43,8 +43,7 @@ def _fake_candidate(segment_id, minor_cn, width):
 
 
 def _uniform_posterior(low, high):
-    marginal = TimingMarginal([low], [high], np.array([[.25, .5, .25]]))
-    return gritictimer.WGDPosterior([marginal])
+    return WGDPosterior(np.linspace(low, high, 1001))
 
 
 class AutomaticWGDIntegrationTest(unittest.TestCase):
@@ -73,6 +72,35 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             purity=0.8,
             merge_cn=False,
         )
+
+    def test_rejected_overlap_skips_pooling_and_removes_old_wgd_outputs_on_overwrite(self):
+        sample = self.make_sample()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / sample.sample_id
+            timing = output / f'{sample.sample_id}_timing_dicts'
+            timing.mkdir(parents=True)
+            stale = [timing / timingio.WGD_TIMING_DRAWS_FILE]
+            for minor_cn in (0, 1, 2):
+                stale.extend(timingio.get_timing_archive_paths(timing, f'WGD_minor_cn_{minor_cn}'))
+            for path in stale:
+                path.touch()
+            unrelated = timing / 'unrelated.npz'
+            unrelated.touch()
+            with (
+                mock.patch.object(gritictimer.distributiontools, 'get_ids_with_maximum_overlap',
+                                  return_value=(['1-0-1000'], 1000, .4)),
+                mock.patch.object(gritictimer, 'get_combined_segment_timing_cn_2') as pool,
+                mock.patch.object(gritictimer, 'process_segments', return_value={}),
+                self.assertWarnsRegex(UserWarning, 'overlap proportion is less than'),
+            ):
+                gritictimer.process_sample(sample, output, overwrite=True, random_seed=2026)
+            pool.assert_not_called()
+            self.assertTrue(unrelated.exists())
+            self.assertFalse(any(path.exists() for path in stale))
+            call = json.loads((output / f'{sample.sample_id}_wgd_calling_info.json').read_text())
+            self.assertFalse(call['WGD_Status'])
+            self.assertEqual(call['Overlap_Proportion'], .5)
+            self.assertTrue((output / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv').exists())
 
     def test_automatic_call_times_a_real_wgd_constrained_3_plus_1_gain(self):
         sample = self.make_sample()
@@ -119,14 +147,17 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             self.assertTrue(candidate_table['Intersecting'].all())
 
             timing_directory = output_directory / 'AUTO_WGD_COMPLEX_timing_dicts'
-            wgd_grid = np.load(timing_directory / 'WGD_timing_quantiles.npy', allow_pickle=False)
-            self.assertEqual(wgd_grid.shape, (500,))
-            self.assertTrue(np.all(np.diff(wgd_grid) > 0))
+            wgd_grid = timingio.load_wgd_timing_draws(timing_directory)
+            self.assertGreater(len(wgd_grid), 1000)
+            self.assertAlmostEqual(np.median(wgd_grid), calling_info['WGD_Timing'], places=3)
+            self.assertEqual(calling_info['WGD_Timing_CI_Method'], 'equal-tailed')
             self.assertTrue(np.all((0 <= wgd_grid) & (wgd_grid <= 1)))
             for minor_cn in (1, 2):
                 paths = timingio.get_timing_archive_paths(timing_directory, f'WGD_minor_cn_{minor_cn}')
                 pooled, = timingio.load_timing_archive(*paths).values()
                 self.assertEqual(pooled['Timing'].shape, (1_000, 1))
+                np.testing.assert_array_equal(pooled['Timing'][:, 0], wgd_grid[:1000])
+                np.testing.assert_array_equal(pooled['Timing'][:, 0], wgd_grid[:1000])
                 self.assertEqual(pooled['Target_Minor_CN'].item(), minor_cn)
                 self.assertEqual(pooled['Model_Minor_CN'].item(), 0 if minor_cn == 2 else minor_cn)
 
@@ -143,11 +174,9 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             diagnostics_path = output_directory / 'AUTO_WGD_COMPLEX_gritic_diagnostics.json'
             diagnostics = json.loads(diagnostics_path.read_text())
             info = diagnostics['analysis']['route_inference']['1-1000-1200']
-            self.assertEqual(set(info['methods']), {'Quadrature', 'Waste_Free_SMC'})
-            for method, routes in info['methods'].items():
-                expected = {key for key, tree in route_trees.items()
-                            if (len(tree.timeable_nodes) == 1) == (method == 'Quadrature')}
-                self.assertEqual(set(routes), expected)
+            self.assertEqual(set(info['methods']), {'Waste_Free_SMC'})
+            self.assertEqual(set(info['methods']['Waste_Free_SMC']), set(route_trees))
+            self.assertEqual(diagnostics['analysis']['wgd_inference']['draws'], len(wgd_grid))
             precision = info['precision']
             self.assertEqual((precision['ancestors'], precision['populations']), (256, 4))
             self.assertEqual(set(precision), {'ancestors', 'populations', 'odds_se', 'timing_se', 'met'})
@@ -333,7 +362,7 @@ class WGDRunDecisionTest(unittest.TestCase):
             excluded_segment_ids=['non-overlapping-segment'],
         )
         process_args = process_segments.call_args.args
-        np.testing.assert_allclose(process_args[1], 0.2 + 0.4 * (np.arange(500) + 0.5) / 500)
+        np.testing.assert_allclose(process_args[1], wgd_distribution.draws)
         self.assertIs(process_args[5], True)
         write_args = write_call.call_args.args
         self.assertEqual(write_args[1:4], (0.8, 0.35, 2))
@@ -438,7 +467,6 @@ class WGDCandidateOrchestrationTest(unittest.TestCase):
             observed_overlap_inputs['width'] = dict(segment_width_store)
             return ['minor-1-a', 'minor-2'], 130, 0.3
 
-        pooled_distributions = [mock.sentinel.minor_one_marginal, mock.sentinel.minor_two_marginal]
         combined_distribution = mock.sentinel.pooled_posterior
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
@@ -470,12 +498,8 @@ class WGDCandidateOrchestrationTest(unittest.TestCase):
         ), mock.patch.object(
             gritictimer,
             'get_combined_segment_timing_cn_2',
-            return_value=pooled_distributions,
-        ) as pool_segments, mock.patch.object(
-            gritictimer,
-            'WGDPosterior',
             return_value=combined_distribution,
-        ) as combine_distributions:
+        ) as pool_segments:
             result = gritictimer.time_wgd_major_cn_2(
                 sample,
                 Path(directory),
@@ -534,7 +558,6 @@ class WGDCandidateOrchestrationTest(unittest.TestCase):
         )
         self.assertIs(pool_segments.call_args.args[1], sample.subclone_table)
         self.assertEqual(pool_segments.call_args.args[2], sample.purity)
-        combine_distributions.assert_called_once_with(pooled_distributions)
 
         self.assertEqual(len(candidate_output), 4)
         self.assertEqual(
@@ -637,21 +660,15 @@ class CombinedWGDSegmentTest(unittest.TestCase):
             self.segment('minor-0', 0, 30),
             self.segment('minor-1-b', 1, 40),
         ]
-        first_result = mock.sentinel.minor_zero_marginal
-        second_result = mock.sentinel.minor_one_marginal
-        with mock.patch.object(
-            gritictimer,
-            '_time_combined_wgd_segment',
-            side_effect=[first_result, second_result],
-        ) as time_combined:
-            result = gritictimer.get_combined_segment_timing_cn_2(
-                segments,
-                subclone_table=None,
-                sample_purity=0.8,
-                timing_dict_dir=Path('timing'),
-            )
-
-        self.assertEqual(result, [first_result, second_result])
+        first, second = mock.sentinel.minor_zero_problem, mock.sentinel.minor_one_problem
+        with (
+            mock.patch.object(gritictimer, '_build_pooled_wgd_class',
+                              side_effect=[(mock.Mock(), first), (mock.Mock(), second)]) as time_combined,
+            mock.patch.object(gritictimer, 'fit_pooled_wgd', side_effect=RuntimeError('reached joint fit')) as fit,
+            self.assertRaisesRegex(RuntimeError, 'reached joint fit'),
+        ):
+            gritictimer.get_combined_segment_timing_cn_2(segments, None, 0.8, Path('timing'))
+        self.assertEqual(fit.call_args.args[0], [first, second])
         self.assertEqual(time_combined.call_count, 2)
         minor_zero_call, minor_one_call = time_combined.call_args_list
         self.assertEqual(minor_zero_call.args[0], 0)

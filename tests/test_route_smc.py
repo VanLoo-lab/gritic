@@ -5,32 +5,25 @@ import numpy as np
 from scipy.special import logsumexp
 
 from gritic import route_smc
+from gritic.gritictimer import RouteClassifier
+from gritic.route_geometry import RouteProblem
 
 
-class EmpiricalWGDProblem:
+def marked_route_problem(route_id, atoms):
+    routes = RouteClassifier(4, 0, True, "Default", rng=np.random.default_rng(93)).routes
+    route, = [r for r in routes.values() if r.short_id == route_id]
+    return RouteProblem(route, None, [2., 3.], atoms)
+
+
+def pre_wgd_gain_problem():
     """One pre-WGD gain and two clone shares with analytic posterior moments."""
-    n_gains = 1
-    alpha = np.array([2., 3.])
-    atoms = np.array([0., .25, .25, 1.])
-    variable_wgd = True
-    independent_wgd = False
+    problem = marked_route_problem("63a90ee3a", [0., .25, .25, .6, 1.])
 
-    def draw_prior(self, n, rng):
-        wgd = rng.choice(self.atoms, n)
-        return (rng.random(n) * wgd)[:, None], wgd, rng.dirichlet(self.alpha, n)
-
-    def free_gains(self, wgd):
-        return (wgd > 0)[:, None]
-
-    def chord(self, gains, wgd, directions):
-        x, d = gains[:, 0], directions[:, 0]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            start, end = -x/d, (wgd-x)/d
-        return (np.where(d == 0, -np.inf, np.minimum(start, end)),
-                np.where(d == 0, np.inf, np.maximum(start, end)))
-
-    def log_likelihood(self, gains, wgd, shares):
+    def log_likelihood(gains, wgd, shares):
         return np.log(.2 + gains[:, 0]) + 2*np.log(shares[:, 1])
+
+    problem.log_likelihood = log_likelihood
+    return problem
 
 
 class EmptyProblem:
@@ -58,13 +51,15 @@ class RouteSMCTest(unittest.TestCase):
                                    [.5, .5, -2., 2., 12., 0., .25])
 
     def test_tempered_evidence_and_joint_posterior_on_wgd_atoms(self):
-        problem = EmpiricalWGDProblem()
+        problem = pre_wgd_gain_problem()
         fits = []
         for seed in (263, 819, 280, 614):
-            with patch.object(route_smc, "_stage", wraps=route_smc._stage) as stages:
+            with (patch.object(route_smc, "_stage", wraps=route_smc._stage) as stages,
+                  patch.object(route_smc, "_wgd_move", wraps=route_smc._wgd_move) as wgd_moves):
                 z, gains, wgd, shares = route_smc.sample_population(
-                    problem, 256, np.random.default_rng(seed),
+                    problem, 512, np.random.default_rng(seed),
                 )
+            self.assertTrue(wgd_moves.called)
             # Check every factor against the actual preceding population. This
             # also covers the variable denominator after changing chain length.
             last_beta, evidence = 0., 0.
@@ -85,11 +80,61 @@ class RouteSMCTest(unittest.TestCase):
             fits.append([np.exp(z), np.mean(wgd==0), wgd.mean(), gains.mean(), shares[:, 1].mean()])
         # Joint prior W~empirical atoms, X|W~Unif(0,W), C~Beta(3,2);
         # L=(.2+X)*C**2. The endpoint atom W=0 has a deterministic gain.
-        w = problem.atoms
-        norm = np.mean(.2+w/2)
-        truth = [norm*.4, .25*.2/norm, np.mean(w*(.2+w/2))/norm,
-                 np.mean(.2*w/2+w**2/3)/norm, 5/7]
+        w, mass = problem.wgd_values, problem.wgd_probs
+        norm = mass @ (.2+w/2)
+        truth = [norm*.4, mass[0]*.2/norm, mass @ (w*(.2+w/2))/norm,
+                 mass @ (.2*w/2+w**2/3)/norm, 5/7]
         np.testing.assert_allclose(np.mean(fits, axis=0), truth, rtol=0, atol=.02)
+
+    def test_fixed_gain_wgd_move_obeys_conditional_detailed_balance(self):
+        # One independent gain on each side gives a conditional prior density
+        # 1/[w(1-w)] for every feasible pair of labeled gain times.
+        atoms = [0., .005, .02, .35, .55, .55, .88, .99, 1.]
+        problem = marked_route_problem("6e3f333cb", atoms)
+        feasible = np.array([.02, .35, .55, .88])
+        draws = 24000
+        wgd = np.repeat(feasible, draws)
+        gains = np.tile([.01, .94], (len(wgd), 1))
+        rng = np.random.default_rng(1138)
+        shares = rng.dirichlet(problem.alpha, len(wgd))
+        original_gains, original_shares = gains.copy(), shares.copy()
+
+        def log_likelihood(gains, wgd, shares):
+            # Infeasible proposals must be rejected before scoring.
+            self.assertTrue(np.all((gains[:, 0] <= wgd) & (wgd <= gains[:, 1])))
+            return 5*wgd + np.log(shares[:, 1])
+
+        problem.log_likelihood = log_likelihood
+        ll = log_likelihood(gains, wgd, shares)
+        beta = .4
+        route_smc._wgd_move(problem, gains, wgd, shares, ll, beta, 1.3, rng)
+        np.testing.assert_array_equal(gains, original_gains)
+        np.testing.assert_array_equal(shares, original_shares)
+        np.testing.assert_array_equal(ll, log_likelihood(gains, wgd, shares))
+
+        # Count transitions separately for each starting atom. The fixed
+        # shares' likelihood term cancels between atoms for every particle.
+        transition = np.stack([(wgd.reshape(-1, draws) == w).mean(axis=1)
+                               for w in feasible], axis=1)
+        self.assertTrue(np.all(transition.diagonal(offset=1) > .01))
+        np.testing.assert_allclose(transition.sum(axis=1), 1.)
+        atom_counts = np.array([1., 1., 2., 1.])
+        mass = atom_counts * np.exp(beta * 5 * feasible) / (feasible * (1-feasible))
+        flux = (mass/mass.sum())[:, None] * transition
+        np.testing.assert_allclose(flux, flux.T, rtol=0, atol=.0025)
+
+    def test_fixed_gain_wgd_move_keeps_pinned_endpoint_strata(self):
+        problem = marked_route_problem("6e3f333cb", [0., .25, .5, .75, 1.])
+        rng = np.random.default_rng(3259)
+        wgd = np.repeat([0., 1.], 512)
+        gains = np.repeat([[0., .9], [.1, 1.]], 512, axis=0)
+        shares = rng.dirichlet(problem.alpha, len(wgd))
+        ll = np.zeros(len(wgd))
+        expected = [a.copy() for a in (gains, wgd, shares, ll)]
+        problem.log_likelihood = lambda gains, wgd, shares: np.zeros(len(wgd))
+        route_smc._wgd_move(problem, gains, wgd, shares, ll, 1., 1.3, rng)
+        for original, actual in zip(expected, (gains, wgd, shares, ll)):
+            np.testing.assert_array_equal(actual, original)
 
     def test_zero_dimensional_population_and_bad_budget(self):
         p = EmptyProblem()
@@ -103,9 +148,6 @@ class RouteSMCTest(unittest.TestCase):
                 route_smc.sample_population(p, n, np.random.default_rng(23))
 
     def test_pinned_real_gain_still_allows_clone_share_moves(self):
-        from gritic.gritictimer import RouteClassifier
-        from gritic.route_geometry import RouteProblem
-
         class CloneOnlyLikelihood:
             def evaluate_likelihood_array(self, full_states):
                 return 3*np.log(full_states[:, -1])
@@ -122,9 +164,6 @@ class RouteSMCTest(unittest.TestCase):
         self.assertAlmostEqual(shares[:, 1].mean(), .75, delta=.02)
 
     def test_unmarked_wgd_draws_are_independent_of_informative_gains(self):
-        from gritic.gritictimer import RouteClassifier
-        from gritic.route_geometry import RouteProblem
-
         class MultiplicityLikelihood:
             def evaluate_likelihood_array(self, states):
                 return 10*np.log(.1 + states[:, 1])
@@ -146,7 +185,7 @@ class RouteSMCTest(unittest.TestCase):
             np.testing.assert_allclose(counts/len(rows), [.25, .5, .25], atol=.06)
 
     def test_hard_support_contributes_prior_mass_at_first_power(self):
-        p = EmpiricalWGDProblem()
+        p = pre_wgd_gain_problem()
         p.log_likelihood = lambda gains,wgd,shares: np.where(wgd==0, -5., -np.inf)
         seed = 12041
         _, prior_wgd, _ = p.draw_prior(16*64, np.random.default_rng(seed))

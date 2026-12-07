@@ -47,45 +47,6 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         return source, target
 
     @staticmethod
-    def proposal_geometry(route, offset=0.0):
-        n_proposals = 3
-        n_nodes = len(route.route_tree.non_phased_node_order)
-        mult_blocks = []
-        column_offset = 0
-        for block_size in (
-            route.major_cn,
-            route.major_cn,
-            route.minor_cn,
-        ):
-            block = (
-                np.arange(
-                    n_proposals * block_size,
-                    dtype=float,
-                ).reshape(n_proposals, block_size)
-                + 1.0
-                + offset
-                + column_offset
-            )
-            block /= np.sum(block, axis=1, keepdims=True)
-            mult_blocks.append(block)
-            column_offset += block_size
-        mult_store = np.concatenate(mult_blocks, axis=1)
-        timing_store = (
-            np.arange(n_nodes * n_proposals, dtype=float).reshape(
-                n_nodes,
-                n_proposals,
-            )
-            + 1000.0
-            + offset
-        )
-        return gritictimer.ProposalGeometry(
-            mult_store=mult_store,
-            timing_store=timing_store,
-            wgd_timing_store=np.full(n_proposals, np.nan),
-            density=np.array([0.91, 0.82]) + offset,
-        )
-
-    @staticmethod
     def expected_mirror_mult(source_mult, copy_number):
         expected = source_mult.copy()
         expected[:, copy_number:2 * copy_number] = source_mult[
@@ -118,60 +79,6 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         route.density = 0.93
         route.density_high = 0.81
 
-    def test_mirror_geometry_is_transformed_in_memory(self):
-        source, target = self.get_mirror_pair()
-        source_geometry = self.proposal_geometry(source)
-
-        observed = target.transform_mirror_geometry(
-            source,
-            source_geometry,
-        )
-
-        np.testing.assert_array_equal(
-            observed.mult_store,
-            self.expected_mirror_mult(
-                source_geometry.mult_store,
-                source.major_cn,
-            ),
-        )
-        node_map = gritictimer._get_mirror_node_map(
-            source.route_tree.main_tree,
-            target.route_tree.main_tree,
-        )
-        source_positions = {
-            node: position
-            for position, node in enumerate(
-                source.route_tree.non_phased_node_order
-            )
-        }
-        target_positions = {
-            node: position
-            for position, node in enumerate(
-                target.route_tree.non_phased_node_order
-            )
-        }
-        for source_node, target_node in node_map.items():
-            np.testing.assert_array_equal(
-                observed.timing_store[target_positions[target_node]],
-                source_geometry.timing_store[
-                    source_positions[source_node]
-                ],
-            )
-        np.testing.assert_array_equal(
-            observed.wgd_timing_store,
-            source_geometry.wgd_timing_store,
-        )
-        np.testing.assert_array_equal(
-            observed.density,
-            source_geometry.density,
-        )
-        self.assertFalse(
-            np.shares_memory(
-                observed.mult_store,
-                source_geometry.mult_store,
-            )
-        )
-
     def test_grouped_gained_routes_use_each_segments_likelihood(self):
         # The same one-gain geometry supports two independently normalized
         # segment fits. A constant log likelihood gives its exact evidence.
@@ -186,24 +93,21 @@ class BalancedMirrorReuseTest(unittest.TestCase):
             self.assertAlmostEqual(sum(clf.route_probabilities.values()), 1.)
             for route in clf.routes.values():
                 self.assertAlmostEqual(route.log_evidence, expected, places=10)
-                self.assertEqual(route.inference_method, 'Quadrature')
+                self.assertEqual(route.inference_method, 'Waste_Free_SMC')
                 self.assertEqual(route.node_timing.shape[1], gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT)
 
-    def test_zero_gain_wgd_segments_share_geometry_but_score_separately(self):
+    def test_fixed_wgd_segments_use_exact_individual_evidence(self):
         classifiers = [gritictimer.RouteClassifier(2, 1, True, 'Only_WGD',
                        rng=np.random.default_rng(seed)) for seed in (80, 81)]
         route, = classifiers[0].routes.values()
         self.assertFalse(route.route_tree.timeable_nodes)
-        with mock.patch.object(route, 'run_geometry_sampling',
-                               wraps=route.run_geometry_sampling) as sample:
-            gritictimer.fit_route_classifiers([
-                (classifiers[0], TimingLikelihood(-3.), None),
-                (classifiers[1], TimingLikelihood(-9.), None),
-            ], np.array([.4]))
-        sample.assert_called_once()
+        gritictimer.fit_route_classifiers([
+            (classifiers[0], TimingLikelihood(-3.), None),
+            (classifiers[1], TimingLikelihood(-9.), None),
+        ], np.array([.4]))
         for clf, offset in zip(classifiers, (-3., -9.)):
             fitted, = clf.routes.values()
-            self.assertEqual(fitted.inference_method, 'Importance_Sampling')
+            self.assertEqual(fitted.inference_method, 'Fixed_No_Gain')
             self.assertAlmostEqual(fitted.log_evidence, offset)
             np.testing.assert_array_equal(fitted.wgd_timing_store, .4)
 
@@ -232,19 +136,9 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         )
         subclone_table = SimpleNamespace(index=range(n_subclones))
 
-        with mock.patch.object(
-            target,
-            'run_geometry_sampling',
-            side_effect=AssertionError(
-                'fitted unphased mirror should not sample geometry'
-            ),
-        ):
-            target.run_sampling(
-                mult_probabilities,
-                subclone_table,
-                None,
-                mirror_route=source,
-            )
+        with mock.patch.object(gritictimer.route_inference, 'solve_routes',
+                               side_effect=AssertionError('fitted mirror was sampled again')):
+            target.run_sampling(mult_probabilities, subclone_table, None, mirror_route=source)
 
         self.assertEqual(target.log_evidence, source.log_evidence)
         self.assertFalse(hasattr(target, 'll_store'))

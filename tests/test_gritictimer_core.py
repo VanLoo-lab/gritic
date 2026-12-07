@@ -13,7 +13,7 @@ import pandas as pd
 
 from gritic import gritictimer
 from gritic.distributiontools import IntervalSpec
-from gritic.route_quadrature import TimingMarginal
+from gritic.wgd_posterior import WGDPosterior
 
 
 class CloneFractionAndRouteBasicsTest(unittest.TestCase):
@@ -45,7 +45,6 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
             'density_high',
             'inference_method',
             'smc_precision',
-            'timing_marginal',
         ):
             self.assertIsNone(getattr(route, attribute), attribute)
         self.assertTrue(np.isnan(route.run_time))
@@ -55,13 +54,11 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
         route.run_time = 1
         route.inference_method = 'Waste_Free_SMC'
         route.smc_precision = {'met': True}
-        route.timing_marginal = mock.sentinel.marginal
         route.reset_fit()
         self.assertIsNone(route.log_evidence)
         self.assertIsNone(route.node_timing)
         self.assertIsNone(route.inference_method)
         self.assertIsNone(route.smc_precision)
-        self.assertIsNone(route.timing_marginal)
         self.assertTrue(np.isnan(route.run_time))
 
     def test_average_events_and_node_timing_before_and_after_fit(self):
@@ -79,65 +76,6 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
         ])
         self.assertEqual(route.get_average_events('N_Events'), 2)
         np.testing.assert_array_equal(route.get_node_timing(2), [0.5, 0.6])
-
-    def test_cumulative_timing_sums_periods_along_each_component_path(self):
-        route = next(iter(
-            gritictimer.RouteClassifier(2, 1, False, 'No_WGD').routes.values()
-        ))
-        periods = np.array([
-            [0.2, 0.8, 0.8, 1.0],
-            [0.3, 0.7, 0.7, 1.0],
-        ])
-        cumulative = route.get_cumulative_timing(periods)
-        np.testing.assert_allclose(cumulative, np.array([
-            [0.2, 0.3],
-            [1.0, 1.0],
-            [1.0, 1.0],
-            [1.0, 1.0],
-        ]))
-
-    def test_weighted_arrays_resample_aligned_proposals(self):
-        route = next(iter(
-            gritictimer.RouteClassifier(2, 1, False, 'No_WGD').routes.values()
-        ))
-        cumulative = np.array([[0.1, 0.2, 0.3], [1.1, 1.2, 1.3]])
-        wgd = np.array([0.4, 0.5, 0.6])
-        mult = np.array([[1, 10], [2, 20], [3, 30]])
-        indexes = np.array([1, 1, 2])
-        route.rng = mock.Mock(spec=np.random.Generator)
-        with mock.patch.object(
-            route.rng,
-            'choice',
-            return_value=indexes,
-        ) as choice:
-            observed = route.get_weighted_arrays(
-                cumulative,
-                wgd,
-                mult,
-                np.array([-1e-81, 2.0, 0.0]),
-                n_samples=3,
-            )
-        np.testing.assert_array_equal(observed[0], cumulative[:, indexes])
-        np.testing.assert_array_equal(observed[1], wgd[indexes])
-        np.testing.assert_array_equal(observed[2], mult[indexes])
-        np.testing.assert_array_equal(choice.call_args.kwargs['p'], [0, 1, 0])
-
-    def test_nan_weights_return_aligned_nan_placeholders(self):
-        route = next(iter(
-            gritictimer.RouteClassifier(2, 1, False, 'No_WGD').routes.values()
-        ))
-        observed = route.get_weighted_arrays(
-            np.ones((2, 4)),
-            np.ones(4),
-            np.ones((4, 3)),
-            np.array([1.0, np.nan, 2.0, 3.0]),
-            n_samples=2,
-        )
-        self.assertEqual(observed[0].shape, (2, 2))
-        self.assertEqual(observed[1].shape, (2,))
-        self.assertEqual(observed[2].shape, (2, 3))
-        for value in observed:
-            self.assertTrue(np.isnan(value).all())
 
     def test_event_estimate_uses_one_shared_random_sample_index(self):
         route = gritictimer.Route.__new__(gritictimer.Route)
@@ -170,113 +108,6 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
             'Pre_WGD_Losses': [0, 0, 0],
             'Post_WGD_Losses': [1, 0, 1],
         })
-
-
-class ProposalGeometryValidationTest(unittest.TestCase):
-    def setUp(self):
-        classifier = gritictimer.RouteClassifier(2, 1, True, 'Only_WGD')
-        self.route = next(iter(classifier.routes.values()))
-        self.geometry = gritictimer.ProposalGeometry(
-            mult_store=np.ones((2, 5)),
-            timing_store=np.ones((4, 2)),
-            wgd_timing_store=np.full(2, np.nan),
-            density=np.array([0.9, 0.8]),
-        )
-
-    def test_materialization_rejects_wrong_base_geometry_shape(self):
-        for value in (np.ones(5), np.ones((2, 4))):
-            with self.subTest(shape=value.shape):
-                geometry = gritictimer.ProposalGeometry(
-                    mult_store=value,
-                    timing_store=self.geometry.timing_store,
-                    wgd_timing_store=self.geometry.wgd_timing_store,
-                    density=self.geometry.density,
-                )
-                with self.assertRaisesRegex(ValueError, 'unexpected number'):
-                    self.route.materialize_mult_store(
-                        geometry,
-                        alpha=None,
-                        n_subclones=0,
-                    )
-
-    def test_materialization_rejects_clone_share_for_clonal_sample(self):
-        with self.assertRaisesRegex(ValueError, 'must be omitted'):
-            self.route.materialize_mult_store(
-                self.geometry,
-                alpha=None,
-                n_subclones=0,
-                clone_share=np.ones((2, 1)),
-            )
-
-    def test_materialization_validates_prior_and_clone_share_shapes(self):
-        with self.assertRaisesRegex(ValueError, 'one clonal'):
-            self.route.materialize_mult_store(
-                self.geometry,
-                alpha=[1],
-                n_subclones=1,
-            )
-        with self.assertRaisesRegex(ValueError, r'shape \(2, 2\)'):
-            self.route.materialize_mult_store(
-                self.geometry,
-                alpha=[1, 1],
-                n_subclones=1,
-                clone_share=np.ones((2, 3)),
-            )
-
-    def test_wgd_geometry_sampling_keeps_selected_wgd_time_aligned(self):
-        route = next(iter(
-            gritictimer.RouteClassifier(2, 1, True, 'Only_WGD').routes.values()
-        ))
-        base_mult = np.arange(10, dtype=float).reshape(2, 5)
-        timing = np.arange(8, dtype=float).reshape(4, 2)
-        route.rng = mock.Mock(spec=np.random.Generator)
-        with mock.patch.object(
-            route.rng,
-            'choice',
-            return_value=0.4,
-        ) as choice, mock.patch.object(
-            route,
-            'sample_mults',
-            return_value=(base_mult, timing),
-        ) as sample, mock.patch.object(
-            route,
-            'get_density_estimate',
-            return_value=(0.95, 0.5),
-        ):
-            geometry = route.run_geometry_sampling(
-                np.array([0.2, 0.4, 0.6]),
-                samples_per_run=2,
-                max_samples=2,
-                density_cut_off=0.9,
-            )
-        choice.assert_called_once()
-        sample.assert_called_once_with(0.4, 2)
-        np.testing.assert_array_equal(geometry.mult_store, base_mult)
-        np.testing.assert_array_equal(geometry.timing_store, timing)
-        np.testing.assert_array_equal(geometry.wgd_timing_store, [0.4, 0.4])
-        np.testing.assert_array_equal(geometry.density, [0.95, 0.5])
-
-    def test_density_estimate_reports_local_neighbor_proportions(self):
-        samples = np.array([[0.0], [0.01], [1.0], [2.0]])
-        self.route.rng = mock.Mock(spec=np.random.Generator)
-        with mock.patch.dict(os.environ, {'LOKY_MAX_CPU_COUNT': '1'}), warnings.catch_warnings():
-            warnings.filterwarnings(
-                'ignore',
-                message='Could not find the number of physical cores',
-                category=UserWarning,
-            )
-            with mock.patch.object(
-                self.route.rng,
-                'choice',
-                return_value=np.arange(4),
-            ):
-                density, density_high = self.route.get_density_estimate(
-                    samples,
-                    n_test_points=4,
-                    radius=0.05,
-                )
-        self.assertEqual(density, 0.5)
-        self.assertEqual(density_high, 0)
 
 
 class RouteClassifierOutputTest(unittest.TestCase):
@@ -486,23 +317,15 @@ class TimerHelperTest(unittest.TestCase):
         self.assertEqual(result.loc[0, 'WGD_Timing_CI_High'], 0.8)
         self.assertTrue(result.loc[0, 'WGD_Status'])
 
-    def test_wgd_info_uses_continuous_quantiles_and_configured_interval(self):
+    def test_wgd_info_uses_posterior_draws_and_configured_interval(self):
         missing = gritictimer.get_wgd_info(None)
         self.assertTrue(all(np.isnan(value) for value in missing.values()))
-        # Density 2t has quantile sqrt(q). Its shortest interval ends at 1.
-        posterior = gritictimer.WGDPosterior([TimingMarginal([0.], [1.], np.array([[0., .5, .5]]))])
-        for interval, bounds in (
-            (IntervalSpec(1), (0., 1.)),
-            (IntervalSpec(.8), (.316228, .948683)),
-            (IntervalSpec(.8, 'hpd'), (.447214, 1.)),
-        ):
-            with self.subTest(interval=interval):
-                observed = gritictimer.get_wgd_info(posterior, interval=interval, rounding_digits=6)
-                self.assertEqual(observed, {
-                    'WGD_Timing': .707107,
-                    'WGD_Timing_CI_Low': bounds[0],
-                    'WGD_Timing_CI_High': bounds[1],
-                })
+        draws = np.sqrt(np.linspace(0., 1., 1001))
+        posterior = WGDPosterior(draws)
+        for spec in (IntervalSpec(1), IntervalSpec(.8), IntervalSpec(.8, 'hpd')):
+            low, high = gritictimer.get_interval_bounds(draws, spec)
+            observed = gritictimer.get_wgd_info(posterior, interval=spec, rounding_digits=6)
+            np.testing.assert_allclose(list(observed.values()), [np.median(draws), low, high], atol=5e-7)
 
     def test_potential_wgd_segments_filter_cn_mutations_and_autosomes(self):
         segments = [

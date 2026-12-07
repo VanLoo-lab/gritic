@@ -1,67 +1,93 @@
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
+from scipy.stats import beta
 
-from gritic.distributiontools import IntervalSpec
-from gritic.timingio import WGD_TIMING_QUANTILE_COUNT
-from gritic.wgd_posterior import WGDPosterior
-
-
-def marginal(knots, left, right):
-    knots = np.asarray(knots, dtype=float)
-    left, right = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
-    total = np.diff(knots) @ ((left + right) * .5)
-    with np.errstate(divide="ignore"):
-        return SimpleNamespace(knots=knots, log_left_density=np.log(left / total),
-                               log_right_density=np.log(right / total), atom_mass=np.zeros_like(knots))
+from gritic.distributiontools import IntervalSpec, get_interval_bounds
+from gritic.wgd_posterior import WGDPosterior, _PooledWGD, _population_timing_se, fit_pooled_wgd
 
 
-def test_one_class_and_product_of_three_linear_densities():
-    rising = marginal([0., 1.], [0.], [2.])
-    # Refine only the second class's knots, leaving its density exactly 2t.
-    refined = marginal([0., .37, .6, 1.], [0., .74, 1.2], [.74, 1.2, 2.])
-    for densities, power in (([refined], 2), ([rising, refined, rising], 4)):
-        posterior = WGDPosterior(densities)
-        points = np.linspace(0, 1, 101)
-        np.testing.assert_allclose(posterior.cdf(points), points**power, atol=2e-15)
-        np.testing.assert_allclose(posterior.quantile(points), points**(1/power), atol=2e-15)
-        np.testing.assert_allclose(posterior.interval(IntervalSpec(.9, "hpd")),
-                                   [.1**(1/power), 1.], atol=2e-13)
-        times = posterior.representative_times()
-        probs = (np.arange(WGD_TIMING_QUANTILE_COUNT) + .5) / WGD_TIMING_QUANTILE_COUNT
-        np.testing.assert_allclose(posterior.cdf(times), probs, atol=2e-15)
+class BinomialClass:
+    """Independent binomial data at shared T, plus optional class-specific shares."""
+    n_gains = 1
+
+    def __init__(self, before, after, alpha=(1.,)):
+        self.before = before
+        self.after = after
+        self.alpha = np.asarray(alpha)
+
+    def free_gains(self, wgd):
+        return np.ones((len(wgd), 1), dtype=bool)
+
+    def chord(self, gains, wgd, directions):
+        with np.errstate(divide="ignore"):
+            a = -gains[:, 0] / directions[:, 0]
+            b = (1 - gains[:, 0]) / directions[:, 0]
+        return np.minimum(a, b), np.maximum(a, b)
+
+    def log_likelihood(self, gains, wgd, shares):
+        t = gains[:, 0]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            score = self.before * np.log(t) + self.after * np.log1p(-t)
+            if len(self.alpha) > 1:
+                score += np.log(t * shares[:, 0] + (1 - t) * shares[:, -1])
+            return score
 
 
-def test_symmetric_product_and_shortest_interval_with_interior_endpoints():
-    posterior = WGDPosterior([marginal([0, 1], [2], [0]), marginal([0, 1], [0], [2])])
-    # Beta(2,2) symmetric around 0.5; its CDF is 3x² - 2x³.
-    a, b = .2, .8
-    p = (3*b*b-2*b**3) - (3*a*a-2*a**3)
+def test_joint_smc_recovers_overlap_far_from_both_class_modes():
+    problems = [BinomialClass(6, 194), BinomialClass(144, 56)]
+    posterior, shares = fit_pooled_wgd(problems, np.random.default_rng(804))
+    # Single uniform prior and both class likelihoods give Beta(151, 251).
+    probs = [.025, .5, .975]
+    np.testing.assert_allclose(posterior.quantile(probs), beta.ppf(probs, 151, 251), atol=.0035)
+    assert not np.all(np.diff(posterior.draws) >= 0)
+    assert len(shares) == 2
+    for block in shares:
+        np.testing.assert_array_equal(block, np.ones((len(posterior.draws), 1)))
+    assert posterior.diagnostics["met"]
+    assert posterior.diagnostics["max_start_correlation"] <= .08
+    assert len(posterior.draws) == posterior.diagnostics["draws"]
+    assert abs(np.corrcoef(posterior.draws[:-1], posterior.draws[1:])[0, 1]) < .08
+
+
+def test_independent_class_share_priors_with_different_subclone_counts():
+    classes = [BinomialClass(1, 2, (2., 3., 1.)), BinomialClass(2, 3), BinomialClass(3, 5, (5., 2.))]
+    pooled = _PooledWGD(classes)
+    draws = pooled.draw_prior(40_000, np.random.default_rng(82))
+    shares = list(pooled.class_shares(draws[2]))
+    for model, block in zip(classes, shares, strict=True):
+        np.testing.assert_allclose(block.sum(axis=1), 1.)
+        np.testing.assert_allclose(block.mean(axis=0), model.alpha / model.alpha.sum(), atol=.005)
+    assert abs(np.corrcoef(shares[0][:, 0], shares[2][:, 0])[0, 1]) < .03
+    t, wgd, _ = draws
+    np.testing.assert_allclose(pooled.log_likelihood(*draws),
+                               sum(m.log_likelihood(t, wgd, s) for m, s in zip(classes, shares)))
+
+
+def test_dominant_population_disagreement_survives_precision_check():
+    populations = [(logz, np.full((64, 1), date), None, None)
+                   for logz, date in ((0., .2), (0., .2), (0., .2), (2000., .8))]
+    assert _population_timing_se(populations) > .2
+
+
+def test_wgd_population_se_is_invariant_to_monotone_rescaling():
+    rng = np.random.default_rng(91)
+    draws = [rng.beta(1., 2., size=(4096, 1)) for _ in range(4)]
+    broad = [(0., g, None, None) for g in draws]
+    narrow = [(0., .4 + .1 * g, None, None) for g in draws]
+    mirrored = [(0., 1. - g, None, None) for g in draws]
+    se_broad = _population_timing_se(broad)
+    assert se_broad == pytest.approx(_population_timing_se(narrow))
+    assert se_broad == pytest.approx(_population_timing_se(mirrored))
+    assert se_broad < .00375
+    constant = [(0., np.full((64, 1), .5), None, None) for _ in range(4)]
+    assert _population_timing_se(constant) == 0.
+
+
+def test_empirical_intervals_and_invalid_draws():
+    posterior = WGDPosterior([.1, .15, .18, .2, .7, .81, .95])
     for method in ("hpd", "equal-tailed"):
-        np.testing.assert_allclose(posterior.interval(IntervalSpec(p, method)), [a, b], atol=1e-9)
-
-
-def test_two_separated_modes_and_full_support():
-    # The first cluster has mass .8, the second .2. A shortest 85% interval
-    # contains the first cluster and .05 probability from the second.
-    posterior = WGDPosterior([marginal([.02, .12, .6, .65, .9], [8, 0, 4, 0], [8, 0, 4, 0])])
-    np.testing.assert_allclose(posterior.interval(IntervalSpec(.85, "hpd")),
-                               [.02, .6125], atol=1e-12)
-    np.testing.assert_allclose(posterior.interval(IntervalSpec(1., "hpd")), [.02, .65])
-    np.testing.assert_allclose(posterior.cdf([-.1, .12, .6, .65, 1.3]), [0, .8, .8, 1, 1])
-
-
-def test_opposite_class_tails_preserve_subnormal_overlap_and_reject_disjoint_support():
-    # Each class carries vanishing density in the same middle interval. Its
-    # product underflows float64, but the normalized shared-time law is uniform.
-    edges = [0., .3, .7, 1.]
-    a = marginal(edges, [1, 1e-200, 0], [1, 1e-200, 0])
-    b = marginal(edges, [0, 1e-200, 1], [0, 1e-200, 1])
-    posterior = WGDPosterior([a, b])
-    np.testing.assert_allclose(posterior.quantile([0, .1, .5, .9, 1]), [.3, .34, .5, .66, .7])
-
-    a = marginal([.401, .4015], [1], [1])
-    b = marginal([.402, .4025], [1], [1])
-    with pytest.raises(ValueError, match="no common timing support"):
-        WGDPosterior([a, b])
+        interval = IntervalSpec(.6, method)
+        assert posterior.interval(interval) == get_interval_bounds(posterior.draws, interval)
+    for invalid in ([], [1.1], [.5, np.nan], [[.2]]):
+        with pytest.raises(ValueError, match="WGD posterior draws"):
+            WGDPosterior(invalid)

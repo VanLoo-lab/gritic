@@ -1,8 +1,9 @@
 """Conditional uniform gain timings and multiplicity likelihoods for one route."""
 
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
 import numpy as np
+from scipy.special import xlog1py, xlogy
 
 
 @lru_cache(maxsize=512)
@@ -34,6 +35,18 @@ def _forest_partitions(parents, before_wgd, after_wgd, has_marker):
     return np.asarray(cuts, dtype=bool), np.asarray(sizes, dtype=int)
 
 
+class EmpiricalWGD:
+    """Distinct saved WGD times and their masses, shared by the route catalogue."""
+
+    def __init__(self, draws):
+        draws = np.asarray(draws, dtype=float)
+        if (draws.ndim != 1 or not draws.size
+                or not np.all(np.isfinite(draws) & (draws >= 0) & (draws <= 1))):
+            raise ValueError("WGD timing requires an empirical distribution on [0, 1]")
+        self.values, counts = np.unique(draws, return_counts=True)
+        self.probabilities = counts / draws.size
+
+
 class RouteProblem:
     """Labeled cumulative gain times, empirical WGD time, and clone shares.
 
@@ -50,12 +63,9 @@ class RouteProblem:
                 or not np.all(np.isfinite(self.alpha) & (self.alpha > 0))):
             raise ValueError("Clone-share Dirichlet parameters must be finite and positive")
         if route.wgd_status:
-            empirical = np.asarray(wgd_timing_distribution, dtype=float)
-            if (empirical.ndim != 1 or empirical.size == 0
-                    or not np.all(np.isfinite(empirical) & (empirical >= 0) & (empirical <= 1))):
-                raise ValueError("WGD timing requires an empirical distribution on [0, 1]")
-            self.wgd_values, counts = np.unique(empirical, return_counts=True)
-            self.wgd_probs = counts / empirical.size
+            empirical = (wgd_timing_distribution if isinstance(wgd_timing_distribution, EmpiricalWGD)
+                         else EmpiricalWGD(wgd_timing_distribution))
+            self.wgd_values, self.wgd_probs = empirical.values, empirical.probabilities
         else:
             self.wgd_values = np.array([np.nan])
             self.wgd_probs = np.array([1.0])
@@ -98,11 +108,12 @@ class RouteProblem:
             # Remove common powers of w and 1-w so endpoint atoms give the
             # uniform law on their reduced-dimensional slice as well.
             k = np.sum(self._cuts, axis=1)
-            w = self.wgd_values[:, None]
-            weights = (w ** (k - k.min()) * (1 - w) ** (k.max() - k)
-                       / np.prod(self._subtree_sizes, axis=1))
-            self._cut_cdf = np.cumsum(weights / weights.sum(axis=1, keepdims=True), axis=1)
-            self._cut_cdf[:, -1] = 1.0
+            self._cut_counts = np.unique(k)
+            self._groups = [np.flatnonzero(k == count) for count in self._cut_counts]
+            volumes = 1. / np.prod(self._subtree_sizes, axis=1, dtype=float)
+            self._group_volumes = np.array([volumes[group].sum() for group in self._groups])
+            self._within_group = [volumes[group] / total for group, total
+                                  in zip(self._groups, self._group_volumes)]
 
         self._timing_matrix = tree.timing_matrix
         gain_slopes = np.zeros((len(nodes), len(gains)))
@@ -118,10 +129,18 @@ class RouteProblem:
         wgd = self.wgd_values[atoms]
         cut_indices = np.zeros(n, dtype=int)
         if len(self._cuts) > 1:
-            # Process by atom to avoid an n_particles x n_partitions allocation.
-            for i in np.unique(atoms):
-                rows = np.flatnonzero(atoms == i)
-                cut_indices[rows] = np.searchsorted(self._cut_cdf[i], rng.random(rows.size), side='right')
+            # All cuts with the same number of pre-WGD gains share the same
+            # WGD factor. The workspace scales with the number of particles
+            # and gains, independently of the size of the shared WGD pool.
+            k = self._cut_counts
+            w = wgd[:, None]
+            masses = (w ** (k - k[0]) * (1-w) ** (k[-1]-k)) * self._group_volumes
+            cum = np.cumsum(masses, axis=1)
+            cum /= cum[:, -1:]
+            groups = np.sum(cum <= rng.random(n)[:, None], axis=1)
+            for i, (cuts, prob) in enumerate(zip(self._groups, self._within_group)):
+                mask = groups == i
+                cut_indices[mask] = rng.choice(cuts, size=mask.sum(), p=prob)
         before = self._cuts[cut_indices]
         sizes = self._subtree_sizes[cut_indices]
         # For a subtree of s gains, its first time has a Beta(1,s) law
@@ -144,6 +163,34 @@ class RouteProblem:
         """Mask out gains pinned by an endpoint WGD atom."""
         w = np.atleast_1d(wgd)[:, None]
         return ~(((w == 0) & self._before_wgd) | ((w == 1) & self._after_wgd))
+
+    @cached_property
+    def wgd_log_volumes(self):
+        """Log volume of the full-dimensional gain region at each WGD atom.
+
+        A cut with k preceding gains scales as w**k * (1-w)**(n_gains-k).
+        At an endpoint that pins gains this volume is zero. Its prior lives
+        on a lower-dimensional slice sampled by the joint timing refresh.
+        """
+        if len(self._cuts) == 1:
+            log_volume = -np.log(self._subtree_sizes[0]).sum()
+            if not self._wgd_nodes.size:
+                return np.full(self.wgd_values.shape, log_volume)
+            counts, log_volumes = [self._cuts[0].sum()], [log_volume]
+        else:
+            counts, log_volumes = self._cut_counts, np.log(self._group_volumes)
+        w = self.wgd_values
+        total = np.full_like(w, -np.inf)
+        for k, log_volume in zip(counts, log_volumes):
+            term = log_volume + xlogy(k, w) + xlog1py(self.n_gains - k, -w)
+            total = np.logaddexp(total, term)
+        return total
+
+    def wgd_feasible(self, gains, wgd):
+        """Whether each proposed WGD time preserves the order of fixed gains."""
+        w = np.asarray(wgd).reshape(-1, 1)
+        return ((gains[:, self._before_wgd] <= w).all(axis=1)
+                & (gains[:, self._after_wgd] >= w).all(axis=1))
 
     def bounds(self, wgd):
         """Return lower and upper limits of a single gain at each WGD time."""

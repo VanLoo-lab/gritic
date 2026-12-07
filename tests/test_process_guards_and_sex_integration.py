@@ -140,7 +140,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
             archive.write_bytes(b'keep unmatched archive')
             with (
                 mock.patch.object(gritictimer, 'get_major_cn_mode', return_value=1),
-                mock.patch.object(gritictimer, '_run_sample', return_value={}),
+                mock.patch.object(gritictimer, '_run_sample', return_value=({}, None)),
             ):
                 gritictimer.process_sample(sample, sample_dir=output, overwrite=True)
             self.assertIn('Mutation_ID\tSegment_ID', previous.read_text())
@@ -154,7 +154,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
             report = output / 'OPTIONAL_gritic_diagnostics.json'
             with (
                 mock.patch.object(gritictimer, 'get_major_cn_mode', return_value=1),
-                mock.patch.object(gritictimer, '_run_sample'),
+                mock.patch.object(gritictimer, '_run_sample', return_value=({}, None)),
                 mock.patch.object(gritictimer, 'RunDiagnostics', side_effect=AssertionError('disabled tracker')),
             ):
                 gritictimer.process_sample(sample, output, write_diagnostics=False)
@@ -175,7 +175,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
                 gritictimer,
                 'get_major_cn_mode',
                 return_value=1,
-            ), mock.patch.object(gritictimer, '_run_sample', return_value={}) as run_sample:
+            ), mock.patch.object(gritictimer, '_run_sample', return_value=({}, None)) as run_sample:
                 with self.assertRaisesRegex(FileExistsError, '--overwrite'):
                     gritictimer.process_sample(
                         sample, sample_dir=sample_output_path, wgd_count=0,

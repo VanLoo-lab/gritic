@@ -8,9 +8,8 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
-from scipy.linalg import null_space
 
-from gritic import gritictimer, hitandrun, sampletools, timingio
+from gritic import gritictimer, sampletools, timingio
 
 
 def make_subclonal_gain_sample():
@@ -67,39 +66,6 @@ class RandomSeedValidationTest(unittest.TestCase):
                             random_seed=seed,
                         )
                     self.assertFalse(output_path.exists())
-
-    def test_numba_hit_and_run_reproduces_full_width_seeds(self):
-        state = np.array([0.2, 0.3, 0.5])
-        null_basis = null_space(np.ones((1, state.size)))
-
-        first = hitandrun.hit_and_run(
-            null_basis,
-            state,
-            n_samples=12,
-            burn_in=4,
-            skips=2,
-            rng=np.random.default_rng(2**64 - 1),
-        )
-        repeated = hitandrun.hit_and_run(
-            null_basis,
-            state,
-            n_samples=12,
-            burn_in=4,
-            skips=2,
-            rng=np.random.default_rng(2**64 - 1),
-        )
-        different = hitandrun.hit_and_run(
-            null_basis,
-            state,
-            n_samples=12,
-            burn_in=4,
-            skips=2,
-            rng=np.random.default_rng(2**32 - 1),
-        )
-
-        np.testing.assert_array_equal(first, repeated)
-        self.assertFalse(np.array_equal(first, different))
-
 
 class SeededSubcloneProcessSampleTest(unittest.TestCase):
     @classmethod

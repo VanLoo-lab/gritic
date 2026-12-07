@@ -13,13 +13,13 @@ LOG_ODDS_TARGET = .10
 TIMING_TARGET = .005
 ANCESTORS = 256
 POPULATIONS = 4
-# Bin the full population on a timing grid much finer than the endpoint target.
+# Bin the full population finely enough to locate pooled 95% interval endpoints cleanly.
 GRID = 4096
-PROBS = (.025, .975)
+TAIL_PROB = .025
+PROBS = (TAIL_PROB, 1. - TAIL_PROB)
 
 
-def _histograms(gains):
-    columns = np.column_stack((gains, gains.min(axis=1)))
+def _histograms(columns):
     bins = np.clip(np.rint(columns * GRID).astype(int), 0, GRID)
     return np.stack([np.bincount(x, minlength=GRID + 1) for x in bins.T]).astype(np.uint32)
 
@@ -29,7 +29,26 @@ def _endpoints(masses):
     return np.stack([(cdf < q * cdf[..., -1:]).sum(axis=-1) / GRID for q in PROBS], axis=-1)
 
 
-def _tail_order(gains):
+def _endpoint_coverage(masses):
+    """Evaluate tail probabilities at the pooled 2.5% and 97.5% endpoint bins across folds."""
+    total = masses.sum(axis=-1, keepdims=True)
+    pmf = np.divide(masses, total, out=np.zeros_like(masses, dtype=float), where=total > 0)
+    lower_cdf = np.cumsum(pmf, axis=-1)
+    upper_cdf = np.cumsum(pmf[..., ::-1], axis=-1)[..., ::-1]
+    last = masses.shape[-1] - 1
+    lower_bin = np.minimum((lower_cdf[0] < TAIL_PROB).sum(axis=-1), last)
+    upper_bin = np.maximum(last - (upper_cdf[0] < TAIL_PROB).sum(axis=-1), 0)
+    lower_idx = np.broadcast_to(np.expand_dims(lower_bin, -1), (*lower_cdf.shape[:-1], 1))
+    upper_idx = np.broadcast_to(np.expand_dims(upper_bin, -1), (*upper_cdf.shape[:-1], 1))
+    lower = np.take_along_axis(lower_cdf, lower_idx, axis=-1)[..., 0]
+    upper = np.take_along_axis(upper_cdf, upper_idx, axis=-1)[..., 0]
+    return np.stack((lower, upper), axis=-1)
+
+
+def _tail_order(gains, wgd, shares):
+    if not gains.shape[1]:
+        # With no gains, stratify the conditional WGD or the remaining clone shares.
+        return np.argsort(wgd if np.isfinite(wgd).all() and np.ptp(wgd) else shares[:, -1])
     cuts = np.quantile(gains, PROBS, axis=0)
     strata = (gains > cuts[0]).astype(np.uint8) + (gains > cuts[1])
     return np.lexsort((gains.min(axis=1), *strata.T))
@@ -40,11 +59,6 @@ def _pick_strata(order, count, rng):
     return order[np.minimum(positions.astype(int), len(order) - 1)]
 
 
-def stratified_indices(gains, count, rng):
-    """Keep aligned joint states, stratifying first by labeled 95% tails, then earliest gain."""
-    return _pick_strata(_tail_order(gains), count, rng)
-
-
 class RoutePool:
     def __init__(self, problem, rng, archive_size):
         self.problem = problem
@@ -53,6 +67,9 @@ class RoutePool:
         self.candidate_size = 4 * archive_size
         self.endpoint_targets = None
         self.histograms = []
+        self.gain_count = None
+        self.track_wgd = bool(getattr(problem, "variable_wgd", False)
+                              and not problem.independent_wgd)
         self.logz = []
         self.candidates = []
         self.seconds = 0.
@@ -68,7 +85,13 @@ class RoutePool:
         logz, gains, wgd, shares = sample_population(self.problem, ancestors, self.rng)
         self.logz.append(logz)
         # Keep exact bin counts for every population while hundreds of routes may be live.
-        self.histograms.append(zlib.compress(_histograms(gains).tobytes(), level=1))
+        self.gain_count = gains.shape[1]
+        columns = [gains, gains.min(axis=1)] if self.gain_count else []
+        if self.track_wgd:
+            columns.append(wgd)
+        if columns:
+            hist = _histograms(np.column_stack(columns))
+            self.histograms.append(zlib.compress(hist.tobytes(), level=1))
         # As populations arrive each earlier fraction can only decrease. Its
         # rounded-up quota bounds how many joint draws the final archive needs.
         quotas = np.ceil(self.candidate_size * softmax(self.logz)).astype(int)
@@ -76,7 +99,7 @@ class RoutePool:
             if len(old[0]) > quotas[i]:
                 self.candidates[i] = (self._thin(old, quotas[i]) if quotas[i]
                                       else tuple(values[:0].copy() for values in old))
-        ids = stratified_indices(gains, quotas[-1], self.rng) if quotas[-1] else []
+        ids = _pick_strata(_tail_order(gains, wgd, shares), quotas[-1], self.rng) if quotas[-1] else []
         self.candidates.append(tuple(v[ids] for v in (gains, wgd, shares)))
         self.seconds += time.perf_counter()-start
 
@@ -89,7 +112,7 @@ class RoutePool:
         counts = np.bincount(np.searchsorted(cdf, positions, side='right'), minlength=len(cdf))
         selected = [self._thin(draws, count) for draws, count in zip(self.candidates, counts) if count]
         gains, wgd, shares = (np.concatenate(parts, axis=0) for parts in zip(*selected))
-        order = _tail_order(gains)
+        order = _tail_order(gains, wgd, shares)
         best = _pick_strata(order, self.archive_size, self.rng)
         if self.endpoint_targets is not None:
             # Compare alternative compressions of the same posterior to the
@@ -123,7 +146,7 @@ class RoutePool:
         hist = hist.reshape(len(hist), -1, GRID + 1)
         fractions = fractions / hist[:, -1, :].sum(axis=1)
         masses = (fractions @ hist.reshape(len(hist), -1)).reshape((-1, *hist.shape[1:]))
-        return _endpoints(masses[:, :-1]), masses[:, -1]
+        return masses
 
 
 def _precision(pools, fixed, prior_weights, *, ancestors=ANCESTORS):
@@ -131,10 +154,13 @@ def _precision(pools, fixed, prior_weights, *, ancestors=ANCESTORS):
     count = len(next(iter(pools.values())).logz)
     selections = np.vstack((np.ones(count, dtype=bool), ~np.eye(count, dtype=bool)))
     estimates = {key: pool.evidence(selections) for key, pool in pools.items()}
-    for key, (logz, _) in fixed.items():
+    for key, logz in fixed.items():
         estimates[key] = (np.full(len(selections), logz), None)
 
     # Mirror routes retain their individual model priors and share every perturbation.
+    # A fixed route with exactly zero likelihood cannot contribute to odds
+    # or timing summaries. Subtracting its infinite log odds is undefined.
+    prior_weights = [(key, weight) for key, weight in prior_weights if fixed.get(key) != -np.inf]
     keys = [key for key, _ in prior_weights]
     logz = np.column_stack([estimates[key][0] for key in keys])
     log_prior = np.log([weight for _, weight in prior_weights])
@@ -143,44 +169,55 @@ def _precision(pools, fixed, prior_weights, *, ancestors=ANCESTORS):
         deleted = values[1:]
         return np.sqrt(count - 1) * (deleted - deleted.mean(axis=0))
 
-    changes = jackknife_changes(logz)
-    if len(keys) == 1:
-        odds_variance = np.mean(changes ** 2)
-    else:
+    # A sole supported route has posterior probability one in every deletion.
+    odds_variance = 0.
+    if len(keys) > 1:
+        changes = jackknife_changes(logz)
         # Use the variance across routes to avoid enumerating all pairs.
         all_pairs = 2 * len(keys) / (len(keys) - 1) * np.var(changes, axis=1).mean()
         first, second = np.argsort(logz[0] + log_prior)[-2:]
         leading = np.mean((changes[:, first] - changes[:, second]) ** 2)
         odds_variance = max(all_pairs, leading)
 
-    gain_routes = [i for i, key in enumerate(keys) if key in pools or fixed[key][1] is not None]
-    mixture_weights = softmax((logz + log_prior)[:, gain_routes], axis=1)
+    posterior_weights = softmax(logz + log_prior, axis=1)
     columns = {}
-    for column, i in enumerate(gain_routes):
-        columns.setdefault(keys[i], []).append(column)
+    for i, key in enumerate(keys):
+        columns.setdefault(key, []).append(i)
+    gain_indices = [i for i, key in enumerate(keys) if key in pools and pools[key].gain_count]
+    gain_weights = np.zeros_like(logz)
+    if gain_indices:
+        gain_weights[:, gain_indices] = softmax((logz + log_prior)[:, gain_indices], axis=1)
     mixture = np.zeros((len(selections), GRID + 1))
-    labeled_variance = 0.
-    for key, indices in columns.items():
-        weight = mixture_weights[:, indices].sum(axis=1)
-        if key in pools:
-            endpoints, earliest = pools[key].timing_summaries(estimates[key][1])
-            pools[key].endpoint_targets = np.vstack((endpoints[0], _endpoints(earliest[0])))
-            labeled_variance += weight[0] * np.mean(jackknife_changes(endpoints) ** 2)
-        else:
-            earliest = fixed[key][1]
-        mixture += weight[:, None] * earliest
-    mixture_variance = np.mean(jackknife_changes(_endpoints(mixture)) ** 2)
+    labeled_variance = wgd_variance = mixture_variance = 0.
+    for key, pool in pools.items():
+        if not pool.histograms:
+            continue
+        indices = columns[key]
+        masses = pool.timing_summaries(estimates[key][1])
+        if pool.gain_count:
+            g = pool.gain_count
+            coverage = _endpoint_coverage(masses[:, :g])
+            earliest = masses[:, g]
+            pool.endpoint_targets = np.vstack((_endpoints(masses[0, :g]), _endpoints(earliest[0])))
+            weight = gain_weights[:, indices].sum(axis=1)
+            labeled_variance += weight[0] * np.mean(jackknife_changes(coverage) ** 2)
+            mixture += weight[:, None] * earliest
+        if pool.track_wgd:
+            changes = jackknife_changes(_endpoint_coverage(masses[:, -1]))
+            wgd_variance += posterior_weights[0, indices].sum() * np.mean(changes**2)
+    if gain_indices:
+        mixture_variance = np.mean(jackknife_changes(_endpoint_coverage(mixture)) ** 2)
     odds_se = float(np.sqrt(odds_variance))
-    timing_se = float(np.sqrt(max(labeled_variance, mixture_variance)))
+    timing_se = float(np.sqrt(max(labeled_variance, mixture_variance, wgd_variance)))
     return dict(ancestors=int(ancestors), populations=count, odds_se=odds_se, timing_se=timing_se,
-                met=odds_se <= .75 * LOG_ODDS_TARGET and timing_se <= .75 * TIMING_TARGET)
+                met=odds_se <= .75 * LOG_ODDS_TARGET and timing_se <= TIMING_TARGET)
 
 
 def solve_routes(problems, fixed, prior_weights, archive_size):
     """Fit four equal-sized populations per SMC route and report segment-wide precision.
 
-    fixed maps a route key to (log evidence, normalized earliest-time histogram
-    or None for a route without gains). prior_weights can repeat fitted keys.
+    fixed maps parameter-free routes to their exact log evidence. Mirror routes
+    can share a fitted key and retain their individual prior weights.
     """
     pools = {key: RoutePool(problem, problem.route.rng, archive_size)
              for key, problem in problems.items()}

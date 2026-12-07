@@ -32,7 +32,6 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
     def classifier_mock():
         route = SimpleNamespace(
             get_node_timing=lambda _node: np.array([0.5]),
-            timing_marginal=mock.sentinel.marginal,
             route_tree=SimpleNamespace(
                 major_cn=4,
                 minor_cn=4,
@@ -164,9 +163,10 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
             return_value=classifier,
         ) as route_classifier, mock.patch.object(
             gritictimer,
-            'write_timing_archive',
+            'RouteProblem',
+            return_value=mock.sentinel.problem,
         ):
-            marginal = gritictimer._time_combined_wgd_segment(
+            fitted_classifier, problem = gritictimer._build_pooled_wgd_class(
                 minor_cn=2,
                 mutation_table=pd.DataFrame({'Mutation_ID': ['mutation']}),
                 combined_width=100,
@@ -175,7 +175,6 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
                 apply_reads_correction=True,
                 min_mutation_alt_count=3,
                 coverage_vaf_quantile=0.9,
-                timing_dict_dir='timing',
                 subclone_fraction_prior=(
                     gritictimer.DEFAULT_SUBCLONE_FRACTION_PRIOR
                 ),
@@ -183,7 +182,8 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
                 rng=np.random.default_rng(8128),
             )
 
-        self.assertIs(marginal, mock.sentinel.marginal)
+        self.assertIs(problem, mock.sentinel.problem)
+        self.assertIs(fitted_classifier, classifier)
         self.assertIs(
             route_classifier.call_args.kwargs[
                 'unordered_balanced_route_prior'

@@ -18,16 +18,16 @@ class TimingArchiveTest(unittest.TestCase):
     def tearDown(self):
         self.temporary_directory.cleanup()
 
-    def test_wgd_grid_round_trip_and_invalid_overwrite(self):
-        times = (np.arange(timingio.WGD_TIMING_QUANTILE_COUNT) + .5) / timingio.WGD_TIMING_QUANTILE_COUNT
-        timingio.write_wgd_timing_quantiles(self.directory, times)
-        for invalid in (times[:-1], times[::-1], np.full_like(times, np.nan), times + 1):
+    def test_wgd_draws_round_trip_and_invalid_overwrite(self):
+        times = np.array([.7, .2, .2, 1., 0.])
+        timingio.write_wgd_timing_draws(self.directory, times)
+        for invalid in (times[:0], times[:, None], times - 1, np.full_like(times, np.nan), times + 1):
             with self.subTest(), self.assertRaises(ValueError):
-                timingio.write_wgd_timing_quantiles(self.directory, invalid)
-        np.testing.assert_array_equal(timingio.load_wgd_timing_quantiles(self.directory), times)
-        np.save(self.directory / timingio.WGD_TIMING_QUANTILES_FILE, times.astype(int))
+                timingio.write_wgd_timing_draws(self.directory, invalid)
+        np.testing.assert_array_equal(timingio.load_wgd_timing_draws(self.directory), times)
+        np.save(self.directory / timingio.WGD_TIMING_DRAWS_FILE, times.astype(int))
         with self.assertRaises(ValueError):
-            timingio.load_wgd_timing_quantiles(self.directory)
+            timingio.load_wgd_timing_draws(self.directory)
 
     @staticmethod
     def simple_hierarchy():

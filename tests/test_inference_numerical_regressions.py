@@ -3,14 +3,12 @@ import unittest
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
 
 import numpy as np
 import pandas as pd
 
 from gritic import (
     gritictimer,
-    hitandrun,
     posteriortablegen,
     sampletools,
     timingio,
@@ -54,121 +52,6 @@ class CloneSharePriorValidationTest(unittest.TestCase):
                         correction,
                         subclone_fraction_prior='adjusted',
                     )
-
-
-class DensityRetryTest(unittest.TestCase):
-    def setUp(self):
-        self.route = next(iter(
-            gritictimer.RouteClassifier(2, 1, True, 'Only_WGD').routes.values()
-        ))
-
-    @staticmethod
-    def sample_batch(call_store, clock):
-        def sample_mults(_wgd_timing, n_samples):
-            if n_samples != 1:
-                raise AssertionError('test fixture expects one proposal per batch')
-            batch_index = len(call_store)
-            call_store.append(batch_index)
-            clock.advance(0.01)
-            return (
-                np.array([[batch_index]], dtype=float),
-                np.array([[batch_index]], dtype=float),
-            )
-
-        return sample_mults
-
-    def test_density_scheduling_policy(self):
-        initial_batch_count = (
-            gritictimer._INITIAL_DENSITY_EVALUATION_BATCH_COUNT
-        )
-        self.assertFalse(gritictimer._density_evaluation_due(
-            initial_batch_count - 1,
-            sample_count=initial_batch_count - 1,
-            max_samples=1_000,
-        ))
-        self.assertTrue(gritictimer._density_evaluation_due(
-            initial_batch_count,
-            sample_count=initial_batch_count,
-            max_samples=1_000,
-        ))
-        self.assertFalse(gritictimer._density_evaluation_due(
-            initial_batch_count + 1,
-            sample_count=initial_batch_count + 1,
-            max_samples=1_000,
-            current_time=4.0,
-            next_evaluation_time=4.0,
-        ))
-        self.assertTrue(gritictimer._density_evaluation_due(
-            initial_batch_count + 2,
-            sample_count=initial_batch_count + 2,
-            max_samples=1_000,
-            current_time=4.01,
-            next_evaluation_time=4.0,
-        ))
-        self.assertTrue(gritictimer._density_evaluation_due(
-            batches_sampled=1,
-            sample_count=5,
-            max_samples=5,
-        ))
-
-        self.assertEqual(gritictimer._density_retry_delay(2.0, 0.1), 2.0)
-        self.assertEqual(gritictimer._density_retry_delay(0.1, 0.5), 2.5)
-        self.assertEqual(
-            gritictimer._density_retry_delay(100.0, 100.0),
-            gritictimer._MAX_DENSITY_RETRY_DELAY_SECONDS,
-        )
-
-    def test_density_miss_is_deferred_then_retried_to_success(self):
-        class FakeClock:
-            def __init__(self):
-                self.now = 0.0
-
-            def __call__(self):
-                return self.now
-
-            def advance(self, seconds):
-                self.now += seconds
-
-        clock = FakeClock()
-        sample_calls = []
-        evaluation_batch_counts = []
-
-        def density_estimate(_timing):
-            evaluation_batch_counts.append(len(sample_calls))
-            clock.advance(0.02)
-            if len(evaluation_batch_counts) == 1:
-                return 0.2, 0.1
-            return 0.95, 0.8
-
-        with mock.patch.object(
-            self.route,
-            'sample_mults',
-            side_effect=self.sample_batch(sample_calls, clock),
-        ), mock.patch.object(
-            self.route,
-            'get_density_estimate',
-            side_effect=density_estimate,
-        ) as density_estimate, mock.patch.object(
-            gritictimer.time,
-            'perf_counter',
-            side_effect=clock,
-        ):
-            geometry = self.route.run_geometry_sampling(
-                np.array([0.4]),
-                samples_per_run=1,
-                max_samples=250,
-                density_cut_off=0.9,
-            )
-
-        self.assertEqual(density_estimate.call_count, 2)
-        self.assertGreater(
-            evaluation_batch_counts[1],
-            evaluation_batch_counts[0] + 1,
-        )
-        self.assertLess(evaluation_batch_counts[1], 250)
-        np.testing.assert_array_equal(geometry.density, [0.95, 0.8])
-        self.assertEqual(geometry.mult_store.shape[0], len(sample_calls))
-        self.assertEqual(geometry.timing_store.shape[1], len(sample_calls))
 
 
 class HighCopyNumberFitTest(unittest.TestCase):
@@ -246,39 +129,6 @@ class HighCopyNumberFitTest(unittest.TestCase):
             timing = route_entry[timingio.ROUTE_PARTICLE_TIMING_KEY]
             self.assertTrue((timing >= 0.0).all())
             self.assertTrue((timing <= 1.0).all())
-
-
-class EmptyProposalValidationTest(unittest.TestCase):
-    def test_route_fit_rejects_empty_geometry_before_posterior_sampling(self):
-        # A 2+1 WGD timing route with zero ordinary gains still uses the
-        # original fixed-geometry importance path.
-        route = next(r for r in gritictimer.RouteClassifier(2, 1, True, 'Default').routes.values()
-                     if not r.route_tree.timeable_nodes)
-        geometry = gritictimer.ProposalGeometry(
-            mult_store=np.empty((0, 5)),
-            timing_store=np.empty((
-                len(route.route_tree.non_phased_node_order),
-                0,
-            )),
-            wgd_timing_store=np.empty(0),
-            density=np.array([np.nan, np.nan]),
-        )
-        mult_probabilities = SimpleNamespace(
-            use_major=False,
-            use_minor=False,
-            evaluate_likelihood_array=lambda _states: np.empty(0),
-        )
-
-        with self.assertRaisesRegex(
-            ValueError,
-            'route fit must contain at least one proposal',
-        ):
-            route.run_sampling(
-                mult_probabilities,
-                subclone_table=None,
-                wgd_timing_distribution=None,
-                proposal_geometry=geometry,
-            )
 
 
 class PenalizedProbabilityOverflowTest(unittest.TestCase):

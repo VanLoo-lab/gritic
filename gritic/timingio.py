@@ -18,8 +18,7 @@ TIMING_ARCHIVE_FORMAT = 'gritic_timing_archive'
 # consumers do not need to import GRITIC's inference or route-tree machinery.
 TIMING_ARCHIVE_SUFFIX = '_timing_dict.npz'
 TIMING_MANIFEST_SUFFIX = '_timing_dict.manifest.json'
-WGD_TIMING_QUANTILES_FILE = 'WGD_timing_quantiles.npy'
-WGD_TIMING_QUANTILE_COUNT = 500
+WGD_TIMING_DRAWS_FILE = 'WGD_timing_draws.npy'
 
 # Finite route-particle timings within this absolute distance of the unit
 # interval are numerical boundary noise.  GRITIC serialization and MUTIC
@@ -173,20 +172,19 @@ def _temporary_path(target_path):
     return Path(temporary_name)
 
 
-def _validate_wgd_quantiles(values):
+def _validate_wgd_draws(values):
     values = np.asarray(values)
-    if (values.dtype.kind != 'f' or values.shape != (WGD_TIMING_QUANTILE_COUNT,)
-            or not np.isfinite(values).all() or np.any(np.diff(values) < 0)
-            or values[0] < 0 or values[-1] > 1):
-        raise ValueError(f'{WGD_TIMING_QUANTILES_FILE} requires {WGD_TIMING_QUANTILE_COUNT} '
-                         'sorted, finite floating-point times in [0, 1]')
+    if (values.dtype.kind != 'f' or values.ndim != 1 or not len(values)
+            or not np.isfinite(values).all() or np.any((values < 0) | (values > 1))):
+        raise ValueError(f'{WGD_TIMING_DRAWS_FILE} requires a nonempty vector '
+                         'of finite floating-point posterior draws in [0, 1]')
     return values
 
 
-def write_wgd_timing_quantiles(directory, values):
-    """Save the exact equal-weight WGD times used by the segment fits."""
-    values = _validate_wgd_quantiles(values)
-    path = Path(directory) / WGD_TIMING_QUANTILES_FILE
+def write_wgd_timing_draws(directory, values):
+    """Save the equal-weight pooled SMC draws, retaining their order and multiplicities."""
+    values = _validate_wgd_draws(values)
+    path = Path(directory) / WGD_TIMING_DRAWS_FILE
     temporary = _temporary_path(path)
     try:
         with temporary.open('wb') as stream:
@@ -196,10 +194,10 @@ def write_wgd_timing_quantiles(directory, values):
         temporary.unlink(missing_ok=True)
 
 
-def load_wgd_timing_quantiles(directory):
-    path = Path(directory) / WGD_TIMING_QUANTILES_FILE
+def load_wgd_timing_draws(directory):
+    path = Path(directory) / WGD_TIMING_DRAWS_FILE
     with path.open('rb') as stream:
-        return _validate_wgd_quantiles(np.load(stream, allow_pickle=False))
+        return _validate_wgd_draws(np.load(stream, allow_pickle=False))
 
 
 def _file_sha256(path):

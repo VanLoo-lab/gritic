@@ -444,12 +444,11 @@ def evaluate_likelihood_array_numba(
     group_weights,
     tolerance=1e-8,
 ):
-    full_states = np.multiply(full_states, reads_correction_array)
-    full_states = full_states / np.sum(
-        full_states,
-        axis=1,
-        keepdims=True,
-    )
+    full_states = np.multiply(full_states, reads_correction_array, dtype=float)
+    detectable = full_states.sum(axis=1, keepdims=True)
+    # At a WGD endpoint, every occupied state can have zero detection
+    # probability. Such a state cannot produce the observed called mutations.
+    np.divide(full_states, detectable, out=full_states, where=detectable != 0)
 
     prob_sums = np.sum(non_phased_array, axis=1)
     probs_sums_good = (
@@ -471,6 +470,7 @@ def evaluate_likelihood_array_numba(
         np.ascontiguousarray(full_states, dtype=np.float64),
         group_weights,
     )
+    likelihood_array[detectable[:, 0] == 0] = -np.inf
 
     return likelihood_array
 
