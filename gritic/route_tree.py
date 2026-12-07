@@ -1,6 +1,7 @@
 import numpy as np
 import networkx as nx
 import gritic.treetools as treetools
+from gritic.wgd_order import RouteEventOrder
 
 
 class RouteTree:
@@ -28,44 +29,7 @@ class RouteTree:
 
         self.timing_matrix = self.get_timing_matrix()
 
-        (
-            self._post_wgd_loss_node_indices,
-            self._post_wgd_loss_predecessor_indices,
-        ) = self._get_post_wgd_loss_indices()
-
-    def _get_post_wgd_loss_indices(self):
-        """Precompute nodes whose timing can imply a post-WGD loss."""
-        node_indices = {
-            node: index for index, node in enumerate(self.non_phased_node_order)
-        }
-        loss_node_indices = []
-        predecessor_indices = []
-
-        for node in self.non_phased_node_order:
-            wgd_in_path = self.main_tree.nodes[node]["WGD_Symbol"]
-            if not wgd_in_path:
-                wgd_in_path = any(
-                    self.main_tree.nodes[ancestor]["WGD_Symbol"]
-                    for ancestor in nx.ancestors(self.main_tree, node)
-                )
-            if not wgd_in_path:
-                wgd_in_path = any(
-                    self.main_tree.nodes[descendant]["WGD_Symbol"]
-                    for descendant in nx.descendants(self.main_tree, node)
-                )
-            if wgd_in_path:
-                continue
-
-            predecessors = list(self.main_tree.predecessors(node))
-            predecessor_indices.append(
-                -1 if not predecessors else node_indices[predecessors[0]]
-            )
-            loss_node_indices.append(node_indices[node])
-
-        return (
-            np.asarray(loss_node_indices, dtype=np.intp),
-            np.asarray(predecessor_indices, dtype=np.intp),
-        )
+        self.event_order = RouteEventOrder(tree, self.non_phased_node_order)
 
     def get_timeable_nodes(self):
         timeable_nodes = []
@@ -160,7 +124,7 @@ class RouteTree:
 
         return combined_constraint_matrix, combined_constraints_sum
 
-    def get_n_events(self, node_timing, wgd_timing):
+    def get_n_events(self, node_timing, wgd_timing, *, rng=None):
         if not self.wgd_status:
             # In non-WGD tumours, only loss of the minor allele is identifiable.
             n_events = len(
@@ -176,7 +140,7 @@ class RouteTree:
 
         pre_wgd_losses = 0
         expanded_tree = treetools.expand_loss_events(
-            self.main_tree, wgd_timing, node_timing, self.non_phased_node_order
+            self.main_tree, wgd_timing, node_timing, self.non_phased_node_order, rng=rng
         )
         post_wgd_losses = sum(
             [
@@ -206,13 +170,13 @@ class RouteTree:
             pre_wgd_losses = 1
         return n_events, pre_wgd_losses, post_wgd_losses
 
-    def get_n_events_batch(self, node_timing, wgd_timing):
+    def get_n_events_batch(self, node_timing, wgd_timing, *, gain_ranks=None, wgd_ranks=None, rng=None):
         """Count events and losses for a batch of route timings.
 
         ``node_timing`` has one row per node in ``non_phased_node_order`` and
         one column per sample. ``wgd_timing`` contains the corresponding WGD
         time for each sample. The three returned arrays follow sample order
-        and match repeated calls to :meth:`get_n_events`.
+        and use the supplied joint gain order when counting losses.
         """
         node_timing = np.asarray(node_timing)
         wgd_timing = np.asarray(wgd_timing)
@@ -251,22 +215,11 @@ class RouteTree:
                 np.full(n_samples, np.nan),
             )
 
-        current_timing = node_timing[
-            self._post_wgd_loss_node_indices, :
-        ]
-        previous_timing = np.zeros_like(current_timing)
-        has_predecessor = self._post_wgd_loss_predecessor_indices >= 0
-        previous_timing[has_predecessor, :] = node_timing[
-            self._post_wgd_loss_predecessor_indices[has_predecessor], :
-        ]
-
-        # Keep this tolerance in sync with treetools.expand_loss_events.
-        tolerance = 1e-7
-        post_wgd_losses = np.count_nonzero(
-            (current_timing > wgd_timing[np.newaxis, :] - tolerance)
-            & (previous_timing <= wgd_timing[np.newaxis, :] + tolerance),
-            axis=0,
-        )
+        if gain_ranks is None:
+            gain_ranks, wgd_ranks = self.event_order.ranks(node_timing, wgd_timing, rng)
+        gain_before = gain_ranks < wgd_ranks[:, None]
+        crossings = self.event_order.loss_crossings(node_timing, wgd_timing, gain_before)
+        post_wgd_losses = crossings.sum(axis=0)
 
         n_wgds = sum(
             int(self.main_tree.nodes[node]["WGD_Symbol"])

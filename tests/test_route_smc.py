@@ -73,7 +73,7 @@ class RouteSMCTest(unittest.TestCase):
                 last_beta = beta
             self.assertEqual(last_beta, 1.)
             self.assertAlmostEqual(z, evidence)
-            self.assertGreaterEqual(len(gains), 4096)
+            self.assertEqual(len(gains), 512)
             np.testing.assert_array_equal(gains[wgd == 0], 0.)
             self.assertTrue(np.all((gains[:, 0] >= -1e-12) & (gains[:, 0] <= wgd+1e-12)))
             np.testing.assert_allclose(shares.sum(axis=1), 1.)
@@ -136,13 +136,34 @@ class RouteSMCTest(unittest.TestCase):
         for original, actual in zip(expected, (gains, wgd, shares, ll)):
             np.testing.assert_array_equal(actual, original)
 
+    def test_last_chain_position_only_at_the_posterior_temperature(self):
+        m = 512
+        problem = EmptyProblem()
+        # Tag each chain state by its step so the final row can be identified
+        # independently of the particle count or the selected parent.
+        problem.variable_wgd = False
+        problem.n_gains = 1
+        problem.free_gains = lambda wgd: np.ones((len(wgd), 1), dtype=bool)
+        population = np.zeros((m, 1)), np.full(m, np.nan), np.ones((m, 1)), np.zeros(m)
+
+        def tag_step(problem, gains, *args):
+            gains[:, 0] += 1
+
+        with patch.object(route_smc, '_gaussian_move', side_effect=tag_step):
+            intermediate = route_smc._stage(problem, population, np.full(m, 1/m), .5, m,
+                                             np.random.default_rng(189))
+            final = route_smc._stage(problem, population, np.full(m, 1/m), 1., m,
+                                     np.random.default_rng(189))
+        np.testing.assert_array_equal(intermediate[0][:, 0], np.repeat(np.arange(8), m))
+        np.testing.assert_array_equal(final[0][:, 0], np.full(m, 7))
+
     def test_zero_dimensional_population_and_bad_budget(self):
         p = EmptyProblem()
         z, gains, wgd, shares = route_smc.sample_population(p, 64, np.random.default_rng(213))
         self.assertEqual(z, -1e7)
-        self.assertEqual(gains.shape, (4096, 0))
+        self.assertEqual(gains.shape, (64, 0))
         self.assertTrue(np.isnan(wgd).all())
-        np.testing.assert_array_equal(shares, np.ones((4096, 1)))
+        np.testing.assert_array_equal(shares, np.ones((64, 1)))
         for n in (32, 64., True):
             with self.subTest(ancestors=n), self.assertRaisesRegex(ValueError, "ancestors"):
                 route_smc.sample_population(p, n, np.random.default_rng(23))
@@ -157,7 +178,8 @@ class RouteSMCTest(unittest.TestCase):
                       for r in classifier.routes.values()]
         problem, = [p for p in candidates if p.n_gains == 1 and not p.free_gains([0.]).any()]
         z, gains, wgd, shares = route_smc.sample_population(problem, 128, np.random.default_rng(251400))
-        self.assertGreater(np.unique(shares[:, 1]).size, 128)
+        self.assertEqual(len(shares), 128)
+        self.assertGreater(np.unique(shares[:, 1]).size, 100)
         np.testing.assert_array_equal(gains, 0.)
         np.testing.assert_array_equal(wgd, 0.)
         self.assertAlmostEqual(np.exp(z), 2/7, delta=.035)
@@ -175,8 +197,8 @@ class RouteSMCTest(unittest.TestCase):
         self.assertTrue(problem.independent_wgd)
         rng = np.random.default_rng(4348)
         with patch.object(problem, 'draw_prior', wraps=problem.draw_prior) as prior_draws:
-            _, gains, wgd, _ = route_smc.sample_population(problem, 128, rng)
-        prior_draws.assert_called_once_with(16*128, rng)
+            _, gains, wgd, _ = route_smc.sample_population(problem, 4096, rng)
+        prior_draws.assert_called_once_with(16*4096, rng)
         # In each quartile of the returned gains, WGD has the source atom
         # frequencies, including the repeated atom, irrespective of selection.
         for rows in np.array_split(np.argsort(gains[:, 0]), 4):

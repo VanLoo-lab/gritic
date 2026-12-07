@@ -133,6 +133,7 @@ class TableSchemaContractTest(unittest.TestCase):
             'Posterior_Sample_Index',
             'Route',
             'WGD_Timing',
+            'WGD_Rank',
         ])
         self.assertEqual(tableschemas.GAIN_DRAW_COLUMNS[metadata_length:], [
             'Posterior_Sample_Index',
@@ -140,7 +141,9 @@ class TableSchemaContractTest(unittest.TestCase):
             'Node',
             'Node_Phasing',
             'Gain_Timing',
+            'Gain_Rank',
             'WGD_Timing',
+            'WGD_Rank',
             'Gain_Index',
         ])
 

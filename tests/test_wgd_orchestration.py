@@ -90,7 +90,7 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
                 mock.patch.object(gritictimer.distributiontools, 'get_ids_with_maximum_overlap',
                                   return_value=(['1-0-1000'], 1000, .4)),
                 mock.patch.object(gritictimer, 'get_combined_segment_timing_cn_2') as pool,
-                mock.patch.object(gritictimer, 'process_segments', return_value={}),
+                mock.patch.object(gritictimer, 'get_timeable_segments', return_value={}),
                 self.assertWarnsRegex(UserWarning, 'overlap proportion is less than'),
             ):
                 gritictimer.process_sample(sample, output, overwrite=True, random_seed=2026)
@@ -101,6 +101,30 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             self.assertFalse(call['WGD_Status'])
             self.assertEqual(call['Overlap_Proportion'], .5)
             self.assertTrue((output / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv').exists())
+
+    def test_missing_timing_archive_fails_with_or_without_diagnostics(self):
+        sample = self.make_sample()
+        original_write = gritictimer.write_timing_archive
+        for diagnostics in (True, False):
+            with self.subTest(diagnostics=diagnostics), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / sample.sample_id
+                skipped = []
+
+                def skip_segment(timing_dict, output_dir, segment_id):
+                    if segment_id == '1-1000-1200':
+                        skipped.append(segment_id)
+                        return None
+                    return original_write(timing_dict, output_dir, segment_id)
+
+                with (
+                    mock.patch.object(gritictimer, 'write_timing_archive', side_effect=skip_segment),
+                    self.assertRaises(OSError) as error,
+                ):
+                    gritictimer.process_sample(sample, output, wgd_count=1, random_seed=2026,
+                                               write_diagnostics=diagnostics)
+                self.assertEqual(skipped, ['1-1000-1200'])
+                self.assertIn('1-1000-1200_timing_dict.npz', str(error.exception))
+                self.assertFalse((output / f'{sample.sample_id}_gritic_diagnostics.json').exists())
 
     def test_automatic_call_times_a_real_wgd_constrained_3_plus_1_gain(self):
         sample = self.make_sample()
@@ -148,16 +172,15 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
 
             timing_directory = output_directory / 'AUTO_WGD_COMPLEX_timing_dicts'
             wgd_grid = timingio.load_wgd_timing_draws(timing_directory)
-            self.assertGreater(len(wgd_grid), 1000)
+            self.assertEqual(len(wgd_grid), 2048)
             self.assertAlmostEqual(np.median(wgd_grid), calling_info['WGD_Timing'], places=3)
             self.assertEqual(calling_info['WGD_Timing_CI_Method'], 'equal-tailed')
             self.assertTrue(np.all((0 <= wgd_grid) & (wgd_grid <= 1)))
             for minor_cn in (1, 2):
                 paths = timingio.get_timing_archive_paths(timing_directory, f'WGD_minor_cn_{minor_cn}')
                 pooled, = timingio.load_timing_archive(*paths).values()
-                self.assertEqual(pooled['Timing'].shape, (1_000, 1))
-                np.testing.assert_array_equal(pooled['Timing'][:, 0], wgd_grid[:1000])
-                np.testing.assert_array_equal(pooled['Timing'][:, 0], wgd_grid[:1000])
+                self.assertEqual(pooled['Timing'].shape, (len(wgd_grid), 1))
+                np.testing.assert_array_equal(pooled['Timing'][:, 0], wgd_grid)
                 self.assertEqual(pooled['Target_Minor_CN'].item(), minor_cn)
                 self.assertEqual(pooled['Model_Minor_CN'].item(), 0 if minor_cn == 2 else minor_cn)
 
@@ -178,10 +201,18 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             self.assertEqual(set(info['methods']['Waste_Free_SMC']), set(route_trees))
             self.assertEqual(diagnostics['analysis']['wgd_inference']['draws'], len(wgd_grid))
             precision = info['precision']
-            self.assertEqual((precision['ancestors'], precision['populations']), (256, 4))
-            self.assertEqual(set(precision), {'ancestors', 'populations', 'odds_se', 'timing_se', 'met'})
+            self.assertEqual(precision['ancestors'], 512)
+            self.assertLessEqual(4, precision['populations'])
+            self.assertLessEqual(precision['populations'], 16)
+            if not precision['met']:
+                self.assertEqual(precision['populations'], 16)
+            self.assertEqual(set(precision), {'ancestors', 'populations', 'leading_fit_ids', 'odds_se',
+                                              'all_pairs_odds_se', 'leading_pair_probability_se',
+                                              'max_probability_se', 'timing_se', 'met'})
             self.assertIsInstance(precision['met'], bool)
-            for field in ('odds_se', 'timing_se'):
+            self.assertTrue(set(precision['leading_fit_ids']) <= set(route_trees))
+            for field in ('odds_se', 'all_pairs_odds_se', 'leading_pair_probability_se',
+                          'max_probability_se', 'timing_se'):
                 self.assertTrue(np.isfinite(precision[field]))
             self.assertTrue(
                 route_table[

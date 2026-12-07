@@ -13,11 +13,11 @@ def cloud(logz, gain_values, n, tag=0.):
     return logz, gains, np.full(n, tag), np.tile([1-tag, tag], (n, 1))
 
 
-def make_pool(populations, seed=21, count=137, problem=None):
+def make_pool(populations, seed=21, count=4096, problem=None):
     pool = ri.RoutePool(problem, np.random.default_rng(seed), count)
     with patch.object(ri, "sample_population", side_effect=populations):
         for _ in populations:
-            pool.add_population(256)
+            pool.add_population(ri.ANCESTORS)
     return pool
 
 
@@ -42,7 +42,7 @@ class RoutePrecisionTest(unittest.TestCase):
         populations = [cloud(0., [], 40, tag) for tag in (.25, .25, .25, .75)]
         with patch.object(ri, 'sample_population', side_effect=populations):
             for _ in populations:
-                pool.add_population(256)
+                pool.add_population(ri.ANCESTORS)
         diag = ri._precision({'a': pool}, {}, [('a', 1.)])
         self.assertFalse(diag['met'])
         self.assertEqual(diag['odds_se'], 0.)
@@ -51,29 +51,21 @@ class RoutePrecisionTest(unittest.TestCase):
         self.assertEqual(gains.shape, (137, 0))
         np.testing.assert_array_equal(wgd, shares[:, 1])
 
-    def test_linear_evidence_and_joint_cdf_weighting_ignore_realized_population_lengths(self):
-        # Each fit contributes one evidence estimate. Its states carry posterior
-        # mass proportional to that evidence, even with unequal trajectory lengths.
-        low = cloud(-10000., [.125, .375], 900, .25)
-        high = cloud(-10000. + np.log(4), [.875, .625], 120, .75)
+    def test_evidence_uses_linear_mean_and_each_terminal_chain_has_one_vote(self):
+        low = cloud(-10000., [.125, .375], 512, .25)
+        high = cloud(-10000. + np.log(4), [.875, .625], 512, .75)
         pool = make_pool([low, high, low, high], count=900)
         mask = np.ones((3, 4), dtype=bool)
         mask[1, 1::2] = False
         mask[2, ::2] = False
-        z, frac = pool.evidence(mask)
-        np.testing.assert_allclose(z + 10000, [np.log(2.5), 0, np.log(4)], atol=1e-10)
-        masses = pool.timing_summaries(frac)
-        ends, earliest = ri._endpoints(masses[:, :-1]), masses[:, -1]
-        np.testing.assert_allclose(earliest[:, int(.125*ri.GRID)], [.2, 1., 0.])
-        np.testing.assert_allclose(earliest[:, int(.625*ri.GRID)], [.8, 0., 1.])
-        np.testing.assert_array_equal(ends[0], [[.125, .875], [.375, .625]])
+        np.testing.assert_allclose(pool.evidence(mask) + 10000, [np.log(2.5), 0, np.log(4)], atol=1e-10)
         gains, wgd, shares = pool.archive()
+        np.testing.assert_equal(pool.population_counts, [225] * 4)
+        coverage = ri._tail_coverages(gains, pool.population_counts, ri._endpoints(gains))
+        np.testing.assert_allclose(coverage[0], [[.5, .5], [.5, .5]])
         np.testing.assert_equal(len(gains), 900)
-        self.assertLessEqual(abs(np.sum(wgd == .25) - 180), 4)
-        np.testing.assert_equal(shares[:, 1], wgd)
-        np.testing.assert_equal(gains[:, 0] == .125, wgd == .25)
-        self.assertLessEqual(sum(len(parts[0]) for parts in pool.candidates),
-                             pool.candidate_size + len(pool.logz))
+        np.testing.assert_array_equal(shares[:, 1], wgd)
+        np.testing.assert_array_equal(gains[:, 0] == .125, wgd == .25)
 
     def test_odds_jackknife_deletes_one_population_and_preserves_mirrors(self):
         weights = np.array([1., 2., 4., 8.])
@@ -91,13 +83,50 @@ class RoutePrecisionTest(unittest.TestCase):
         # When a is third, its variation enters two of the three route pairs.
         all_pairs = ri._precision({"a": pool}, {"f": 8., "g": 9.},
                                   [("a", 1.), ("f", 1.), ("g", 1.)])
-        self.assertAlmostEqual(all_pairs["odds_se"], np.sqrt(2 / 3) * expected)
+        self.assertEqual(all_pairs["odds_se"], 0.)
+        self.assertAlmostEqual(all_pairs["all_pairs_odds_se"], np.sqrt(2 / 3) * expected)
+
+    def test_precision_compares_distinct_fits_and_material_probabilities(self):
+        evidence = np.array([1., 1., 1., 2.])
+        deleted = (evidence.sum() - evidence) / 3
+        decoys = {f'decoy{i}': -80. for i in range(48)}
+        # The two orientations individually outrank the next route in the first case.
+        # In the last case that route has precisely the same pooled evidence as the fit.
+        for copies, competitor, decision_passes in [(2, 1., False), (1, 1e-30, True),
+                                                    (1, evidence.mean(), False)]:
+            fixed = {'competitor': np.log(competitor), **decoys}
+            priors = [('fit', 1.)] * copies + [(key, 1.) for key in fixed]
+            for varying_timing in (False, True):
+                with self.subTest(copies=copies, competitor=competitor, varying_timing=varying_timing):
+                    draws = [cloud(np.log(z), [.75 if varying_timing and i == 3 else .25], 32)
+                             for i, z in enumerate(evidence)]
+                    diag = ri._precision({'fit': make_pool(draws)}, fixed, priors)
+                    self.assertEqual(set(diag['leading_fit_ids']), {'fit', 'competitor'})
+                    self.assertAlmostEqual(diag['odds_se'], np.std(np.log(deleted)) * np.sqrt(3))
+                    self.assertGreater(diag['odds_se'], .075)
+                    self.assertLess(diag['all_pairs_odds_se'], .075)
+                    conditional = competitor / (copies * deleted + competitor)
+                    self.assertAlmostEqual(diag['leading_pair_probability_se'], np.std(conditional) * np.sqrt(3))
+                    self.assertEqual(diag['leading_pair_probability_se'] <= ri.ROUTE_PROBABILITY_TARGET,
+                                     decision_passes)
+                    self.assertEqual(diag['timing_se'] > ri.TIMING_TARGET, varying_timing)
+                    self.assertEqual(diag['met'], decision_passes and not varying_timing)
+
+    def test_third_route_can_move_posterior_mass_while_leading_odds_are_exact(self):
+        pool = make_pool([cloud(np.log(z), [.5], 32) for z in (.1, .1, .1, 4.5)])
+        fixed = {'first': np.log(2.), 'second': np.log(1.9)}
+        diag = ri._precision({'third': pool}, fixed, [(key, 1.) for key in (*fixed, 'third')])
+        self.assertEqual(diag['leading_fit_ids'], ['first', 'second'])
+        self.assertEqual(diag['leading_pair_probability_se'], 0.)
+        self.assertGreater(diag['max_probability_se'], ri.ROUTE_PROBABILITY_TARGET)
+        self.assertEqual(diag['timing_se'], 0.)
+        self.assertFalse(diag['met'])
 
     def test_labeled_and_earliest_gain_endpoints_detect_different_failures(self):
         # Earliest gains coincide. Dropping the fourth population shifts both
         # pooled endpoint tail probabilities for each labeled gain by 1/3.
         common = cloud(0., [.125, .875], 21)
-        switched = make_pool([common, common, common, cloud(0., [.875, .125], 23)])
+        switched = make_pool([common, common, common, cloud(0., [.875, .125], 21)])
         diag = ri._precision({"s": switched}, {}, [("s", 1.)])
         expected = np.sqrt(3 * np.var([2 / 3, 2 / 3, 2 / 3, 1.]))
         self.assertAlmostEqual(diag["timing_se"], expected)
@@ -116,7 +145,7 @@ class RoutePrecisionTest(unittest.TestCase):
         rng = np.random.default_rng(2026)
         raw = [rng.beta(1., 2., size=(4096, 1)) for _ in range(4)]
         broad = make_pool([(0., g, np.full(len(g), np.nan), np.ones((len(g), 1))) for g in raw])
-        narrow = make_pool([(0., .4 + .1 * g, np.full(len(g), np.nan), np.ones((len(g), 1))) for g in raw])
+        narrow = make_pool([(0., .5 + .00004 * g, np.full(len(g), np.nan), np.ones((len(g), 1))) for g in raw])
         mirrored = make_pool([(0., 1. - g, np.full(len(g), np.nan), np.ones((len(g), 1))) for g in raw])
         diag_broad = ri._precision({"r": broad}, {}, [("r", 1.)])
         diag_narrow = ri._precision({"r": narrow}, {}, [("r", 1.)])
@@ -124,39 +153,50 @@ class RoutePrecisionTest(unittest.TestCase):
         # Endpoint coverage SE depends on Monte Carlo tail mass, not posterior width.
         self.assertLess(diag_broad["timing_se"], ri.TIMING_TARGET)
         self.assertAlmostEqual(diag_broad["timing_se"], diag_mirrored["timing_se"], places=12)
-        self.assertAlmostEqual(diag_broad["timing_se"], diag_narrow["timing_se"], delta=3e-4)
+        self.assertAlmostEqual(diag_broad["timing_se"], diag_narrow["timing_se"], places=12)
 
     def test_dominant_population_deletion_renormalizes_on_its_own_scale(self):
-        strong = cloud(0., [.875, .75], 15)
-        weak = cloud(-1000., [.125, .25], 31)
-        pool = make_pool([strong, weak, weak, weak])
-        z, frac = pool.evidence(np.array([[True]*4, [False, True, True, True]]))
+        strong = cloud(0., [.875, .75], 512)
+        weak = cloud(-1000., [.125, .25], 512)
+        pool = make_pool([strong, weak, weak, weak], count=1)
+        z = pool.evidence(np.array([[True]*4, [False, True, True, True]]))
         self.assertAlmostEqual(z[1], -1000.)
-        ends = ri._endpoints(pool.timing_summaries(frac)[:, :-1])
-        np.testing.assert_equal(ends[1, 0], [.125, .125])
-        gains, _, _ = pool.archive()
-        np.testing.assert_equal(gains[:, 0], .875)
+        # A one-row archive cannot estimate timing spread across populations.
+        diagnostics = ri._precision({'r': pool}, {}, [('r', 1.)])
+        self.assertTrue(np.isinf(diagnostics['timing_se']))
+        self.assertFalse(diagnostics['met'])
 
-    def test_joint_archive_approximates_pooled_labeled_and_earliest_endpoints(self):
-        pool = ri.RoutePool(None, np.random.default_rng(4767), 1000)
-
-        def independent_cloud(problem, m, rng):
-            gains = rng.random((4096, 3))
-            return 0., gains, gains[:, 0], np.column_stack((1-gains[:, 2], gains[:, 2]))
-
-        with patch.object(ri, "sample_population", side_effect=independent_cloud):
+    def test_precision_and_consumers_share_unique_joint_rows(self):
+        # Keep all 2,048 source rows when possible. The grown pool must keep
+        # distinct indices, even for point masses with identical timing values.
+        rng = np.random.default_rng(4767)
+        pool = ri.RoutePool(None, rng, ri.POSTERIOR_DRAW_COUNT)
+        populations = []
+        for i in range(5):
+            tags = np.arange(i * 512, (i + 1) * 512)
+            gains = rng.uniform(.49995, .50005, size=(512, 1))
+            populations.append((0., gains, tags, gains.copy()))
+        with patch.object(ri, 'sample_population', side_effect=populations):
             for _ in range(4):
-                pool.add_population(256)
-        ri._precision({"r": pool}, {}, [("r", 1.)])
-        gains, wgd, shares = pool.archive()
-        coordinates = np.column_stack((gains, gains.min(axis=1)))
-        error = np.quantile(coordinates, ri.PROBS, axis=0).T - pool.endpoint_targets
-        self.assertLess(np.sqrt(np.mean(error[:-1]**2)), .004)
-        self.assertLess(np.sqrt(np.mean(error[-1]**2)), .004)
-        np.testing.assert_array_equal(wgd, gains[:, 0])
-        np.testing.assert_array_equal(shares[:, 1], gains[:, 2])
+                pool.add_population(ri.ANCESTORS)
+            gains, tags, shares = pool.archive()
+            np.testing.assert_array_equal(tags, np.arange(2048))
+            pool.add_population(ri.ANCESTORS)
+        diagnostics = ri._precision({'r': pool}, {}, [('r', 1.)])
+        gains, tags, shares = pool.archive()
+        self.assertEqual(np.unique(tags).size, 2048)
+        np.testing.assert_array_equal(shares, gains)
+        np.testing.assert_array_equal(gains, np.concatenate([p[1] for p in populations])[tags])
+        np.testing.assert_array_equal(pool.archive()[1], tags)
+        lo, hi = ri._endpoints(gains)
+        tail_mass = []
+        for i in range(5):
+            dates = gains[tags // 512 != i]
+            tail_mass.append([np.mean(dates <= lo), np.mean(dates >= hi)])
+        expected_se = np.sqrt(4 * np.var(tail_mass, axis=0).mean())
+        self.assertAlmostEqual(diagnostics['timing_se'], expected_se)
 
-    def test_fixed_work_on_every_route_and_pooled_results_when_precision_is_met(self):
+    def test_initial_populations_suffice_when_precision_is_met(self):
         problems = {key: SimpleNamespace(route=SimpleNamespace(rng=np.random.default_rng(seed)))
                     for seed, key in enumerate(("a", "b"))}
         with warnings.catch_warnings(), patch.object(ri, "sample_population",
@@ -164,26 +204,67 @@ class RoutePrecisionTest(unittest.TestCase):
             warnings.simplefilter("error", RuntimeWarning)
             result, diagnostics = ri.solve_routes(problems, {}, [("a", 1.), ("b", 1.)], 30)
         self.assertTrue(diagnostics["met"])
-        self.assertEqual((diagnostics["ancestors"], diagnostics["populations"]), (256, 4))
+        self.assertEqual((diagnostics["ancestors"], diagnostics["populations"]), (512, 4))
         for key, problem in problems.items():
             sizes = [c.args[1] for c in run.call_args_list if c.args[0] is problem]
-            self.assertEqual(sizes, [256] * 4)
+            self.assertEqual(sizes, [512] * 4)
             self.assertAlmostEqual(result[key][0], -1500.)
             self.assertEqual(result[key][1].shape, (30, 2))
 
-    def test_fixed_work_and_pooled_results_when_precision_is_unmet(self):
+    def test_segment_growth_uses_probability_errors_and_pools_every_active_route(self):
+        # All gains coincide, so timing SE is zero. The first case spreads enough
+        # mass over five fixed competitors that only the leading-pair SE misses.
+        # In the second, a fluctuating third route moves both leaders' probabilities
+        # while their conditional pair probability is constant.
+        for field, evidence, other, fixed, expected_rounds in [
+            ("leading_pair_probability_se", [1., 1., 1., 1.4], 1., {f"f{i}": np.log(.8) for i in range(5)}, [4, 7]),
+            ("max_probability_se", [.2, .2, .2, .48], 1., {"f": np.log(1.1)}, [4, 9]),
+            ("odds_se", [1., 1., 1., 2.], 1e-30, {}, [4]),
+        ]:
+            with self.subTest(field=field):
+                problems = {key: SimpleNamespace(key=key, route=SimpleNamespace(rng=np.random.default_rng(seed)))
+                            for seed, key in enumerate(("a", "b"))}
+                count = expected_rounds[-1]
+                weights = {"a": evidence + [evidence[0]] * (count - 4), "b": [other] * count}
+                draws = {key: iter(values) for key, values in weights.items()}
+                checked = []
+                precision = ri._precision
+
+                def sample(problem, ancestors, rng):
+                    self.assertEqual(ancestors, 512)
+                    return cloud(np.log(next(draws[problem.key])), [.5], 31)
+
+                def check(pools, fixed, priors):
+                    self.assertEqual(len(pools["a"].logz), len(pools["b"].logz))
+                    diagnostic = precision(pools, fixed, priors)
+                    checked.append(diagnostic)
+                    return diagnostic
+
+                with warnings.catch_warnings(), patch.object(ri, "sample_population", side_effect=sample), \
+                        patch.object(ri, "_precision", side_effect=check):
+                    warnings.simplefilter("error", RuntimeWarning)
+                    priors = [(key, 1.) for key in (*problems, *fixed)]
+                    result, diagnostics = ri.solve_routes(problems, fixed, priors, archive_size=30)
+                self.assertEqual([d["populations"] for d in checked], expected_rounds)
+                self.assertTrue(diagnostics["met"])
+                self.assertGreater(checked[0][field], .075 if field == "odds_se" else ri.ROUTE_PROBABILITY_TARGET)
+                for key, evidence_values in weights.items():
+                    self.assertAlmostEqual(result[key][0], np.log(np.mean(evidence_values)))
+                    self.assertEqual(result[key][1].shape, (30, 1))
+
+    def test_single_route_timing_adds_populations_and_warns_at_cap(self):
         problem = SimpleNamespace(route=SimpleNamespace(rng=np.random.default_rng(867)))
         evidence = [1., 2., 4., 8.]
         populations = [cloud(np.log(x), [gain, .5], 31)
-                       for x, gain in zip(evidence, [.25, .25, .25, .75])]
+                       for x, gain in zip(evidence, [.25, .25, .25, .75])] * 4
         with patch.object(ri, "sample_population", side_effect=populations) as run:
-            with self.assertWarnsRegex(RuntimeWarning, "4 independent populations"):
+            with self.assertWarnsRegex(RuntimeWarning, "16 independent populations"):
                 result, diagnostics = ri.solve_routes({"r": problem}, {}, [("r", 1.)], 30)
         self.assertFalse(diagnostics["met"])
         self.assertEqual(diagnostics["odds_se"], 0.)
         self.assertGreater(diagnostics["timing_se"], ri.TIMING_TARGET)
-        self.assertEqual((diagnostics["ancestors"], diagnostics["populations"]), (256, 4))
-        self.assertEqual([c.args[1] for c in run.call_args_list], [256] * 4)
+        self.assertEqual((diagnostics["ancestors"], diagnostics["populations"]), (512, 16))
+        self.assertEqual([c.args[1] for c in run.call_args_list], [512] * 16)
         self.assertAlmostEqual(result["r"][0], np.log(np.mean(evidence)))
         self.assertEqual(result["r"][1].shape, (30, 2))
 

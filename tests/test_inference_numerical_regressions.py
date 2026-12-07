@@ -106,7 +106,7 @@ class HighCopyNumberFitTest(unittest.TestCase):
         for route in classifier.routes.values():
             self.assertAlmostEqual(route.log_evidence, -5 * np.log(major_cn))
             self.assertAlmostEqual(classifier.route_probabilities[route.route_id], 0.5)
-            self.assertEqual(route.node_timing.shape[1], 1_000)
+            self.assertEqual(route.node_timing.shape[1], 2_048)
             self.assertTrue(np.isfinite(route.node_timing).all())
             self.assertTrue(
                 (

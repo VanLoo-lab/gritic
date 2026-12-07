@@ -22,7 +22,6 @@ def reference_array_likelihood(
     probability_array,
     reads_correction_array,
     group_weights,
-    tolerance=1e-8,
 ):
     corrected_states = np.multiply(full_states, reads_correction_array)
     corrected_states = corrected_states / np.sum(
@@ -30,15 +29,6 @@ def reference_array_likelihood(
         axis=1,
         keepdims=True,
     )
-    probability_sums = np.sum(probability_array, axis=1)
-    valid_rows = (
-        (probability_sums > 1.0 - tolerance)
-        & (probability_sums < 1.0 + tolerance)
-    )
-    probability_array = probability_array[valid_rows, :]
-    group_weights = group_weights[valid_rows]
-    if probability_array.shape[0] == 0:
-        return np.full(full_states.shape[0], np.nan)
     return reference_log_likelihood(
         probability_array,
         corrected_states,
@@ -67,11 +57,11 @@ class FusedLikelihoodEquivalenceTest(unittest.TestCase):
 
         np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-13)
 
-    def test_read_correction_and_probability_filter_match_reference(self):
+    def test_read_correction_and_group_weights_match_reference(self):
         probability_array = np.array([
             [0.65, 0.20, 0.10, 0.05],
             [0.10, 0.20, 0.30, 0.40 + 5e-9],
-            [0.30, 0.20, 0.10, 0.39],
+            [0.30, 0.20, 0.10, 0.40],
         ])
         full_states = np.array([
             [0.30, 0.25, 0.20, 0.25],
@@ -162,18 +152,14 @@ class FusedLikelihoodEquivalenceTest(unittest.TestCase):
 
         np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-13)
 
-    def test_all_filtered_probability_rows_still_return_nan(self):
+    def test_malformed_probability_row_is_never_silently_discarded(self):
         full_states = np.array([[0.4, 0.6], [0.8, 0.2]])
-        probability_array = np.array([[0.2, 0.3], [0.1, 0.2]])
+        probability_array = np.array([[0.2, 0.8], [0.1, 0.2]])
 
-        actual = sampletools.evaluate_likelihood_array_numba(
-            full_states,
-            probability_array,
-            np.ones(2),
-            np.array([3, 5], dtype=np.int64),
-        )
-
-        self.assertTrue(np.isnan(actual).all())
+        with self.assertRaisesRegex(ValueError, 'grouped read likelihood must sum to one'):
+            sampletools.evaluate_likelihood_array_numba(
+                full_states, probability_array, np.ones(2), np.array([3, 5])
+            )
 
 
 if __name__ == '__main__':

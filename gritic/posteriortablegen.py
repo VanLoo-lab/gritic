@@ -8,6 +8,7 @@ import pandas as pd
 
 from gritic import tableio, timingio, validation
 from gritic.distributiontools import DEFAULT_TIMING_INTERVALS, get_interval_bounds
+from gritic.route_inference import POSTERIOR_DRAW_COUNT
 from gritic.tableschemas import (
     GAIN_DRAW_COLUMNS,
     GAIN_TIMING_KEY_COLUMNS,
@@ -56,11 +57,17 @@ def _invalid_identifier(value):
 
 def _validate_identifiers(table, columns, table_name):
     for column in columns:
-        invalid = table[column].map(_invalid_identifier)
-        if invalid.any():
+        values = table[column].unique()
+        if any(_invalid_identifier(value) for value in values):
             raise ValueError(
                 f'{column} must be present for every {table_name} row'
             )
+        if column in ('Sample_ID', 'Sample'):
+            for value in values:
+                validation.validate_sample_id(value)
+        elif column in ('Segment_ID', 'Segment'):
+            for value in values:
+                validation.validate_segment_id(value)
 
 
 def _format_keys(keys):
@@ -179,6 +186,7 @@ def _read_table(path, table_name):
                 'Sample': str,
                 'Segment': str,
                 'Route': str,
+                'Inference_Route': str,
                 'Chromosome': str,
             },
             keep_default_na=False,
@@ -193,7 +201,7 @@ def _validate_route_table(route_table, sample_id):
     _validate_route_rows(route_table)
 
     unexpected_sample_ids = sorted(
-        set(route_table['Sample_ID']) - {str(sample_id)}
+        set(route_table['Sample_ID']) - {sample_id}
     )
     if unexpected_sample_ids:
         raise ValueError(
@@ -265,7 +273,7 @@ def _validate_gain_timing_table(gain_timing_table, route_table, sample_id):
         'gain timing table',
     )
     unexpected_sample_ids = sorted(
-        set(gain_timing_table['Sample']) - {str(sample_id)}
+        set(gain_timing_table['Sample']) - {sample_id}
     )
     if unexpected_sample_ids:
         raise ValueError(
@@ -413,15 +421,8 @@ def _validate_route_particle_entry(
     _validate_timing_array(timing, segment_id, route, 'Timing', 2)
     _validate_timing_array(wgd_timing, segment_id, route, 'WGD_Timing', 1)
     _validate_timing_array(mult, segment_id, route, 'Mult', 2)
-    _validate_timing_array(
-        timing_node_ids,
-        segment_id,
-        route,
-        'Timing_Node_ID',
-        1,
-    )
-    if not np.issubdtype(timing_node_ids.dtype, np.integer):
-        raise ValueError('Timing_Node_ID must contain integer node identifiers')
+    if not isinstance(timing_node_ids, np.ndarray) or timing_node_ids.ndim != 1 or timing_node_ids.dtype.kind not in 'iu':
+        raise ValueError('Timing_Node_ID must be a one-dimensional array of integer node identifiers')
     if np.unique(timing_node_ids).size != timing_node_ids.size:
         raise ValueError('Timing_Node_ID values must be unique within a route')
     if timing.shape[1] != timing_node_ids.size:
@@ -433,7 +434,6 @@ def _validate_route_particle_entry(
             f'Aligned Timing, WGD_Timing, and Mult arrays for segment '
             f'{segment_id}, route {route} must have the same row count'
         )
-
     metadata_nodes = set(route_timing_metadata['Node'])
     archive_nodes = set(timing_node_ids.tolist())
     missing_nodes = sorted(metadata_nodes - archive_nodes, key=str)
@@ -454,6 +454,8 @@ def _validate_route_particle_entry(
             f"({'; '.join(details)})"
         )
 
+    timingio.validate_timing_ranks(route_entry[timingio.ROUTE_PARTICLE_TIMING_RANK_KEY],
+                                   route_entry[timingio.ROUTE_PARTICLE_WGD_RANK_KEY], timing, wgd_timing)
     for archive_key, table_column in (
         (timingio.ROUTE_PARTICLE_PROBABILITY_KEY, 'Probability'),
         (
@@ -643,7 +645,7 @@ def produce_timing_segment_tables(
     segment_timing_table,
     timing_dict,
     segment_id,
-    n_samples=100,
+    n_samples=POSTERIOR_DRAW_COUNT,
     probability_column='Probability',
     *,
     rng=None,
@@ -714,41 +716,36 @@ def produce_timing_segment_tables(
         timing_node_ids = route_entry[
             timingio.ROUTE_PARTICLE_TIMING_NODE_ID_KEY
         ]
-        timing_column_by_node = {
-            node: column
-            for column, node in enumerate(timing_node_ids.tolist())
-        }
         timing_sample_index = rng.integers(
             0,
             wgd_timing_store.size,
         )
         wgd_timing = wgd_timing_store[timing_sample_index]
+        wgd_rank = route_entry[timingio.ROUTE_PARTICLE_WGD_RANK_KEY][timing_sample_index]
+        gain_ranks = route_entry[timingio.ROUTE_PARTICLE_TIMING_RANK_KEY][timing_sample_index]
 
         route_draws.append({
             **segment_metadata,
             'Posterior_Sample_Index': posterior_sample_index,
             'Route': route,
             'WGD_Timing': wgd_timing,
+            'WGD_Rank': wgd_rank,
         })
 
         node_phasing = timing_metadata_by_route.get(route, {})
-        nodes = list(node_phasing)
-        gain_timings = np.asarray([
-            route_timing[timing_sample_index, timing_column_by_node[node]]
-            for node in nodes
-        ])
-        timing_order = np.argsort(gain_timings, kind='stable')
-        for gain_index, timing_position in enumerate(timing_order):
-            node = nodes[timing_position]
+        for gain_index, column in enumerate(np.argsort(gain_ranks), start=1):
+            node = timing_node_ids[column]
             gain_draws.append({
                 **segment_metadata,
                 'Posterior_Sample_Index': posterior_sample_index,
                 'Route': route,
                 'Node': node,
                 'Node_Phasing': node_phasing[node],
-                'Gain_Timing': gain_timings[timing_position],
+                'Gain_Timing': route_timing[timing_sample_index, column],
+                'Gain_Rank': gain_ranks[column],
                 'WGD_Timing': wgd_timing,
-                'Gain_Index': gain_index + 1,
+                'WGD_Rank': wgd_rank,
+                'Gain_Index': gain_index,
             })
 
     return (
@@ -757,17 +754,18 @@ def produce_timing_segment_tables(
     )
 
 
-def get_sample_posterior_tables(
+def _segment_posterior_draws(
     route_table_path,
     timing_table_path,
     input_dir,
     sample_id: str,
-    n_posterior_samples: int = 100,
-    apply_penalty: bool = False,
+    n_posterior_samples,
+    apply_penalty,
     *,
     rng=None,
 ):
-    """Return gain draws and the one-row-per-draw route ledger."""
+    """Read each particle archive once and yield its joint gain and route draws."""
+    validation.validate_sample_id(sample_id)
     if rng is None:
         rng = np.random.default_rng()
     apply_penalty = validation.validate_boolean(apply_penalty, 'apply_penalty')
@@ -787,14 +785,12 @@ def get_sample_posterior_tables(
     )
 
     timing_dict_dir = Path(input_dir) / f'{sample_id}_timing_dicts'
-    gain_frames = []
-    route_frames = []
     for (_, segment_id), segment_route_table in route_table.groupby(
         SEGMENT_KEY_COLUMNS,
         sort=False,
     ):
         segment_timing_table = gain_timing_table.loc[
-            (gain_timing_table['Sample'] == str(sample_id))
+            (gain_timing_table['Sample'] == sample_id)
             & (gain_timing_table['Segment'] == segment_id)
         ]
         timing_representation = segment_route_table[
@@ -832,6 +828,7 @@ def get_sample_posterior_tables(
         timing_dict = load_timing_archive(
             timing_archive_path,
             timing_manifest_path,
+            expected_inference_routes=segment_route_table.set_index('Route')['Inference_Route'].to_dict(),
         )
 
         gain_frame, route_frame = produce_timing_segment_tables(
@@ -850,8 +847,29 @@ def get_sample_posterior_tables(
                 stacklevel=2,
             )
             continue
-        gain_frames.append(gain_frame)
-        route_frames.append(route_frame)
+        yield gain_frame, route_frame
+
+
+def get_sample_posterior_tables(
+    route_table_path,
+    timing_table_path,
+    input_dir,
+    sample_id: str,
+    n_posterior_samples: int = POSTERIOR_DRAW_COUNT,
+    apply_penalty: bool = False,
+    *,
+    rng=None,
+):
+    """Return gain draws and the one-row-per-draw route ledger for the whole sample."""
+    gain_frames = []
+    route_frames = []
+    for gains, routes in _segment_posterior_draws(
+        route_table_path, timing_table_path, input_dir, sample_id,
+        n_posterior_samples, apply_penalty, rng=rng,
+    ):
+        if not gains.empty:
+            gain_frames.append(gains)
+        route_frames.append(routes)
 
     if gain_frames:
         gain_draw_table = pd.concat(gain_frames, ignore_index=True)
@@ -873,6 +891,25 @@ def get_sample_posterior_tables(
         route_draw_table = pd.DataFrame(columns=ROUTE_DRAW_COLUMNS)
 
     return gain_draw_table, route_draw_table
+
+
+def summarize_posterior_archives(
+    route_table_path, timing_table_path, input_dir, sample_id, *, apply_penalty, rng, interval,
+):
+    """Summarize each segment before drawing the next to bound the memory used by draw tables."""
+    summaries = []
+    for gains, routes in _segment_posterior_draws(
+        route_table_path, timing_table_path, input_dir, sample_id,
+        POSTERIOR_DRAW_COUNT, apply_penalty, rng=rng,
+    ):
+        summary = get_sample_posterior_table_summary(gains, routes, interval=interval)
+        if not summary.empty:
+            summaries.append(summary)
+    if not summaries:
+        return pd.DataFrame(columns=SUMMARY_COLUMNS)
+    return pd.concat(summaries, ignore_index=True).sort_values(
+        SEGMENT_KEY_COLUMNS + ['Gain_Index'], ignore_index=True,
+    )
 
 
 def _validate_draw_tables(gain_draw_table, route_draw_table):
@@ -901,8 +938,14 @@ def _validate_draw_tables(gain_draw_table, route_draw_table):
             'The route draw table must contain exactly one row per segment '
             'and Posterior_Sample_Index'
         )
+    wgd_rank = route_draw_table['WGD_Rank']
+    if (not pd.api.types.is_integer_dtype(wgd_rank) or wgd_rank.isna().any() or (wgd_rank < 0).any()
+            or not np.array_equal(wgd_rank == 0, route_draw_table['WGD_Timing'].isna())):
+        raise ValueError('WGD_Rank must be a nonnegative integer, zero only for an absent WGD')
 
     if gain_draw_table.empty:
+        if (wgd_rank > 1).any():
+            raise ValueError('WGD_Rank must be one when WGD is the only event in a draw')
         return
 
     invalid_gain_indexes = gain_draw_table['Gain_Index'].map(
@@ -930,20 +973,33 @@ def _validate_draw_tables(gain_draw_table, route_draw_table):
         SEGMENT_KEY_COLUMNS + ['Route'],
         'gain draw table',
     )
-    ledger_routes = route_draw_table.set_index(draw_key_columns)['Route']
+    ledger = route_draw_table.set_index(draw_key_columns)[['Route', 'WGD_Rank', 'WGD_Timing']]
     gain_keys = pd.MultiIndex.from_frame(gain_draw_table[draw_key_columns])
-    matching_routes = ledger_routes.reindex(gain_keys)
-    if matching_routes.isna().any():
+    matching = ledger.reindex(gain_keys)
+    if matching['Route'].isna().any():
         raise ValueError(
             'Every gain draw must reference a draw in the route draw table'
         )
     if not np.array_equal(
-        matching_routes.to_numpy(),
+        matching['Route'].to_numpy(),
         gain_draw_table['Route'].to_numpy(),
     ):
         raise ValueError(
             'Gain draw routes must match the corresponding route draw rows'
         )
+    gain_rank = gain_draw_table['Gain_Rank']
+    wgd_rank = gain_draw_table['WGD_Rank']
+    if (not pd.api.types.is_integer_dtype(wgd_rank) or wgd_rank.isna().any()
+            or not np.array_equal(wgd_rank, matching['WGD_Rank'])
+            or not np.array_equal(gain_draw_table['WGD_Timing'], matching['WGD_Timing'], equal_nan=True)):
+        raise ValueError('Gain draw WGD_Rank and WGD_Timing must match the corresponding route draw')
+    gain_index = gain_draw_table['Gain_Index']
+    after = (wgd_rank > 0) & (gain_index >= wgd_rank)
+    if (not pd.api.types.is_integer_dtype(gain_rank) or gain_rank.isna().any()
+            or not np.array_equal(gain_rank, gain_index + after)
+            or (after & (gain_draw_table['Gain_Timing'] < gain_draw_table['WGD_Timing'])).any()
+            or (~after & (gain_draw_table['Gain_Timing'] > gain_draw_table['WGD_Timing'])).any()):
+        raise ValueError('Gain_Rank must agree with Gain_Index, WGD_Rank and the order of the event times')
 
 
 def get_segment_posterior_table_summary(
@@ -994,7 +1050,7 @@ def get_segment_posterior_table_summary(
                 wgd_timings,
                 interval,
             )
-            pre_wgd_probability = np.mean(wgd_timings > gain_timings)
+            pre_wgd_probability = (gain_index_table['Gain_Rank'] < gain_index_table['WGD_Rank']).mean()
             post_wgd_probability = 1 - pre_wgd_probability
 
         summary_rows.append({

@@ -29,7 +29,7 @@ def make_route_particle_entry(
     probability=1.0,
     penalized_probability=1.0,
 ):
-    """Build a compact valid v4 route entry for posterior-table tests."""
+    """Build a compact route entry, keeping the fixture's column order for tied times."""
     node_ids = np.asarray(list(timing_by_node), dtype=np.int64)
     wgd_timing = np.asarray(wgd_timing, dtype=float)
     if node_ids.size:
@@ -39,6 +39,8 @@ def make_route_particle_entry(
         ])
     else:
         timing = np.empty((wgd_timing.size, 0), dtype=float)
+    times = np.column_stack((timing, wgd_timing))
+    ranks = np.argsort(np.argsort(times, axis=1, kind='stable'), axis=1) + 1
     interval_count = max(1, node_ids.size)
     end_sources = (
         timingio.TIMING_SOURCE_COLUMN_OFFSET
@@ -54,6 +56,8 @@ def make_route_particle_entry(
             [penalized_probability], dtype=float
         ),
         timingio.ROUTE_PARTICLE_TIMING_KEY: timing,
+        timingio.ROUTE_PARTICLE_TIMING_RANK_KEY: ranks[:, :-1],
+        timingio.ROUTE_PARTICLE_WGD_RANK_KEY: np.where(np.isnan(wgd_timing), 0, ranks[:, -1]),
         timingio.ROUTE_PARTICLE_TIMING_NODE_ID_KEY: node_ids,
         timingio.ROUTE_PARTICLE_WGD_TIMING_KEY: wgd_timing,
         timingio.ROUTE_PARTICLE_MULT_KEY: np.full(
@@ -121,6 +125,7 @@ def make_route_row(
         'Sample_ID': sample_id,
         'Segment_ID': segment_id,
         'Route': route,
+        'Inference_Route': route,
         TIMING_REPRESENTATION_COLUMN: timing_representation,
         'Chromosome': chromosome,
         'Segment_Start': segment_start,
@@ -181,6 +186,7 @@ def make_route_draw(
     posterior_index=0,
     route='route-a',
     wgd_timing=0.5,
+    wgd_rank=1,
     chromosome='1',
 ):
     row = make_route_row(
@@ -197,6 +203,7 @@ def make_route_draw(
         'Posterior_Sample_Index': posterior_index,
         'Route': route,
         'WGD_Timing': wgd_timing,
+        'WGD_Rank': wgd_rank,
     }
 
 
@@ -210,6 +217,7 @@ def make_gain_draw(
     node_phasing='Major',
     gain_timing=0.25,
     wgd_timing=0.5,
+    wgd_rank=2,
     gain_index=1,
     chromosome='1',
 ):
@@ -219,6 +227,7 @@ def make_gain_draw(
         posterior_index=posterior_index,
         route=route,
         wgd_timing=wgd_timing,
+        wgd_rank=wgd_rank,
         chromosome=chromosome,
     )
     return {
@@ -231,6 +240,7 @@ def make_gain_draw(
         'Node': node,
         'Node_Phasing': node_phasing,
         'Gain_Timing': gain_timing,
+        'Gain_Rank': gain_index + int(0 < wgd_rank <= gain_index),
         'WGD_Timing': wgd_timing,
         'Gain_Index': gain_index,
     }
@@ -774,6 +784,26 @@ class PosteriorSegmentGenerationTest(unittest.TestCase):
         self.assertEqual(list(gain_draws.columns), GAIN_DRAW_COLUMNS)
         self.assertEqual(list(route_draws.columns), ROUTE_DRAW_COLUMNS)
 
+    def test_equal_dates_reuse_archived_gain_and_wgd_ranks(self):
+        routes = route_table([make_route_row(route='a')])
+        gains = self.gains.loc[self.gains['Route'] == 'a']
+        entry = make_route_particle_entry({10: [.5, .5], 11: [.5, .5]}, [.5, .5])
+        entry[timingio.ROUTE_PARTICLE_TIMING_RANK_KEY] = np.array([[3, 1], [1, 2]])
+        entry[timingio.ROUTE_PARTICLE_WGD_RANK_KEY] = np.array([2, 3])
+        rng = mock.Mock(spec=np.random.Generator)
+        rng.choice.return_value = ['a', 'a']
+        rng.integers.side_effect = [0, 1]
+        draws, ledger = posteriortablegen.produce_timing_segment_tables(
+            routes, gains, {'a': entry}, 'segment', n_samples=2, rng=rng)
+
+        self.assertEqual(ledger['WGD_Rank'].tolist(), [2, 3])
+        self.assertEqual(draws['Node'].tolist(), [11, 10, 10, 11])
+        self.assertEqual(draws['Gain_Rank'].tolist(), [1, 3, 1, 2])
+        self.assertEqual(draws['Gain_Index'].tolist(), [1, 2, 1, 2])
+        summary = posteriortablegen.get_segment_posterior_table_summary(draws, ledger)
+        self.assertEqual(summary['Pre_WGD_Probability'].tolist(), [1., .5])
+        self.assertEqual(summary['Post_WGD_Probability'].tolist(), [0., .5])
+
     def test_rejects_archive_probability_that_disagrees_with_route_table(self):
         self.timing_dict['a']['Probability'] = np.asarray([0.3])
         with self.assertRaisesRegex(ValueError, 'must match the route table'):
@@ -805,6 +835,33 @@ class PosteriorSegmentGenerationTest(unittest.TestCase):
 
 
 class SamplePosteriorArchiveIntegrationTest(unittest.TestCase):
+    def test_wgd_only_particles_round_trip_alongside_a_gained_segment(self):
+        from gritic.gritictimer import RouteClassifier
+
+        classifier = RouteClassifier(2, 1, True, 'Only_WGD', rng=np.random.default_rng(1))
+        likelihood = mock.Mock(use_major=False, use_minor=False)
+        likelihood.evaluate_likelihood_array.side_effect = lambda rows: np.zeros(len(rows))
+        classifier.fit_routes(likelihood, None, [.4])
+        wgd_route, = classifier.routes.values()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            route_path, timing_path = root / 'routes.tsv', root / 'gains.tsv'
+            route_table([make_route_row(segment_id='clock', route=wgd_route.short_id),
+                         make_route_row(segment_id='gained')]).to_csv(route_path, sep='\t', index=False)
+            timing_table([make_gain_timing_row(segment_id='gained')]).to_csv(timing_path, sep='\t', index=False)
+            timing_dir = root / 'sample_timing_dicts'
+            write_timing_archive(classifier.get_timing_dict({wgd_route.short_id: 1.}), timing_dir, 'clock')
+            write_timing_archive({'route-a': make_route_particle_entry({10: [.1]}, [.4])}, timing_dir, 'gained')
+            gains, ledger = posteriortablegen.get_sample_posterior_tables(
+                route_path, timing_path, root, 'sample', n_posterior_samples=3, rng=np.random.default_rng(2))
+
+        clock = ledger.loc[ledger['Segment_ID'] == 'clock']
+        np.testing.assert_array_equal(clock['WGD_Timing'], [.4] * 3)
+        np.testing.assert_array_equal(clock['WGD_Rank'], [1] * 3)
+        self.assertEqual(gains['Segment_ID'].tolist(), ['gained'] * 3)
+        summary = posteriortablegen.get_sample_posterior_table_summary(gains, ledger)
+        self.assertEqual(summary['Segment_ID'].tolist(), ['gained'])
+
     def test_uniform_no_gain_segment_skips_missing_timing_archive(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -958,6 +1015,22 @@ class SamplePosteriorArchiveIntegrationTest(unittest.TestCase):
                     )
                 )
 
+            interval = IntervalSpec(.8, 'hpd')
+            for penalty in (False, True):
+                with self.subTest(penalty=penalty):
+                    draws, ledger = posteriortablegen.get_sample_posterior_tables(
+                        route_path, timing_path, root, '001', apply_penalty=penalty,
+                        rng=np.random.default_rng(775),
+                    )
+                    self.assertEqual(ledger.groupby('Segment_ID').size().to_dict(),
+                                     {'0001': 2048, '0002': 2048})
+                    expected = posteriortablegen.get_sample_posterior_table_summary(draws, ledger, interval=interval)
+                    summary = posteriortablegen.summarize_posterior_archives(
+                        route_path, timing_path, root, '001', apply_penalty=penalty,
+                        rng=np.random.default_rng(775), interval=interval,
+                    )
+                    pd.testing.assert_frame_equal(summary, expected)
+
         self.assertEqual(route_draws['Sample_ID'].unique().tolist(), ['001'])
         self.assertEqual(route_draws['Chromosome'].unique().tolist(), ['01'])
         self.assertEqual(
@@ -1096,8 +1169,11 @@ class SamplePosteriorArchiveIntegrationTest(unittest.TestCase):
 
 class PosteriorDrawValidationAndSummaryTest(unittest.TestCase):
     def valid_tables(self):
+        clocks = [0.2, 0.1, 0.5, 0.3]
+        wgd_ranks = [2, 1, 2, 1]
         route_draws = pd.DataFrame([
-            make_route_draw(posterior_index=index, route=f'r{index % 2}')
+            make_route_draw(posterior_index=index, route=f'r{index % 2}',
+                            wgd_timing=clocks[index], wgd_rank=wgd_ranks[index])
             for index in range(4)
         ], columns=ROUTE_DRAW_COLUMNS)
         gain_draws = pd.DataFrame([
@@ -1105,7 +1181,7 @@ class PosteriorDrawValidationAndSummaryTest(unittest.TestCase):
                 posterior_index=index,
                 route=f'r{index % 2}',
                 gain_timing=[0.1, 0.2, 0.3, 0.8][index],
-                wgd_timing=[0.2, 0.1, 0.5, 0.3][index],
+                wgd_timing=clocks[index], wgd_rank=wgd_ranks[index],
                 gain_index=1,
             )
             for index in range(4)
@@ -1115,7 +1191,7 @@ class PosteriorDrawValidationAndSummaryTest(unittest.TestCase):
                 route=f'r{index % 2}',
                 node=11,
                 gain_timing=[0.6, 0.7][index],
-                wgd_timing=[0.2, 0.1][index],
+                wgd_timing=clocks[index], wgd_rank=wgd_ranks[index],
                 gain_index=2,
             )
             for index in range(2)
@@ -1200,6 +1276,15 @@ class PosteriorDrawValidationAndSummaryTest(unittest.TestCase):
         self.assertAlmostEqual(second['WGD_Timing_Mean'], 0.15)
         self.assertAlmostEqual(second['WGD_Timing_Std'], 0.05)
 
+    def test_rejects_gain_ranks_that_disagree_with_the_draw(self):
+        gains, routes = self.valid_tables()
+        for column, invalid_value in [('WGD_Rank', 1), ('Gain_Rank', 2)]:
+            with self.subTest(column=column):
+                corrupted = gains.copy()
+                corrupted.loc[0, column] = invalid_value
+                with self.assertRaisesRegex(ValueError, column):
+                    posteriortablegen.get_segment_posterior_table_summary(corrupted, routes)
+
     def test_single_gain_draw_has_zero_posterior_standard_deviation(self):
         gain_draws, route_draws = self.valid_tables()
         result = posteriortablegen.get_segment_posterior_table_summary(
@@ -1216,10 +1301,10 @@ class PosteriorDrawValidationAndSummaryTest(unittest.TestCase):
 
     def test_nan_wgd_timing_propagates_only_wgd_summary_fields(self):
         gain_draws, route_draws = self.valid_tables()
-        gain_draws.loc[
-            gain_draws['Gain_Index'] == 1,
-            'WGD_Timing',
-        ] = np.nan
+        for table in (gain_draws, route_draws):
+            table['WGD_Timing'] = np.nan
+            table['WGD_Rank'] = 0
+        gain_draws['Gain_Rank'] = gain_draws['Gain_Index']
         result = posteriortablegen.get_segment_posterior_table_summary(
             gain_draws,
             route_draws,
@@ -1284,6 +1369,9 @@ class PosteriorDrawValidationAndSummaryTest(unittest.TestCase):
         )
         self.assertTrue(empty.empty)
         self.assertEqual(list(empty.columns), SUMMARY_COLUMNS)
+        route_only['WGD_Rank'] = 2
+        with self.assertRaisesRegex(ValueError, 'WGD_Rank must be one'):
+            posteriortablegen.get_sample_posterior_table_summary(pd.DataFrame(columns=GAIN_DRAW_COLUMNS), route_only)
 
     def test_sample_summary_rejects_invalid_threshold_and_metadata(self):
         gain_draws, route_draws = self.valid_tables()

@@ -139,13 +139,23 @@ class ScalarParameterValidationTest(unittest.TestCase):
 
 
 class PortableSampleIdTest(unittest.TestCase):
-    def test_ordinary_ascii_and_unicode_ids_are_preserved(self):
-        for sample_id in ('sample-01_A', '.hidden', '患者-α'):
+    def test_scheduler_safe_sample_ids_are_preserved(self):
+        for sample_id in ('sample-01_A', '_case.2', '001', 'NA', 'NULL'):
             with self.subTest(sample_id=sample_id):
                 self.assertEqual(
                     validation.validate_sample_id(sample_id),
                     sample_id,
                 )
+
+    def test_sample_and_segment_names_obey_their_own_filename_contracts(self):
+        for value in ('.hidden', '-case', '患者-α', 'seg 01'):
+            with self.subTest(value=value):
+                self.assertEqual(validation.validate_segment_id(value), value)
+                with self.assertRaisesRegex(ValueError, 'Sample_ID'):
+                    validation.validate_sample_id(value)
+        for value in (' leading', 'trailing ', '.', '..', 'x/y', 'x\\y', 'con.txt', 'x:', 123):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'Segment_ID'):
+                validation.validate_segment_id(value)
 
     def test_non_string_empty_and_dot_components_are_rejected(self):
         for sample_id in (None, 17, b'sample', '', '.', '..'):
@@ -211,7 +221,7 @@ class PortableSampleIdTest(unittest.TestCase):
 
     def test_component_limit_is_measured_in_encoded_units_not_characters(self):
         suffix_bytes = len(
-            validation._LONGEST_SAMPLE_ID_OUTPUT_SUFFIX.encode('utf-8')
+            validation.TIMING_MANIFEST_SUFFIX.encode('utf-8')
         )
         max_repeated_e_acute = (
             validation._MAX_PATH_COMPONENT_UNITS - suffix_bytes
@@ -219,8 +229,8 @@ class PortableSampleIdTest(unittest.TestCase):
         boundary_id = 'é' * max_repeated_e_acute
 
         self.assertEqual(
-            validation.validate_sample_id(boundary_id),
+            validation.validate_segment_id(boundary_id),
             boundary_id,
         )
         with self.assertRaisesRegex(ValueError, 'too long'):
-            validation.validate_sample_id(boundary_id + 'é')
+            validation.validate_segment_id(boundary_id + 'é')

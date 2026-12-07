@@ -5,11 +5,15 @@ import hmac
 import json
 import os
 import tempfile
+from collections import Counter
 from collections.abc import Mapping
+from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
 
 import numpy as np
+
+from gritic.validation import TIMING_MANIFEST_SUFFIX, validate_integer, validate_proportion, validate_segment_id
 
 
 TIMING_ARCHIVE_FORMAT = 'gritic_timing_archive'
@@ -17,8 +21,12 @@ TIMING_ARCHIVE_FORMAT = 'gritic_timing_archive'
 # encoding constants in this dependency-light module so downstream
 # consumers do not need to import GRITIC's inference or route-tree machinery.
 TIMING_ARCHIVE_SUFFIX = '_timing_dict.npz'
-TIMING_MANIFEST_SUFFIX = '_timing_dict.manifest.json'
-WGD_TIMING_DRAWS_FILE = 'WGD_timing_draws.npy'
+WGD_TIMING_DRAWS_FILE = 'WGD_timing_draws.tsv'
+WGD_TIMING_DRAWS_COLUMN = 'WGD_Timing'
+_WGD_TIMES = ('WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High')
+_WGD_CALL_FIELDS = frozenset((*_WGD_TIMES, 'WGD_Status', 'Major_CN_Mode',
+                              'Overlap_Proportion', 'Best_Overlap_Timing'))
+_WGD_INTERVAL_FIELDS = {'WGD_Timing_CI_Width', 'WGD_Timing_CI_Method'}
 
 # Finite route-particle timings within this absolute distance of the unit
 # interval are numerical boundary noise.  GRITIC serialization and MUTIC
@@ -28,6 +36,8 @@ ROUTE_PARTICLE_TIMING_TOLERANCE = 1e-12
 ROUTE_PARTICLE_PROBABILITY_KEY = 'Probability'
 ROUTE_PARTICLE_PENALIZED_PROBABILITY_KEY = 'Penalized_Probability'
 ROUTE_PARTICLE_TIMING_KEY = 'Timing'
+ROUTE_PARTICLE_TIMING_RANK_KEY = 'Timing_Rank'
+ROUTE_PARTICLE_WGD_RANK_KEY = 'WGD_Rank'
 ROUTE_PARTICLE_TIMING_NODE_ID_KEY = 'Timing_Node_ID'
 ROUTE_PARTICLE_WGD_TIMING_KEY = 'WGD_Timing'
 ROUTE_PARTICLE_MULT_KEY = 'Mult'
@@ -50,6 +60,8 @@ ROUTE_PARTICLE_ARCHIVE_FIELDS = frozenset({
     ROUTE_PARTICLE_PROBABILITY_KEY,
     ROUTE_PARTICLE_PENALIZED_PROBABILITY_KEY,
     ROUTE_PARTICLE_TIMING_KEY,
+    ROUTE_PARTICLE_TIMING_RANK_KEY,
+    ROUTE_PARTICLE_WGD_RANK_KEY,
     ROUTE_PARTICLE_TIMING_NODE_ID_KEY,
     ROUTE_PARTICLE_WGD_TIMING_KEY,
     ROUTE_PARTICLE_MULT_KEY,
@@ -71,6 +83,30 @@ ROUTE_PARTICLE_ARCHIVE_FIELDS = frozenset({
 
 ROUTE_PARTICLE_ARCHIVE_KIND_SEGMENT = np.uint8(0)
 ROUTE_PARTICLE_ARCHIVE_KIND_POOLED_WGD = np.uint8(1)
+
+
+def validate_timing_ranks(timing_rank, wgd_rank, timing, wgd):
+    """Check that each ranked history orders every modeled event exactly once by date."""
+    if (not isinstance(timing_rank, np.ndarray) or timing_rank.dtype.kind not in 'iu'
+            or timing_rank.shape != timing.shape or timing.ndim != 2
+            or not isinstance(wgd_rank, np.ndarray) or wgd_rank.dtype.kind not in 'iu'
+            or wgd_rank.shape != (len(timing),) or wgd.shape != wgd_rank.shape):
+        raise ValueError('Timing_Rank and WGD_Rank must be integer arrays aligned with Timing and WGD_Timing')
+    if not np.isfinite(timing).all() or np.isinf(wgd).any():
+        raise ValueError('Timing_Rank and WGD_Rank require finite gain dates and finite or absent WGD dates')
+    has_wgd = np.isfinite(wgd)
+    n_events = timing.shape[1] + 1
+    if np.any(wgd_rank[has_wgd] < 1) or np.any(wgd_rank[~has_wgd] != 0):
+        raise ValueError('WGD_Rank must be positive for a WGD date and zero for an absent WGD')
+    ranks = np.column_stack((timing_rank, np.where(has_wgd, wgd_rank, n_events)))
+    order = np.argsort(ranks, axis=1)
+    if not np.all(np.take_along_axis(ranks, order, axis=1) == np.arange(1, n_events + 1)):
+        raise ValueError('Timing_Rank and WGD_Rank must order every modeled event exactly once')
+    dates = np.column_stack((timing, np.where(has_wgd, wgd, np.inf)))
+    ordered = np.take_along_axis(dates, order, axis=1)
+    if np.any(ordered[:, 1:] < ordered[:, :-1]):
+        raise ValueError('Timing_Rank and WGD_Rank disagree with the order of the event dates')
+
 
 # Interval endpoint sources.  Values from TIMING_SOURCE_COLUMN_OFFSET onward
 # select a column from the route's two-dimensional Timing array.
@@ -105,11 +141,25 @@ _ENTRY_KEYS = {'key', 'value'}
 _KEY_KEYS = {'type', 'value'}
 
 
+@dataclass(frozen=True)
+class UnphasedMirror:
+    """One ordered route's weights and topology, referencing its fitted particles."""
+
+    source_route: str
+    source_timing_nodes: list[int]  # In this orientation's Timing_Node_ID order.
+    fields: dict[str, np.ndarray]
+
+
+def mirror_multiplicity_columns(copy_number, n_subclones):
+    """Exchange the two allelic blocks, preserving unphased and subclonal columns."""
+    columns = np.arange(3 * copy_number + n_subclones)
+    return np.concatenate((columns[:copy_number], columns[2 * copy_number:3 * copy_number],
+                           columns[copy_number:2 * copy_number], columns[3 * copy_number:]))
+
+
 def get_timing_archive_paths(directory, segment_id):
     """Return the canonical NPZ and JSON paths for one logical timing object."""
-    segment_id = str(segment_id)
-    if not segment_id:
-        raise ValueError('segment_id must not be empty')
+    validate_segment_id(segment_id)
     directory = Path(directory)
     return (
         directory / f'{segment_id}{TIMING_ARCHIVE_SUFFIX}',
@@ -137,6 +187,10 @@ def _encode_mapping_key(key):
 
 
 def _linearize_hierarchy(value, tables):
+    if isinstance(value, UnphasedMirror):
+        return {'type': 'unphased_mirror', 'source_route': value.source_route,
+                'source_timing_nodes': value.source_timing_nodes,
+                'fields': _linearize_hierarchy(value.fields, tables)}
     if isinstance(value, Mapping):
         entries = []
         for key, child in value.items():
@@ -165,7 +219,7 @@ def _temporary_path(target_path):
     target_path = Path(target_path)
     descriptor, temporary_name = tempfile.mkstemp(
         dir=target_path.parent,
-        prefix=f'.{target_path.name}.',
+        prefix='.gritic-',
         suffix='.tmp',
     )
     os.close(descriptor)
@@ -182,13 +236,14 @@ def _validate_wgd_draws(values):
 
 
 def write_wgd_timing_draws(directory, values):
-    """Save the equal-weight pooled SMC draws, retaining their order and multiplicities."""
+    """Save the equal-weight pooled SMC draws as a TSV, retaining order and multiplicities."""
     values = _validate_wgd_draws(values)
     path = Path(directory) / WGD_TIMING_DRAWS_FILE
     temporary = _temporary_path(path)
     try:
-        with temporary.open('wb') as stream:
-            np.save(stream, values, allow_pickle=False)
+        with temporary.open('w', encoding='utf-8', newline='\n') as stream:
+            stream.write(f'{WGD_TIMING_DRAWS_COLUMN}\n')
+            stream.writelines(f'{float(value)!r}\n' for value in values)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -196,8 +251,65 @@ def write_wgd_timing_draws(directory, values):
 
 def load_wgd_timing_draws(directory):
     path = Path(directory) / WGD_TIMING_DRAWS_FILE
-    with path.open('rb') as stream:
-        return _validate_wgd_draws(np.load(stream, allow_pickle=False))
+    with path.open('r', encoding='utf-8') as stream:
+        try:
+            header = stream.readline()
+            if not header:
+                raise ValueError('file is empty')
+            if header.rstrip('\n') != WGD_TIMING_DRAWS_COLUMN:
+                raise ValueError(f'expected a single {WGD_TIMING_DRAWS_COLUMN!r} header column')
+            draws = []
+            for line_number, line in enumerate(stream, start=2):
+                if line == '\n':
+                    raise ValueError(f'line {line_number}: blank line in table')
+                text = line[:-1] if line.endswith('\n') else line
+                if not text or '\t' in text or '_' in text or text != text.strip():
+                    raise ValueError(f'line {line_number}: invalid draw value {text!r}')
+                draws.append(float(text))
+            return _validate_wgd_draws(np.asarray(draws, dtype=np.float64))
+        except ValueError as error:
+            raise ValueError(f'{path}: {error}') from error
+
+
+def validate_wgd_calling_info(info):
+    """Validate the positive or negative WGD call from one GRITIC sample."""
+    from gritic.distributiontools import IntervalSpec
+
+    if not isinstance(info, dict):
+        raise ValueError('WGD calling-info JSON must contain an object')
+    if 'WGD_Status' in info and type(info['WGD_Status']) is not bool:
+        raise ValueError('WGD_Status must be a JSON boolean')
+    positive = info.get('WGD_Status') is True
+    required = _WGD_CALL_FIELDS | _WGD_INTERVAL_FIELDS if positive else _WGD_CALL_FIELDS
+    if info.keys() != required:
+        missing = sorted(required - info.keys())
+        extra = sorted(info.keys() - required)
+        raise ValueError(f'WGD calling-info does not match the required schema '
+                         f'(missing keys: {missing}, unexpected keys: {extra})')
+
+    validate_integer(info['Major_CN_Mode'], 'Major_CN_Mode', allow_none=True)
+    for field in ('Overlap_Proportion', 'Best_Overlap_Timing'):
+        if info[field] is not None:
+            validate_proportion(info[field], field)
+    if positive:
+        for field in _WGD_TIMES:
+            validate_proportion(info[field], field)
+        if info['WGD_Timing_CI_Low'] > info['WGD_Timing_CI_High']:
+            raise ValueError('WGD timing interval lower bound exceeds upper bound')
+        IntervalSpec(info['WGD_Timing_CI_Width'], info['WGD_Timing_CI_Method'])
+    elif any(info[field] is not None for field in _WGD_TIMES):
+        raise ValueError('WGD timing must be null when WGD_Status is false')
+
+
+def load_wgd_calling_info(path):
+    """Read and validate a sample's WGD calling-info JSON file."""
+    with Path(path).open(encoding='utf-8') as stream:
+        try:
+            info = json.load(stream)
+            validate_wgd_calling_info(info)
+        except ValueError as error:
+            raise ValueError(f'{path}: {error}') from error
+    return info
 
 
 def _file_sha256(path):
@@ -378,10 +490,22 @@ def _decode_mapping_key(encoded_key, description):
     raise ValueError(f'{description} has unsupported key type {key_type!r}')
 
 
-def _restore_hierarchy(node, tables, used_indexes, description='hierarchy'):
+def _restore_hierarchy(node, tables, used_indexes, description='hierarchy', *, route_entry=False):
     if not isinstance(node, dict):
         raise ValueError(f'GRITIC timing manifest {description} must be an object')
     node_type = node.get('type')
+    if node_type == 'unphased_mirror':
+        if not route_entry:
+            raise ValueError('An unphased mirror must be a top-level route entry')
+        _require_exact_keys(node, {'type', 'source_route', 'source_timing_nodes', 'fields'},
+                            'GRITIC unphased mirror')
+        if not isinstance(node['source_route'], str) or not node['source_route']:
+            raise ValueError('An unphased mirror must name its source route')
+        nodes = node['source_timing_nodes']
+        if not isinstance(nodes, list) or any(type(n) is not int for n in nodes):
+            raise ValueError('An unphased mirror must identify its source timing nodes')
+        fields = _restore_hierarchy(node['fields'], tables, used_indexes, description + '.fields')
+        return UnphasedMirror(node['source_route'], nodes, fields)
     if node_type == 'mapping':
         _require_exact_keys(
             node,
@@ -415,6 +539,7 @@ def _restore_hierarchy(node, tables, used_indexes, description='hierarchy'):
                 tables,
                 used_indexes,
                 f'{entry_description}.value',
+                route_entry=description == 'hierarchy',
             )
         return restored
 
@@ -447,8 +572,84 @@ def _restore_hierarchy(node, tables, used_indexes, description='hierarchy'):
     )
 
 
-def load_timing_archive(archive_path, manifest_path=None):
-    """Load and validate a GRITIC NPZ/JSON pair without enabling pickle."""
+def _interval_counts(fields, endpoints, masks):
+    """Count route branches in a common timing-column and allele orientation."""
+    starts, ends, multiplicities, phasing = (fields[key] for key in (
+        ROUTE_PARTICLE_INTERVAL_START_SOURCE_KEY, ROUTE_PARTICLE_INTERVAL_END_SOURCE_KEY,
+        ROUTE_PARTICLE_INTERVAL_MULTIPLICITY_KEY, ROUTE_PARTICLE_INTERVAL_PHASING_KEY))
+    if (starts.ndim != 1 or any(a.shape != starts.shape or a.dtype.kind not in 'iu'
+                                for a in (starts, ends, multiplicities, phasing))
+            or any(np.any((a < 0) | (a >= len(endpoints))) for a in (starts, ends))
+            or np.any((phasing < 0) | (phasing >= len(masks)))):
+        raise ValueError('Invalid interval topology in unphased mirror or source')
+    return Counter(zip(endpoints[starts], endpoints[ends], multiplicities, masks[phasing]))
+
+
+def _resolve_unphased_mirrors(routes):
+    # Resolve against full source entries only. A mirror cannot reference another mirror.
+    resolved = {}
+    mirror_sources = set()
+    for key, mirror in routes.items():
+        if not isinstance(mirror, UnphasedMirror):
+            continue
+        source = routes.get(mirror.source_route)
+        if (not isinstance(source, dict) or source.keys() != ROUTE_PARTICLE_ARCHIVE_FIELDS
+                or not all(isinstance(v, np.ndarray) for v in source.values())):
+            raise ValueError(f'Unphased mirror {key!r} requires a fitted source route')
+        if mirror.source_route in mirror_sources:
+            raise ValueError(f'Fitted route {mirror.source_route!r} has multiple unphased mirrors')
+        mirror_sources.add(mirror.source_route)
+        expected = {ROUTE_PARTICLE_PROBABILITY_KEY, ROUTE_PARTICLE_PENALIZED_PROBABILITY_KEY,
+                    ROUTE_PARTICLE_TIMING_NODE_ID_KEY, ROUTE_PARTICLE_INTERVAL_START_SOURCE_KEY,
+                    ROUTE_PARTICLE_INTERVAL_END_SOURCE_KEY, ROUTE_PARTICLE_INTERVAL_MULTIPLICITY_KEY,
+                    ROUTE_PARTICLE_INTERVAL_PHASING_KEY}
+        if (not isinstance(mirror.fields, dict) or mirror.fields.keys() != expected
+                or not all(isinstance(v, np.ndarray) for v in mirror.fields.values())):
+            raise ValueError(f'Unphased mirror {key!r} has invalid orientation fields')
+        major, minor, n_subclones = (source[field] for field in (
+            ROUTE_PARTICLE_MODEL_MAJOR_CN_KEY, ROUTE_PARTICLE_MODEL_MINOR_CN_KEY,
+            ROUTE_PARTICLE_N_SUBCLONES_KEY))
+        if (any(a.shape != (1,) or a.dtype.kind not in 'iu' for a in (major, minor, n_subclones))
+                or major[0] != minor[0] or major[0] <= 0 or n_subclones[0] < 0):
+            raise ValueError(f'Unphased mirror {key!r} requires balanced copy number')
+        cn, subclones = int(major[0]), int(n_subclones[0])
+        source_nodes = source[ROUTE_PARTICLE_TIMING_NODE_ID_KEY]
+        target_nodes = mirror.fields[ROUTE_PARTICLE_TIMING_NODE_ID_KEY]
+        timing, mult = source[ROUTE_PARTICLE_TIMING_KEY], source[ROUTE_PARTICLE_MULT_KEY]
+        if (source_nodes.ndim != 1 or source_nodes.dtype.kind not in 'iu'
+                or target_nodes.shape != source_nodes.shape or target_nodes.dtype.kind not in 'iu'
+                or len(np.unique(target_nodes)) != len(target_nodes)
+                or len(np.unique(source_nodes)) != len(source_nodes)
+                or sorted(mirror.source_timing_nodes) != sorted(source_nodes.tolist())
+                or timing.ndim != 2 or timing.shape[1] != len(source_nodes)
+                or mult.shape != (len(timing), 3 * cn + subclones)):
+            raise ValueError(f'Unphased mirror {key!r} has invalid particle or node mapping')
+        positions = {node: index for index, node in enumerate(source_nodes)}
+        columns = np.asarray([positions[n] for n in mirror.source_timing_nodes], dtype=int)
+        # Endpoints 0, 1, and WGD keep their fixed codes. Other endpoints refer
+        # to this orientation's timing columns and must be mapped to the source.
+        offset = TIMING_SOURCE_COLUMN_OFFSET
+        source_endpoints = np.arange(offset + len(columns))
+        mirror_endpoints = np.concatenate((source_endpoints[:offset], offset + columns))
+        masks = np.arange(8)
+        swapped_masks = ((masks & PHASING_BIT_NON_PHASED)
+                         | ((masks & PHASING_BIT_MAJOR) << 1)
+                         | ((masks & PHASING_BIT_MINOR) >> 1))
+        if (_interval_counts(source, source_endpoints, masks)
+                != _interval_counts(mirror.fields, mirror_endpoints, swapped_masks)):
+            raise ValueError(f'Unphased mirror {key!r} interval topology disagrees with its source')
+        ranks = source[ROUTE_PARTICLE_TIMING_RANK_KEY]
+        validate_timing_ranks(ranks, source[ROUTE_PARTICLE_WGD_RANK_KEY], timing,
+                              source[ROUTE_PARTICLE_WGD_TIMING_KEY])
+        resolved[key] = {**source, **mirror.fields,
+                         ROUTE_PARTICLE_TIMING_KEY: timing[:, columns],
+                         ROUTE_PARTICLE_TIMING_RANK_KEY: ranks[:, columns],
+                         ROUTE_PARTICLE_MULT_KEY: mult[:, mirror_multiplicity_columns(cn, subclones)]}
+    routes.update(resolved)
+
+
+def load_timing_archive(archive_path, manifest_path=None, *, expected_inference_routes=None):
+    """Read the NPZ/JSON pair, optionally checking each ordered route's fit against its TSV."""
     archive_path = Path(archive_path)
     if manifest_path is None:
         manifest_path = get_timing_manifest_path(archive_path)
@@ -533,4 +734,10 @@ def load_timing_archive(archive_path, manifest_path=None):
         )
     if not isinstance(timing_hierarchy, dict):
         raise ValueError('GRITIC timing manifest root must be a mapping')
+    if expected_inference_routes is not None:
+        recorded = {key: entry.source_route if isinstance(entry, UnphasedMirror) else key
+                    for key, entry in timing_hierarchy.items()}
+        if recorded != expected_inference_routes:
+            raise ValueError(f'{manifest_path}: archive source routes disagree with the route table Inference_Route mapping')
+    _resolve_unphased_mirrors(timing_hierarchy)
     return timing_hierarchy

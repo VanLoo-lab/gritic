@@ -2,6 +2,7 @@ import os
 import json
 import logging
 import secrets
+import stat
 from contextlib import contextmanager, nullcontext
 from numbers import Integral, Real
 
@@ -19,9 +20,9 @@ from gritic.sampletools import (
     Segment,
     get_major_cn_mode,
 )
-from gritic import dataloader, outputtools, route_inference, tableio, timingio, validation
-from gritic.conditional import write_conditional_segment
+from gritic import dataloader, outputtools, route_inference, route_smc_numba, tableio, timingio, validation
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
+from gritic.route_smc import UnresolvedRouteFitError
 from gritic.wgd_posterior import fit_pooled_wgd
 from gritic.diagnostics import RunDiagnostics, write_diagnostics as publish_diagnostics
 from gritic.outcomes import IneligibleSampleError
@@ -61,7 +62,7 @@ logger = logging.getLogger(__name__)
 
 
 MIN_WGD_MUTATIONS = 10
-ROUTE_CONDITIONAL_SAMPLE_COUNT = 1000
+ROUTE_CONDITIONAL_SAMPLE_COUNT = route_inference.POSTERIOR_DRAW_COUNT
 _MULT_NEGATIVE_TOLERANCE = 1e-12
 # Bound simultaneous per-segment posterior output while still sharing costly
 # route geometry across high-copy-number segment pairs.
@@ -207,6 +208,17 @@ def _get_mirror_node_map(source_tree, target_tree):
     return node_map
 
 
+def _unphased_mirror_aliases(routes, mult_probabilities):
+    """Map a redundant orientation to the ordered route that supplies its fit."""
+    if mult_probabilities.use_major or mult_probabilities.use_minor:
+        return {}
+    return {
+        key: route.mirror_route_id
+        for key, route in routes.items()
+        if route.mirror_route_id in routes and route.mirror_route_id < key
+    }
+
+
 class Route:
     def __init__(self, route_id, route_tree, *, rng=None):
         self.rng = np.random.default_rng() if rng is None else rng
@@ -225,13 +237,15 @@ class Route:
     def reset_fit(self):
         """Clear likelihood-dependent state before fitting mutation data."""
         self.log_evidence = None
-        self.node_timing = None
+        self._node_timing = None
         self.wgd_timing_store = None
+        self._event_ranks = None
         self.n_events_store = None
-        self.mult_store = None
+        self._mult_store = None
         self.clone_share_store = None
         self.n_subclones = None
         self.unphased_mirror_source = None
+        self.mirror_source_nodes = None
         self.density = None
         self.density_high = None
         self.run_time = np.nan
@@ -248,32 +262,54 @@ class Route:
         return is_uniform_no_gain_route_tree(self.route_tree)
 
     def get_node_timing(self, node):
-        if self.node_timing is None:
+        if self._node_timing is None:
             return np.nan
-        node_index = self.route_tree.non_phased_node_order.index(node)
-        return self.node_timing[node_index, :]
+        tree = self.route_tree
+        if self.unphased_mirror_source is not None:
+            tree = self.unphased_mirror_source.route_tree
+            node = self.mirror_source_nodes[node]
+        return self._node_timing[tree.non_phased_node_order.index(node)]
 
-    def get_n_events_estimate(
-        self,
-        node_timing,
-        wgd_timing,
-        n_samples=300,
-    ):
-        random_indices = self.rng.choice(
-            node_timing.shape[1],
-            size=n_samples,
-        )
-        event_arrays = self.route_tree.get_n_events_batch(
-            node_timing[:, random_indices],
-            wgd_timing[random_indices],
-        )
-        return {
-            event_type: values.tolist()
-            for event_type, values in zip(
-                ('N_Events', 'Pre_WGD_Losses', 'Post_WGD_Losses'),
-                event_arrays,
-            )
-        }
+    @property
+    def node_timing(self):
+        if self.unphased_mirror_source is None or self._node_timing is None:
+            return self._node_timing
+        return np.stack([self.get_node_timing(node) for node in self.route_tree.non_phased_node_order])
+
+    @node_timing.setter
+    def node_timing(self, value):
+        self._node_timing = value
+        self._event_ranks = None
+
+    def event_ranks(self):
+        """Rank all modeled events once per fitted row for counts, summaries and replay."""
+        if self._event_ranks is None:
+            source = self.unphased_mirror_source
+            if source is not None:
+                ranks, wgd_ranks = source.event_ranks()
+                source_columns = {node: i for i, node in enumerate(source.route_tree.timeable_nodes)}
+                columns = [source_columns[self.mirror_source_nodes[node]] for node in self.route_tree.timeable_nodes]
+                self._event_ranks = ranks[:, columns], wgd_ranks
+            else:
+                self._event_ranks = self.route_tree.event_order.ranks(
+                    np.clip(self.node_timing, 0., 1.), np.clip(self.wgd_timing_store, 0., 1.), self.rng)
+        return self._event_ranks
+
+    @property
+    def mult_store(self):
+        if self.unphased_mirror_source is None or self._mult_store is None:
+            return self._mult_store
+        return self._transform_mirror_mult_store(self._mult_store, self.n_subclones)
+
+    @mult_store.setter
+    def mult_store(self, value):
+        self._mult_store = value
+
+    def get_n_events_estimate(self, node_timing, wgd_timing, *, gain_ranks=None, wgd_ranks=None):
+        """Count the events in each aligned posterior history."""
+        counts = self.route_tree.get_n_events_batch(
+            node_timing, wgd_timing, gain_ranks=gain_ranks, wgd_ranks=wgd_ranks)
+        return dict(zip(('N_Events', 'Pre_WGD_Losses', 'Post_WGD_Losses'), counts, strict=True))
 
     def _set_uniform_no_gain_event_store(self):
         node_timing = np.ones(
@@ -284,17 +320,7 @@ class Route:
             [0.5 if self.wgd_status else np.nan],
             dtype=float,
         )
-        event_arrays = self.route_tree.get_n_events_batch(
-            node_timing,
-            wgd_timing,
-        )
-        self.n_events_store = {
-            event_type: values.tolist()
-            for event_type, values in zip(
-                ('N_Events', 'Pre_WGD_Losses', 'Post_WGD_Losses'),
-                event_arrays,
-            )
-        }
+        self.n_events_store = self.get_n_events_estimate(node_timing, wgd_timing)
 
     def _validate_mirror_route(self, mirror_route):
         if mirror_route is None:
@@ -312,33 +338,6 @@ class Route:
             )
         return mirror_route is not self
 
-    def _transform_mirror_timing_store(self, source_store, mirror_route):
-        source_store = np.asarray(source_store)
-        source_order = mirror_route.route_tree.non_phased_node_order
-        target_order = self.route_tree.non_phased_node_order
-        if source_store.ndim != 2 or source_store.shape[0] != len(source_order):
-            raise ValueError(
-                'Mirror timing store rows must match the source route node order'
-            )
-
-        node_map = _get_mirror_node_map(
-            mirror_route.route_tree.main_tree,
-            self.route_tree.main_tree,
-        )
-        target_positions = {
-            node: position for position, node in enumerate(target_order)
-        }
-        transformed_store = np.empty(
-            (len(target_order), source_store.shape[1]),
-            dtype=source_store.dtype,
-        )
-        for source_position, source_node in enumerate(source_order):
-            target_node = node_map[source_node]
-            transformed_store[target_positions[target_node], :] = (
-                source_store[source_position, :]
-            )
-        return transformed_store
-
     def _transform_mirror_mult_store(self, source_store, n_subclones):
         source_store = np.asarray(source_store)
         if self.major_cn != self.minor_cn or self.minor_cn <= 0:
@@ -352,29 +351,17 @@ class Route:
                 'Mirror multiplicity store has an unexpected number of columns'
             )
 
-        transformed_store = source_store.copy()
-        major_start = self.major_cn
-        minor_start = 2 * self.major_cn
-        subclone_start = 3 * self.major_cn
-        transformed_store[:, major_start:minor_start] = source_store[
-            :, minor_start:subclone_start
-        ]
-        transformed_store[:, minor_start:subclone_start] = source_store[
-            :, major_start:minor_start
-        ]
-        return transformed_store
-
-    @staticmethod
-    def _contains_phased_mutations(mult_probabilities):
-        return bool(
-            mult_probabilities.use_major
-            or mult_probabilities.use_minor
-        )
+        return source_store[:, timingio.mirror_multiplicity_columns(self.major_cn, n_subclones)]
 
     def _reuse_fitted_unphased_mirror(self, mirror_route, n_subclones):
-        """Derive an exact oriented copy of a fitted unphased mirror route."""
+        """Share the fitted posterior and map its nodes into this orientation."""
         if not self._validate_mirror_route(mirror_route):
             raise ValueError('A distinct fitted mirror route is required')
+        source_timing = mirror_route.node_timing
+        if source_timing is not None and (
+            source_timing.ndim != 2 or source_timing.shape[0] != len(mirror_route.route_tree.non_phased_node_order)
+        ):
+            raise ValueError('Mirror timing store rows must match the source route node order')
         required_attributes = (
             'log_evidence',
             'node_timing',
@@ -384,35 +371,29 @@ class Route:
             'density',
             'density_high',
         )
-        missing_attributes = [
-            attribute
-            for attribute in required_attributes
-            if getattr(mirror_route, attribute, None) is None
-        ]
+        if mirror_route.inference_method == 'Zero_Support':
+            required_attributes = ('log_evidence',)
+        missing_attributes = [name for name in required_attributes if getattr(mirror_route, name) is None]
         if missing_attributes:
             raise ValueError(
                 'The mirror route must be fully fitted before reuse; missing: '
                 + ', '.join(missing_attributes)
             )
 
+        node_map = _get_mirror_node_map(mirror_route.route_tree.main_tree, self.route_tree.main_tree)
+        self.mirror_source_nodes = {target: source for source, target in node_map.items()}
+        self._node_timing = source_timing
+        self._mult_store = mirror_route.mult_store
+        self.n_subclones = n_subclones
         self.log_evidence = mirror_route.log_evidence
-        self.node_timing = self._transform_mirror_timing_store(
-            mirror_route.node_timing,
-            mirror_route,
-        )
-        self.wgd_timing_store = mirror_route.wgd_timing_store.copy()
-        self.mult_store = self._transform_mirror_mult_store(
-            mirror_route.mult_store,
-            n_subclones,
-        )
-        self.n_events_store = {
-            event_type: np.asarray(event_values).copy()
-            for event_type, event_values in mirror_route.n_events_store.items()
-        }
+        self.wgd_timing_store = mirror_route.wgd_timing_store
+        self.n_events_store = mirror_route.n_events_store
+        self.clone_share_store = mirror_route.clone_share_store
         self.density = mirror_route.density
         self.density_high = mirror_route.density_high
         self.unphased_mirror_source = mirror_route
-        self.inference_method = mirror_route.inference_method
+        self.inference_method = ('Zero_Support' if mirror_route.inference_method == 'Zero_Support'
+                                 else 'Unphased_Mirror')
         self.smc_precision = mirror_route.smc_precision
 
     def run_sampling(
@@ -424,15 +405,20 @@ class Route:
         mirror_route=None,
     ):
         """Fit this route in isolation, optionally reusing its fitted unphased mirror."""
-        self.reset_fit()
         if (mirror_route is not None and mirror_route is not self
                 and mirror_route.log_evidence is not None
-                and not self._contains_phased_mutations(mult_probabilities)):
-            start = time.perf_counter()
-            self.n_subclones = 0 if subclone_table is None else len(subclone_table.index)
-            self._reuse_fitted_unphased_mirror(mirror_route, self.n_subclones)
-            self.run_time = time.perf_counter() - start
-            return
+                and not (mult_probabilities.use_major or mult_probabilities.use_minor)):
+            # The supplied orientation may already refer to this fitted route.
+            if mirror_route.unphased_mirror_source is self and self.log_evidence is not None:
+                return
+            if mirror_route.unphased_mirror_source is None:
+                self.reset_fit()
+                start = time.perf_counter()
+                self.n_subclones = 0 if subclone_table is None else len(subclone_table.index)
+                self._reuse_fitted_unphased_mirror(mirror_route, self.n_subclones)
+                self.run_time = time.perf_counter() - start
+                return
+        self.reset_fit()
         _fit_routes(
             {self.route_id: self}, mult_probabilities, subclone_table,
             wgd_timing_distribution, validate_subclone_fraction_prior(subclone_fraction_prior),
@@ -599,11 +585,14 @@ class RouteClassifier:
                 'Route identifiers must be unique after shortening to the '
                 f'output Route value; collisions: {collision_text}'
             )
-        return output_routes
+        # Zero-support routes still need unique IDs in diagnostics.
+        return [(route, probability) for route, probability in output_routes
+                if route.inference_method != 'Zero_Support']
 
     def get_route_table(self):
         route_table_data = {
             'Route': [],
+            'Inference_Route': [],
             TIMING_REPRESENTATION_COLUMN: [],
             'Probability': [],
             'Average_N_Events': [],
@@ -614,6 +603,8 @@ class RouteClassifier:
         }
         for route, probability in self._get_output_routes():
             route_table_data['Route'].append(route.short_id)
+            source = route.unphased_mirror_source
+            route_table_data['Inference_Route'].append(source.short_id if source is not None else route.short_id)
             route_table_data[TIMING_REPRESENTATION_COLUMN].append(
                 self.timing_representation
             )
@@ -906,7 +897,7 @@ class RouteClassifier:
         target_wgd_status=None,
         archive_kind=timingio.ROUTE_PARTICLE_ARCHIVE_KIND_SEGMENT,
     ):
-        """Return the fitted self-describing posterior payload, if needed."""
+        """Build the archive payload, linking unphased mirrors to their fitted route."""
         if self.timing_representation == UNIFORM_NO_GAIN_REPRESENTATION:
             n_subclones = {
                 route.n_subclones for route, _ in self._get_output_routes()
@@ -1022,6 +1013,14 @@ class RouteClassifier:
 
         timing_dict = {}
         for route in output_routes:
+            orientation = self._get_route_interval_topology(route, representative_all_phasings)
+            orientation[timingio.ROUTE_PARTICLE_PROBABILITY_KEY] = np.array([ordinary_probabilities[route.short_id]])
+            orientation[timingio.ROUTE_PARTICLE_PENALIZED_PROBABILITY_KEY] = np.array([penalized_probabilities[route.short_id]])
+            if route.unphased_mirror_source is not None:
+                source_nodes = [int(route.mirror_source_nodes[n]) for n in route.route_tree.timeable_nodes]
+                timing_dict[route.short_id] = timingio.UnphasedMirror(
+                    route.unphased_mirror_source.short_id, source_nodes, orientation)
+                continue
             mult_store = np.array(
                 route.mult_store,
                 dtype=np.float64,
@@ -1125,18 +1124,14 @@ class RouteClassifier:
                     'Non-WGD route particles require NaN WGD_Timing values'
                 )
 
+            gain_ranks, wgd_ranks = route.event_ranks()
             route_samples = {
-                timingio.ROUTE_PARTICLE_PROBABILITY_KEY: np.asarray(
-                    [ordinary_probabilities[route.short_id]],
-                    dtype=np.float64,
-                ),
-                timingio.ROUTE_PARTICLE_PENALIZED_PROBABILITY_KEY: np.asarray(
-                    [penalized_probabilities[route.short_id]],
-                    dtype=np.float64,
-                ),
-                timingio.ROUTE_PARTICLE_TIMING_KEY: timing.copy(),
+                **orientation,
+                timingio.ROUTE_PARTICLE_TIMING_KEY: timing,
+                timingio.ROUTE_PARTICLE_TIMING_RANK_KEY: gain_ranks,
+                timingio.ROUTE_PARTICLE_WGD_RANK_KEY: wgd_ranks,
                 timingio.ROUTE_PARTICLE_WGD_TIMING_KEY: wgd_timing.copy(),
-                timingio.ROUTE_PARTICLE_MULT_KEY: mult_store.copy(),
+                timingio.ROUTE_PARTICLE_MULT_KEY: mult_store,
                 timingio.ROUTE_PARTICLE_TARGET_MAJOR_CN_KEY: np.asarray(
                     [target_major_cn], dtype=np.int64
                 ),
@@ -1162,10 +1157,6 @@ class RouteClassifier:
                     [archive_kind], dtype=np.uint8
                 ),
             }
-            route_samples.update(self._get_route_interval_topology(
-                route,
-                representative_all_phasings,
-            ))
             route_samples.update(self._get_route_state_columns(
                 route,
                 representative_all_phasings,
@@ -1207,42 +1198,54 @@ def _store_route_fit(problem, result, method, precision=None):
         times, route.mult_store = problem.states(gains, wgd, shares)
         route.node_timing = times.T
         route.wgd_timing_store = wgd
-        route.n_events_store = route.get_n_events_estimate(route.node_timing, wgd)
+        gain_ranks, wgd_ranks = route.event_ranks()
+        route.n_events_store = route.get_n_events_estimate(
+            route.node_timing, wgd, gain_ranks=gain_ranks, wgd_ranks=wgd_ranks)
     route.run_time = seconds + (time.perf_counter() - start)
 
 
-def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_mode, prior_weights):
-    """Fit every uncertain route and calculate posterior odds within this segment."""
+def _prepare_route_fit(routes, mult_probabilities, subclone_table, wgd, prior_mode, prior_weights):
+    """Build sampled problems and evaluate fixed or zero-support routes for one segment."""
     alpha = _route_share_alpha(mult_probabilities, subclone_table, prior_mode)
-    phased = Route._contains_phased_mutations(mult_probabilities)
-    fixed, problems, aliases = {}, {}, {}
+    aliases = _unphased_mirror_aliases(routes, mult_probabilities)
+    fixed, problems = {}, {}
     for key in sorted(routes):
         route = routes[key]
-        mirror = route.mirror_route_id
-        if not phased and mirror in routes and mirror < key:
-            aliases[key] = mirror
+        if key in aliases:
             continue
         problem = RouteProblem(route, mult_probabilities, alpha, wgd)
-        if problem.n_gains or len(alpha) > 1 or (problem.variable_wgd and not problem.independent_wgd):
-            problems[key] = problem
-            continue
-        # The only unknown here can be an unmarked, likelihood-independent WGD
-        # time. One likelihood evaluation gives exact evidence in either case.
         start = time.perf_counter()
-        count = 1 if route.is_uniform_no_gain else ROUTE_CONDITIONAL_SAMPLE_COUNT
-        gains, wgds, shares = problem.draw_prior(count, route.rng)
-        logz, = problem.log_likelihood(gains[:1], wgds[:1], shares[:1])
-        if np.isnan(logz) or np.isposinf(logz):
-            raise ValueError('The fixed route must return a finite or negative-infinite log likelihood')
-        method = 'Uniform_No_Gain' if route.is_uniform_no_gain else 'Fixed_No_Gain'
-        _store_route_fit(problem, (logz, gains, wgds, shares, time.perf_counter() - start), method)
-        fixed[key] = logz
+        if problem.n_gains or len(alpha) > 1 or (problem.variable_wgd and not problem.independent_wgd):
+            if not (isinstance(mult_probabilities, MultProbabilityStore)
+                    and problem.has_empty_detection_support()):
+                problems[key] = problem
+                continue
+        else:
+            # The only possible unknown is an unmarked, likelihood-independent WGD time.
+            count = 1 if route.is_uniform_no_gain else ROUTE_CONDITIONAL_SAMPLE_COUNT
+            gains, wgds, shares = problem.draw_prior(count, route.rng)
+            logz, = problem.log_likelihood(gains[:1], wgds[:1], shares[:1])
+            if np.isnan(logz) or np.isposinf(logz):
+                raise ValueError('The fixed route must return a finite or negative-infinite log likelihood')
+            if np.isfinite(logz):
+                method = 'Uniform_No_Gain' if route.is_uniform_no_gain else 'Fixed_No_Gain'
+                _store_route_fit(problem, (logz, gains, wgds, shares, time.perf_counter() - start), method)
+                fixed[key] = logz
+                continue
 
-    if problems:
-        weights = [(aliases.get(key, key), weight) for key, weight in prior_weights.items()]
-        results, diagnostics = route_inference.solve_routes(
-            problems, fixed, weights, ROUTE_CONDITIONAL_SAMPLE_COUNT,
-        )
+        fixed[key] = route.log_evidence = -np.inf
+        route.n_subclones = len(alpha) - 1
+        route.inference_method = 'Zero_Support'
+        route.run_time = time.perf_counter() - start
+
+    weights = [(aliases.get(key, key), weight) for key, weight in prior_weights.items()]
+    return alpha, aliases, fixed, problems, weights
+
+
+def _finish_route_fit(routes, aliases, problems, alpha, results=None, diagnostics=None):
+    """Store fitted SMC posteriors and link unphased mirrors for one segment."""
+    if results is not None:
+        diagnostics['leading_fit_ids'] = [routes[key].short_id for key in diagnostics['leading_fit_ids']]
         for key, result in results.items():
             _store_route_fit(problems[key], result, 'Waste_Free_SMC', diagnostics)
     for key, source in aliases.items():
@@ -1251,6 +1254,32 @@ def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_mode, pri
         route.n_subclones = len(alpha) - 1
         route._reuse_fitted_unphased_mirror(routes[source], route.n_subclones)
         route.run_time = time.perf_counter() - start
+
+
+def _mark_unresolved_route(routes, aliases, error):
+    failed_key = error.route.route_id
+    if routes.get(failed_key) is not error.route:
+        return
+    for key, route in routes.items():
+        if aliases.get(key, key) == failed_key:
+            route.inference_method = error.status
+
+
+def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_mode, prior_weights):
+    """Fit every uncertain route and calculate posterior odds within this segment."""
+    alpha, aliases, fixed, problems, weights = _prepare_route_fit(
+        routes, mult_probabilities, subclone_table, wgd, prior_mode, prior_weights,
+    )
+    results = diagnostics = None
+    if problems:
+        try:
+            results, diagnostics = route_inference.solve_routes(
+                problems, fixed, weights, ROUTE_CONDITIONAL_SAMPLE_COUNT,
+            )
+        except UnresolvedRouteFitError as error:
+            _mark_unresolved_route(routes, aliases, error)
+            raise
+    _finish_route_fit(routes, aliases, problems, alpha, results, diagnostics)
 
 
 def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
@@ -1276,12 +1305,61 @@ def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
 
     if reference.wgd_status:
         wgd_timing_distribution = EmpiricalWGD(wgd_timing_distribution)
-    for classifier, probabilities, subclones in classifier_jobs:
+    if len(classifier_jobs) == 1:
+        classifier, probabilities, subclones = classifier_jobs[0]
         classifier._prepare_fit()
         weights = {key: classifier.get_route_prior_weight(route)
                    for key, route in classifier.routes.items()}
         _fit_routes(classifier.routes, probabilities, subclones, wgd_timing_distribution,
                     classifier.subclone_fraction_prior, weights)
+        classifier._finalize_fit()
+        return
+
+    # Give classifiers sharing one Generator isolated child streams before concurrent fitting.
+    seen_rngs = set()
+    for classifier, _, _ in classifier_jobs:
+        rng_id = id(classifier.rng)
+        if rng_id in seen_rngs:
+            child_rng = route_smc_numba.spawn_rngs(classifier.rng, 1)[0]
+            classifier.rng = child_rng
+            for route in classifier.routes.values():
+                route.rng = child_rng
+        else:
+            seen_rngs.add(rng_id)
+
+    prepared = []
+    sampled_indices = []
+    sampled_specs = []
+    for index, (classifier, probabilities, subclones) in enumerate(classifier_jobs):
+        classifier._prepare_fit()
+        prior_weights = {key: classifier.get_route_prior_weight(route)
+                         for key, route in classifier.routes.items()}
+        alpha, aliases, fixed, problems, weights = _prepare_route_fit(
+            classifier.routes, probabilities, subclones, wgd_timing_distribution,
+            classifier.subclone_fraction_prior, prior_weights,
+        )
+        prepared.append((classifier, alpha, aliases, problems))
+        if problems:
+            sampled_indices.append(index)
+            sampled_specs.append((problems, fixed, weights))
+
+    solved_by_index = {}
+    if sampled_specs:
+        try:
+            solved = route_inference.solve_segment_batch(
+                sampled_specs, ROUTE_CONDITIONAL_SAMPLE_COUNT,
+            )
+        except UnresolvedRouteFitError as error:
+            for index in sampled_indices:
+                classifier, _, aliases, _ = prepared[index]
+                _mark_unresolved_route(classifier.routes, aliases, error)
+            raise
+        for index, pair in zip(sampled_indices, solved, strict=True):
+            solved_by_index[index] = pair
+
+    for index, (classifier, alpha, aliases, problems) in enumerate(prepared):
+        results, diagnostics = solved_by_index.get(index, (None, None))
+        _finish_route_fit(classifier.routes, aliases, problems, alpha, results, diagnostics)
         classifier._finalize_fit()
 
 
@@ -1306,8 +1384,9 @@ def estimate_classifier_output_bytes(route_trees, n_subclones):
             len(route_tree.non_phased_node_order)
             + mult_columns
             + 1  # WGD timing
+            + len(route_tree.timeable_nodes) + 1  # gain ranks and WGD rank
         )
-        event_values = 3 * 300
+        event_values = 3 * ROUTE_CONDITIONAL_SAMPLE_COUNT
         total_bytes += 8 * (
             conditional_values + event_values
         )
@@ -1321,14 +1400,6 @@ def add_wgd_info_to_route_table(route_table,wgd_info,wgd_status:bool):
     route_table['WGD_Timing_CI_High'] = wgd_info['WGD_Timing_CI_High']
     route_table['WGD_Status'] = wgd_status
     return route_table
-
-
-def _read_timing_table(table_path, columns):
-    return dataloader.read_tsv(
-        table_path,
-        text_columns=('Sample_ID', 'Segment_ID', 'Sample', 'Segment', 'Chromosome', 'Route'),
-        columns=columns,
-    )
 
 
 def _append_table(table, table_path, columns, column_dtypes=None, *, header=None):
@@ -1362,11 +1433,11 @@ def _numbered_probability_columns(likelihood_table):
     for column in likelihood_table.columns:
         if column in base_columns:
             continue
-        if column.startswith('Prob_Mult_'):
-            prefix = 'Prob_Mult_'
+        if column.startswith('Log_Prob_Mult_'):
+            prefix = 'Log_Prob_Mult_'
             first_index = 1
-        elif column.startswith('Prob_Subclone_'):
-            prefix = 'Prob_Subclone_'
+        elif column.startswith('Log_Prob_Subclone_'):
+            prefix = 'Log_Prob_Subclone_'
             first_index = 0
         else:
             unexpected_columns.append(column)
@@ -1375,7 +1446,7 @@ def _numbered_probability_columns(likelihood_table):
         if not suffix.isdigit() or int(suffix) < first_index:
             raise ValueError(
                 'Count-group-likelihood columns must use numbered '
-                'Prob_Mult_1... or Prob_Subclone_0... names; observed '
+                'Log_Prob_Mult_1... or Log_Prob_Subclone_0... names; observed '
                 f'{column!r}'
             )
         probability_columns.append((prefix, int(suffix), column))
@@ -1388,8 +1459,8 @@ def _numbered_probability_columns(likelihood_table):
 
     ordered_columns = []
     for prefix, first_index in (
-        ('Prob_Mult_', 1),
-        ('Prob_Subclone_', 0),
+        ('Log_Prob_Mult_', 1),
+        ('Log_Prob_Subclone_', 0),
     ):
         indexed_columns = sorted(
             (index, column)
@@ -1408,9 +1479,9 @@ def _numbered_probability_columns(likelihood_table):
                 )
             ordered_columns.extend(column for _, column in indexed_columns)
 
-    if not any(column.startswith('Prob_Mult_') for column in ordered_columns):
+    if not any(column.startswith('Log_Prob_Mult_') for column in ordered_columns):
         raise ValueError(
-            'Count-group-likelihood table must contain at least Prob_Mult_1'
+            'Count-group-likelihood table must contain at least Log_Prob_Mult_1'
         )
     return ordered_columns
 
@@ -1489,7 +1560,7 @@ def _select_exact_columns(table, columns, table_name):
 def _attach_sample_id(table, sample_id, table_name):
     table = table.copy()
     if 'Sample_ID' in table.columns:
-        observed_sample_ids = set(table['Sample_ID'].astype(str))
+        observed_sample_ids = set(table['Sample_ID'])
         if observed_sample_ids != {sample_id}:
             raise ValueError(
                 f'{table_name} Sample_ID must equal {sample_id!r}'
@@ -1512,7 +1583,7 @@ def _prepare_group_output_tables(sample, mutation_table):
     if 'Phase_Group_ID' not in mutation_table.columns:
         raise ValueError('Mutation table is missing Phase_Group_ID')
 
-    sample_id = str(sample.sample_id)
+    sample_id = validation.validate_sample_id(sample.sample_id)
     table_specs = (
         (
             sample.get_count_group_table(),
@@ -1762,13 +1833,9 @@ def _prepare_group_output_tables(sample, mutation_table):
         validate='many_to_one',
     )
 
-    mutation_table['Segment_ID'] = mutation_table['Segment_ID'].astype(str)
-    segment_context_table['Segment_ID'] = segment_context_table[
-        'Segment_ID'
-    ].astype(str)
-    segment_group_table['Segment_ID'] = segment_group_table[
-        'Segment_ID'
-    ].astype(str)
+    for table in (mutation_table, segment_context_table, segment_group_table):
+        for segment_id in table['Segment_ID'].unique():
+            validation.validate_segment_id(segment_id)
     mutation_phase_ids = pd.to_numeric(
         mutation_table['Phase_Group_ID'], errors='coerce'
     )
@@ -1997,10 +2064,10 @@ def _prepare_group_output_tables(sample, mutation_table):
     subclone_table = sample.get_subclone_table()
     n_subclones = 0 if subclone_table is None else len(subclone_table.index)
     expected_probability_columns = [
-        f'Prob_Mult_{multiplicity}'
+        f'Log_Prob_Mult_{multiplicity}'
         for multiplicity in range(1, max_major_cn + 1)
     ] + [
-        f'Prob_Subclone_{subclone}'
+        f'Log_Prob_Subclone_{subclone}'
         for subclone in range(n_subclones)
     ]
     if probability_columns != expected_probability_columns:
@@ -2033,11 +2100,11 @@ def _prepare_group_output_tables(sample, mutation_table):
             context_major_cn.loc[likelihood_row['Likelihood_Context_ID']]
         )
         active_mult_columns = [
-            f'Prob_Mult_{multiplicity}'
+            f'Log_Prob_Mult_{multiplicity}'
             for multiplicity in range(1, row_major_cn + 1)
         ]
         inactive_mult_columns = [
-            f'Prob_Mult_{multiplicity}'
+            f'Log_Prob_Mult_{multiplicity}'
             for multiplicity in range(row_major_cn + 1, max_major_cn + 1)
         ]
         required_columns = active_mult_columns + expected_probability_columns[
@@ -2046,23 +2113,20 @@ def _prepare_group_output_tables(sample, mutation_table):
         required_values = probability_table.loc[
             row_index, required_columns
         ].to_numpy(dtype=float)
-        if (
-            not np.isfinite(required_values).all()
-            or np.any(required_values < 0)
-        ):
+        if np.isnan(required_values).any() or np.any(required_values > 0):
             raise ValueError(
-                'Applicable count-group likelihoods must contain finite '
-                'nonnegative values'
+                'Applicable count-group log likelihoods must be nonpositive '
+                'numbers (negative infinity denotes zero likelihood)'
             )
         if inactive_mult_columns and probability_table.loc[
             row_index, inactive_mult_columns
         ].notna().any():
             raise ValueError(
-                'Prob_Mult_* values above a context Major_CN must be blank'
+                'Log_Prob_Mult_* values above a context Major_CN must be blank'
             )
-        if not np.isclose(np.sum(required_values), 1.0):
+        if not np.isclose(np.exp(required_values).sum(), 1.0):
             raise ValueError(
-                'Every count-group likelihood row must sum to one'
+                'Every count-group likelihood row must sum to one after exponentiation'
             )
 
     count_group_table = count_group_table.sort_values(
@@ -2115,7 +2179,7 @@ def _prepare_group_output_tables(sample, mutation_table):
             'Total_CN',
             'Gain_Type',
         }
-        or column.startswith('Prob_')
+        or column.startswith('Log_Prob_')
         or column.startswith('Alt_Count_Correction_')
     ]
     mutation_table = mutation_table.drop(columns=repeated_columns)
@@ -2295,6 +2359,7 @@ def time_wgd_major_cn_2(
         unordered_balanced_route_prior, 'unordered_balanced_route_prior',
     )
 
+    validation.validate_sample_id(sample.sample_id)
     wgd_timing_table_path = output_dir/f"{sample.sample_id}_gain_timing_table_wgd_segments.tsv"
     potential_wgd_segments = get_potential_wgd_segments(sample)
     if not potential_wgd_segments:
@@ -2310,7 +2375,8 @@ def time_wgd_major_cn_2(
     segment_width_store = {}
 
     jobs_by_pseudo_minor_cn = {}
-    for segment in potential_wgd_segments:
+    segment_rngs = route_smc_numba.spawn_rngs(rng, len(potential_wgd_segments))
+    for segment, segment_rng in zip(potential_wgd_segments, segment_rngs, strict=True):
         pseudo_minor_cn, mult_probabilities = _get_wgd_timing_model(segment)
         state_jobs = jobs_by_pseudo_minor_cn.setdefault(
             pseudo_minor_cn,
@@ -2324,7 +2390,7 @@ def time_wgd_major_cn_2(
             subclone_fraction_prior=subclone_fraction_prior,
             unordered_balanced_route_prior=unordered_balanced_route_prior,
             route_trees=state_jobs['route_trees'],
-            rng=rng,
+            rng=segment_rng,
         )
         if state_jobs['route_trees'] is None:
             state_jobs['route_trees'] = {
@@ -2537,12 +2603,12 @@ def get_combined_segment_timing_cn_2(
     posterior, class_shares = fit_pooled_wgd(problems, rng)
     # All MUTIC class archives use the same joint posterior rows. The sole gain
     # of each pseudo-non-WGD model represents the common duplication time.
-    times = posterior.draws[:ROUTE_CONDITIONAL_SAMPLE_COUNT, None]
+    times = posterior.draws[:, None]
     no_marker = np.full(len(times), np.nan)
     for (minor_cn, classifier), problem, shares in zip(classifiers, problems, class_shares, strict=True):
         route = problem.route
         route.n_subclones = len(problem.alpha) - 1
-        node_times, route.mult_store = problem.states(times, no_marker, shares[:len(times)])
+        node_times, route.mult_store = problem.states(times, no_marker, shares)
         route.node_timing = node_times.T
         route.wgd_timing_store = no_marker
         classifier.route_probabilities = {route.route_id: 1.}
@@ -2626,6 +2692,8 @@ def write_wgd_calling_info(
     wgd_status,
     output_dir,
     sample_id,
+    *,
+    interval=DEFAULT_TIMING_INTERVALS.sample_wgd,
 ):
     calling_info = {
         **wgd_info,
@@ -2634,11 +2702,16 @@ def write_wgd_calling_info(
         'WGD_Status': wgd_status,
         'Best_Overlap_Timing': best_overlap_timing,
     }
+    if wgd_status:
+        calling_info['WGD_Timing_CI_Width'] = interval.width
+        calling_info['WGD_Timing_CI_Method'] = interval.method
     calling_info = {
         key: _json_scalar(value)
         for key, value in calling_info.items()
     }
+    validation.validate_sample_id(sample_id)
     output_path = output_dir / f'{sample_id}_wgd_calling_info.json'
+    timingio.validate_wgd_calling_info(calling_info)
     with output_path.open('w', encoding='utf-8') as output_file:
         json.dump(calling_info, output_file, indent=2, allow_nan=False)
         output_file.write('\n')
@@ -2689,9 +2762,6 @@ def _write_segment_results(
             segment.segment_id,
         )
 
-    if wgd_status and classifier.timing_representation == ROUTE_PARTICLES_REPRESENTATION:
-        write_conditional_segment(timing_dict_dir, segment, classifier, segment_route_table)
-
     segment_timing_table['Segment'] = segment.segment_id
     segment_timing_table['Sample'] = sample_id
 
@@ -2699,7 +2769,7 @@ def _write_segment_results(
     write_gain_timing_table(segment_timing_table, timing_output, header=False)
     methods = {}
     precision = None
-    for route, _ in classifier._get_output_routes():
+    for route in classifier.routes.values():
         methods.setdefault(route.inference_method, []).append(route.short_id)
         if route.smc_precision is not None:
             precision = route.smc_precision
@@ -2729,6 +2799,7 @@ def process_segments(
         unordered_balanced_route_prior, 'unordered_balanced_route_prior',
     )
 
+    validation.validate_sample_id(sample_id)
     route_table_path = output_dir/f"{sample_id}_route_table.tsv"
     timing_table_path = output_dir/f"{sample_id}_gain_timing_table.tsv"
     inference_summary = {}
@@ -2742,6 +2813,7 @@ def process_segments(
             if not state_segments:
                 continue
 
+            segment_rngs = route_smc_numba.spawn_rngs(rng, len(state_segments))
             prototype_classifier = RouteClassifier(
                 cn_state[0],
                 cn_state[1],
@@ -2749,7 +2821,7 @@ def process_segments(
                 'Default',
                 subclone_fraction_prior=subclone_fraction_prior,
                 unordered_balanced_route_prior=unordered_balanced_route_prior,
-                rng=rng,
+                rng=segment_rngs[0],
             )
             route_trees = {
                 route_id: route.route_tree
@@ -2783,8 +2855,9 @@ def process_segments(
                 segment_batch = state_segments[
                     batch_start:batch_start + batch_size
                 ]
+                batch_rngs = segment_rngs[batch_start:batch_start + batch_size]
                 classifier_jobs = []
-                for segment in segment_batch:
+                for segment, segment_rng in zip(segment_batch, batch_rngs, strict=True):
                     logger.info('Preparing gained segment: %s', segment)
                     if prototype_available:
                         classifier = prototype_classifier
@@ -2801,7 +2874,7 @@ def process_segments(
                                 unordered_balanced_route_prior
                             ),
                             route_trees=route_trees,
-                            rng=rng,
+                            rng=segment_rng,
                         )
                     classifier_jobs.append((
                         classifier,
@@ -2930,18 +3003,15 @@ def _run_sample(
     else:
         (timing_dict_dir / timingio.WGD_TIMING_DRAWS_FILE).unlink(missing_ok=True)
         _remove_unused_wgd_classes(timing_dict_dir, ())
-    calling_summary = wgd_info.copy()
-    if wgd_status:
-        calling_summary['WGD_Timing_CI_Width'] = interval_config.sample_wgd.width
-        calling_summary['WGD_Timing_CI_Method'] = interval_config.sample_wgd.method
     write_wgd_calling_info(
-        calling_summary,
+        wgd_info,
         overlap_proportion,
         best_overlap_timing,
         major_cn_mode,
         wgd_status,
         output_dir,
         sample.sample_id,
+        interval=interval_config.sample_wgd,
     )
     timeable_complex_segments = get_timeable_segments(
         sample,
@@ -2967,23 +3037,14 @@ def _run_sample(
 
     if os.path.exists(route_table_path):
         for apply_penalty in (False, True):
-            (
-                sample_posterior_table,
-                sample_posterior_route_draw_table,
-            ) = posteriortablegen.get_sample_posterior_tables(
+            sample_posterior_table_summary = posteriortablegen.summarize_posterior_archives(
                 route_table_path,
                 timing_table_path,
                 output_dir,
                 sample.sample_id,
                 apply_penalty=apply_penalty,
                 rng=rng,
-            )
-            sample_posterior_table_summary = (
-                posteriortablegen.get_sample_posterior_table_summary(
-                    sample_posterior_table,
-                    sample_posterior_route_draw_table,
-                    interval=interval_config.posterior_summary,
-                )
+                interval=interval_config.posterior_summary,
             )
             posterior_table_summary_path = (
                 output_dir
@@ -2995,6 +3056,36 @@ def _run_sample(
                 posterior_table_summary_path,
             )
     return inference_summary, (wgd_posterior.diagnostics if wgd_posterior is not None else None)
+
+
+def _require_output_file(path):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        raise OSError(f'Expected a nonempty GRITIC output file: {path}')
+
+
+def _check_timing_products(directory, route_table, has_subclones, wgd_status, wgd_candidate_table):
+    """Check the files promised by the fitted segments and the WGD call."""
+    if not directory.is_dir():
+        raise NotADirectoryError(f'Missing GRITIC timing archive directory: {directory}')
+
+    segments = route_table[['Segment_ID', TIMING_REPRESENTATION_COLUMN]].drop_duplicates()
+    for segment, representation in segments.itertuples(index=False, name=None):
+        if representation == UNIFORM_NO_GAIN_REPRESENTATION and not has_subclones:
+            continue
+        for path in timingio.get_timing_archive_paths(directory, segment):
+            _require_output_file(path)
+
+    if wgd_status:
+        _require_output_file(directory / timingio.WGD_TIMING_DRAWS_FILE)
+        columns = ['Minor_CN', 'Intersecting']
+        candidates = dataloader.read_tsv(wgd_candidate_table, text_columns=(), columns=columns, usecols=columns)
+        minor_classes = candidates.loc[candidates['Intersecting'].eq(True), 'Minor_CN'].unique()
+        if not len(minor_classes):
+            raise ValueError(f'{wgd_candidate_table}: positive WGD call has no intersecting segments')
+        for minor in minor_classes:
+            for path in timingio.get_timing_archive_paths(directory, f'WGD_minor_cn_{minor}'):
+                _require_output_file(path)
 
 
 def process_sample(
@@ -3132,44 +3223,22 @@ def process_sample(
         )
     _write_tsv(sample_subclone_table, sample_subclone_table_path)
 
-    inference_summary, wgd_diagnostics = _run_sample(
-        sample,
-        output_dir,
-        timing_dict_dir,
-        min_wgd_overlap,
-        wgd_count,
-        interval_config,
-        subclone_fraction_prior,
-        unordered_balanced_route_prior,
-        major_cn_mode,
-        rng=rng,
-    )
-    if not write_diagnostics:
-        return
+    with route_smc_numba.thread_pool():
+        inference_summary, wgd_diagnostics = _run_sample(
+            sample,
+            output_dir,
+            timing_dict_dir,
+            min_wgd_overlap,
+            wgd_count,
+            interval_config,
+            subclone_fraction_prior,
+            unordered_balanced_route_prior,
+            major_cn_mode,
+            rng=rng,
+        )
     route_table_path = output_dir / f'{sample.sample_id}_route_table.tsv'
-    route_table = (
-        _read_timing_table(route_table_path, ROUTE_TABLE_COLUMNS)
-        if route_table_path.is_file() else pd.DataFrame()
-    )
     calling_info_path = output_dir / f'{sample.sample_id}_wgd_calling_info.json'
-    calling_info = (
-        json.loads(calling_info_path.read_text(encoding='utf-8'))
-        if calling_info_path.is_file() else None
-    )
-    density = (
-        pd.to_numeric(route_table['Density'], errors='coerce')
-        if 'Density' in route_table else pd.Series(dtype=float)
-    )
-    defined_density = density.dropna()
-    preprocessing_names = (
-        'purity', 'sex', 'autosome_count', 'merge_cn', 'max_merge_gap',
-        'apply_reads_correction', 'drop_unmatched_snvs',
-        'drop_unmatched_chromosomes', 'drop_unrecognized_phasing',
-        'min_mutation_count', 'min_mutation_alt_count',
-        'min_mutation_coverage', 'min_nrpcc', 'coverage_vaf_quantile',
-        'min_subclone_ccf', 'max_subclone_ccf', 'min_subclone_fraction',
-        'clip_subclone_ccf',
-    )
+    wgd_candidate_table = output_dir / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv'
     outputs = [
         sample_mutation_table_path,
         sample_count_group_table_path,
@@ -3186,9 +3255,30 @@ def process_sample(
           f'penalty_{penalty}.tsv' for penalty in (False, True)),
     ]
     if wgd_count == 1 or (wgd_count is None and major_cn_mode == 2):
-        outputs.append(
-            output_dir / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv'
-        )
+        outputs.append(wgd_candidate_table)
+    for path in outputs:
+        _require_output_file(path)
+    route_table = dataloader.read_tsv(
+        route_table_path, text_columns=('Segment_ID',), columns=ROUTE_TABLE_COLUMNS,
+        usecols=['Segment_ID', TIMING_REPRESENTATION_COLUMN, 'Density'],
+    )
+    calling_info = timingio.load_wgd_calling_info(calling_info_path)
+    _check_timing_products(timing_dict_dir, route_table, not sample_subclone_table.empty,
+                           calling_info['WGD_Status'], wgd_candidate_table)
+    if not write_diagnostics:
+        return
+
+    density = pd.to_numeric(route_table['Density'], errors='coerce')
+    defined_density = density.dropna()
+    preprocessing_names = (
+        'purity', 'sex', 'autosome_count', 'merge_cn', 'max_merge_gap',
+        'apply_reads_correction', 'drop_unmatched_snvs',
+        'drop_unmatched_chromosomes', 'drop_unrecognized_phasing',
+        'min_mutation_count', 'min_mutation_alt_count',
+        'min_mutation_coverage', 'min_nrpcc', 'coverage_vaf_quantile',
+        'min_subclone_ccf', 'max_subclone_ccf', 'min_subclone_fraction',
+        'clip_subclone_ccf',
+    )
     report = diagnostics.report(
         'gritic',
         sample_id=sample.sample_id,
@@ -3209,7 +3299,7 @@ def process_sample(
             },
             'overwrite': overwrite,
         },
-        outputs=[str(path.resolve()) for path in outputs if path.is_file()]
+        outputs=[str(path.resolve()) for path in outputs]
         + [str(timing_dict_dir.resolve()), str(diagnostics_path.resolve())],
         analysis={
             'nrpcc': getattr(sample, 'nrpcc', None),
@@ -3220,10 +3310,7 @@ def process_sample(
             'likelihood_contexts': len(sample_likelihood_context_table),
             'subclones': len(sample_subclone_table),
             'major_cn_mode': major_cn_mode,
-            'timed_segments': (
-                route_table['Segment_ID'].nunique()
-                if 'Segment_ID' in route_table else 0
-            ),
+            'timed_segments': route_table['Segment_ID'].nunique(),
             'routes': len(route_table),
             'route_inference': inference_summary,
             'wgd_inference': wgd_diagnostics,

@@ -2,13 +2,34 @@
 from numbers import Integral
 
 import numpy as np
-from scipy.special import logsumexp
+
+from gritic import route_smc_numba
+from gritic.route_geometry import RouteProblem
+from gritic.sampletools import MultProbabilityStore
 
 
 _CHECKPOINTS = (8, 16, 32, 64)
-_FINAL_PARTICLES = 4096
+_MIN_FINAL_CHAIN_STATES = 4096
 _ESS_FRACTION = 0.8
 _MAX_CORRELATION = 0.35
+
+
+class UnresolvedRouteFitError(ValueError):
+    """Finite work failed to locate support; the route evidence is unknown."""
+
+    status = 'Unresolved_Fit'
+
+    def __init__(self, problem, prior_draws):
+        self.route = getattr(problem, 'route', None)
+        label = f'route {self.route.short_id}' if self.route is not None else 'SMC fit'
+        segment = getattr(getattr(problem, 'mult_probabilities', None), 'segment_id', None)
+        if segment is not None:
+            label += f' in segment {segment}'
+        clocks = getattr(problem, 'wgd_values', ())
+        if len(clocks) == 1 and np.isfinite(clocks[0]):
+            label += f' at WGD time {clocks[0]:g}'
+        super().__init__(f'{self.status} for {label}: {prior_draws} initial prior particles '
+                         'including the retry had zero likelihood. Support remains unresolved.')
 
 
 def _likelihood(problem, gains, wgd, shares):
@@ -52,7 +73,7 @@ def _parents(weights, m, rng):
     cdf = np.cumsum(weights[perm])
     cdf /= cdf[-1]
     positions = (np.arange(m) + rng.random()) / m
-    return perm[np.searchsorted(cdf, positions, side="right")]
+    return perm[np.minimum(np.searchsorted(cdf, positions, side="right"), len(cdf) - 1)]
 
 
 def _coordinates(gains, shares):
@@ -112,7 +133,8 @@ def _gaussian_move(problem, gains, wgd, shares, ll, beta, factor, free, rng):
         alr = log_shares[:, 1:] - log_shares[:, :1]
         proposed = alr + step[:, None] * direction[:, problem.n_gains:]
         logits = np.column_stack((np.zeros(n), proposed))
-        log_new = logits - logsumexp(logits, axis=1, keepdims=True)
+        peak = np.max(logits, axis=1, keepdims=True)
+        log_new = logits - (peak + np.log(np.exp(logits - peak).sum(axis=1, keepdims=True)))
         proposed_shares = np.exp(log_new)
         # Multiplying the Dirichlet density by the ALR Jacobian increments
         # each power by one. Uniform timing density cancels on this WGD slice.
@@ -210,8 +232,11 @@ def _stage(problem, population, weights, beta, ancestors, rng):
     origin = _features(gains, wgd, shares, ll, update_wgd)
     free = problem.free_gains(wgd)
 
-    paths = [np.empty((_CHECKPOINTS[-1], *a.shape), dtype=a.dtype)
-             for a in (gains, wgd, shares, ll)]
+    # The next tempering stage uses the whole waste-free trajectory. At the
+    # posterior temperature only the last position of each chain is retained.
+    paths = [] if beta == 1. else [
+        np.empty((_CHECKPOINTS[-1], *a.shape), dtype=a.dtype) for a in (gains, wgd, shares, ll)
+    ]
     for step in range(_CHECKPOINTS[-1]):
         if step:
             if update_wgd and (not len(factor) or step % 5 == 0):
@@ -224,26 +249,105 @@ def _stage(problem, population, weights, beta, ancestors, rng):
         for path, value in zip(paths, (gains, wgd, shares, ll)):
             path[step] = value
         count = step + 1
-        if count in _CHECKPOINTS and (beta < 1 or count*ancestors >= _FINAL_PARTICLES):
+        if count in _CHECKPOINTS and (beta < 1 or count*ancestors >= _MIN_FINAL_CHAIN_STATES):
             if _decorrelated(origin, _features(gains, wgd, shares, ll, update_wgd)):
                 break
+    if beta == 1.:
+        return gains, wgd, shares, ll
     return tuple(path[:count].reshape((count*ancestors, *path.shape[2:])) for path in paths)
+
+
+def _initial_particles(problem, size, rng):
+    gains, wgd, shares = problem.draw_prior(size, rng)
+    if np.any(shares <= 0) or not np.isfinite(shares).all():
+        raise ValueError("Route prior clone shares must be positive and finite")
+    return gains, wgd, shares, _likelihood(problem, gains, wgd, shares)
+
+
+def _is_compilable_route(problem):
+    return (
+        type(problem) is RouteProblem
+        and isinstance(problem.mult_probabilities, MultProbabilityStore)
+        and 'log_likelihood' not in problem.__dict__
+        and 'draw_prior' not in problem.__dict__
+        and 'free_gains' not in problem.__dict__
+        and 'chord' not in problem.__dict__
+        and 'wgd_feasible' not in problem.__dict__
+    )
+
+
+def _is_compilable_pooled(problem):
+    return (
+        type(problem).__name__ == '_PooledWGD'
+        and type(problem).__module__ == 'gritic.wgd_posterior'
+        and 'log_likelihood' not in problem.__dict__
+        and 'draw_prior' not in problem.__dict__
+        and all(_is_compilable_route(child) for child in problem.problems)
+    )
+
+
+def _helpers_unpatched():
+    return (
+        _stage is _ORIG_STAGE
+        and _gaussian_move is _ORIG_GAUSSIAN_MOVE
+        and _wgd_move is _ORIG_WGD_MOVE
+        and _timing_refresh is _ORIG_TIMING_REFRESH
+    )
+
+
+def get_compiled_target(problem):
+    """Return a cached Numba target for a native problem, or None for custom/patched calls."""
+    if not _helpers_unpatched():
+        return None
+    if _is_compilable_route(problem):
+        target = getattr(problem, '_numba_target', None)
+        if target is None:
+            target = route_smc_numba.build_route_target(problem)
+            problem._numba_target = target
+        return ('route', target)
+    if _is_compilable_pooled(problem):
+        target = getattr(problem, '_numba_target', None)
+        if target is None:
+            target = route_smc_numba.build_pooled_wgd_target(problem)
+            problem._numba_target = target
+        return ('pooled', target)
+    return None
 
 
 def sample_population(problem, ancestors, rng):
     """Return (log evidence, gain times, WGD times, clone shares) for one run.
 
     Each row of the three posterior arrays is one equally weighted joint draw.
-    At each temperature M parent states start M chains; the retained P states
-    per chain include the parent and every accepted or rejected step.
+    Each of the M final chains contributes its endpoint. Intermediate temperatures
+    retain parents and every accepted or rejected step for the next SMC stage.
     """
     if isinstance(ancestors, bool) or not isinstance(ancestors, Integral) or ancestors < 64:
-        raise ValueError("At least 64 integer ancestors are required for 4096 final particles")
-    gains, wgd, shares = problem.draw_prior(16*ancestors, rng)
-    if np.any(shares <= 0) or not np.isfinite(shares).all():
-        raise ValueError("Route prior clone shares must be positive and finite")
-    ll = _likelihood(problem, gains, wgd, shares)
+        raise ValueError("At least 64 integer ancestors are required for the minimum final-stage chain budget")
+    compiled = get_compiled_target(problem)
+    if compiled is not None:
+        kind, target = compiled
+        if kind == 'route':
+            return route_smc_numba.sample_route_population_compiled(
+                problem, target, ancestors, rng, UnresolvedRouteFitError,
+            )
+        return route_smc_numba.sample_pooled_wgd_population_compiled(
+            problem, target, ancestors, rng, UnresolvedRouteFitError,
+        )
+    half = 8 * ancestors
+    gains, wgd, shares, ll = _initial_particles(problem, 2 * half, rng)
     beta = logz = 0.0
+    if not np.isfinite(ll[:half]).any():
+        # The two independent prior batches each represent half the prior
+        # mass in the Monte Carlo estimate. Expand the second batch based
+        # only on the first; discarding the failed batch's weight would
+        # inflate evidence for routes with sparse support.
+        gains, wgd, shares, ll = (
+            np.concatenate((old[half:], new))
+            for old, new in zip((gains, wgd, shares, ll), _initial_particles(problem, 7 * half, rng))
+        )
+        logz = -np.log(2.)
+        if not np.isfinite(ll).any():
+            raise UnresolvedRouteFitError(problem, 9 * half)
     while beta < 1.0:
         next_beta = _next_beta(beta, ll)
         increment = (next_beta-beta) * ll
@@ -263,3 +367,10 @@ def sample_population(problem, ancestors, rng):
         # prior, independently of each terminal gain/share row.
         wgd = rng.choice(problem.wgd_values, size=len(gains), p=problem.wgd_probs)
     return float(logz), gains, wgd, shares
+
+
+_ORIG_STAGE = _stage
+_ORIG_GAUSSIAN_MOVE = _gaussian_move
+_ORIG_WGD_MOVE = _wgd_move
+_ORIG_TIMING_REFRESH = _timing_refresh
+_ORIG_SAMPLE_POPULATION = sample_population

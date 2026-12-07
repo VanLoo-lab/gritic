@@ -18,14 +18,76 @@ class TimingArchiveTest(unittest.TestCase):
     def tearDown(self):
         self.temporary_directory.cleanup()
 
+    def test_wgd_calling_info_validates_the_call_specific_schema(self):
+        path = self.directory / 'S_wgd_calling_info.json'
+        negative = dict(WGD_Status=False, Major_CN_Mode=2, Overlap_Proportion=.4,
+                        Best_Overlap_Timing=.3, WGD_Timing=None,
+                        WGD_Timing_CI_Low=None, WGD_Timing_CI_High=None)
+        # A narrow shortest interval need not include the median.
+        positive = dict(negative, WGD_Status=True, WGD_Timing=.6,
+                        WGD_Timing_CI_Low=.1, WGD_Timing_CI_High=.2,
+                        WGD_Timing_CI_Method='hpd', WGD_Timing_CI_Width=.25)
+        for info in (negative, positive):
+            path.write_text(json.dumps(info), encoding='utf-8')
+            self.assertEqual(timingio.load_wgd_calling_info(path), info)
+
+        for invalid in (
+            {k: v for k, v in positive.items() if k != 'WGD_Timing_CI_Method'},
+            {k: v for k, v in positive.items() if k != 'WGD_Timing_CI_Width'},
+            dict(positive, WGD_Timing_CI_Method='other'),
+            dict(positive, WGD_Timing_CI_Width=True),
+            dict(positive, WGD_Timing_CI_Width=0),
+            dict(positive, WGD_Timing_CI_Low=.8),
+            dict(positive, WGD_Timing=float('nan')),
+            dict(negative, WGD_Timing_CI_Width=.95),
+            dict(negative, Best_Overlap_Timing=-1),
+            dict(negative, WGD_Timing=.2),
+        ):
+            with self.subTest(invalid=invalid):
+                path.write_text(json.dumps(invalid), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, path.name):
+                    timingio.load_wgd_calling_info(path)
+
     def test_wgd_draws_round_trip_and_invalid_overwrite(self):
-        times = np.array([.7, .2, .2, 1., 0.])
+        times = np.array([.7, np.nextafter(.2, 1.), .2, 1., 0.])
         timingio.write_wgd_timing_draws(self.directory, times)
-        for invalid in (times[:0], times[:, None], times - 1, np.full_like(times, np.nan), times + 1):
-            with self.subTest(), self.assertRaises(ValueError):
+        path = self.directory / timingio.WGD_TIMING_DRAWS_FILE
+        lines = path.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[0], timingio.WGD_TIMING_DRAWS_COLUMN)
+        self.assertEqual(len(lines), len(times) + 1)
+        for invalid in (
+            times[:0],
+            times[:, None],
+            times.astype(int),
+            times - 1,
+            np.full_like(times, np.nan),
+            times + 1,
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 timingio.write_wgd_timing_draws(self.directory, invalid)
         np.testing.assert_array_equal(timingio.load_wgd_timing_draws(self.directory), times)
-        np.save(self.directory / timingio.WGD_TIMING_DRAWS_FILE, times.astype(int))
+        for bad_content in (
+            '',
+            'WGD_Timing\n',
+            'Timing\n0.5\n',
+            'WGD_Timing\tExtra\n0.5\t1.0\n',
+            'WGD_Timing\n0.5\t1.0\n',
+            'WGD_Timing\n0.5\n\n0.2\n',
+            'WGD_Timing\n0.5\n\n',
+            'WGD_Timing\n 0.5\n',
+            'WGD_Timing\n0.5_0\n',
+            'WGD_Timing\nnan\n',
+            'WGD_Timing\ninf\n',
+            'WGD_Timing\n-0.1\n',
+            'WGD_Timing\n1.1\n',
+            'WGD_Timing\nabc\n',
+        ):
+            with self.subTest(bad_content=bad_content):
+                path.write_text(bad_content, encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    timingio.load_wgd_timing_draws(self.directory)
+        with path.open('wb') as stream:
+            np.save(stream, times)
         with self.assertRaises(ValueError):
             timingio.load_wgd_timing_draws(self.directory)
 
@@ -75,22 +137,28 @@ class TimingArchiveTest(unittest.TestCase):
     def test_canonical_paths_and_manifest_inference(self):
         archive_path, manifest_path = timingio.get_timing_archive_paths(
             self.directory,
-            17,
+            '0017',
         )
-        self.assertEqual(archive_path.name, '17_timing_dict.npz')
+        self.assertEqual(archive_path.name, '0017_timing_dict.npz')
         self.assertEqual(
             manifest_path.name,
-            '17_timing_dict.manifest.json',
+            '0017_timing_dict.manifest.json',
         )
         self.assertEqual(
             timingio.get_timing_manifest_path(archive_path),
             manifest_path,
         )
 
-        with self.assertRaisesRegex(ValueError, 'segment_id must not be empty'):
-            timingio.get_timing_archive_paths(self.directory, '')
+        for invalid in ('', 17, 'sub/dir', 'sub\\dir', 'con.txt', 'seg '):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Segment_ID'):
+                timingio.get_timing_archive_paths(self.directory, invalid)
         with self.assertRaisesRegex(ValueError, 'must end in .npz'):
             timingio.get_timing_manifest_path(self.directory / 'archive.zip')
+
+    def test_longest_permitted_segment_id_can_be_published(self):
+        segment = 'a' * (255 - len(timingio.TIMING_MANIFEST_SUFFIX))
+        paths = timingio.write_timing_archive({'counts': np.arange(3)}, self.directory, segment)
+        np.testing.assert_array_equal(timingio.load_timing_archive(*paths)['counts'], np.arange(3))
 
     def test_round_trip_preserves_nested_key_types_order_shapes_and_numeric_dtypes(self):
         hierarchy = OrderedDict([
@@ -108,7 +176,7 @@ class TimingArchiveTest(unittest.TestCase):
         archive_path, manifest_path = timingio.write_timing_archive(
             hierarchy,
             self.directory / 'nested' / 'output',
-            'sample:segment',
+            '染色体 α',
         )
         restored = timingio.load_timing_archive(archive_path)
 

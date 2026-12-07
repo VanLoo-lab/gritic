@@ -18,7 +18,7 @@ from gritic.tableschemas import (
 
 class ProcessSampleIntegrationTest(unittest.TestCase):
     @staticmethod
-    def make_sample():
+    def make_sample(subclone_table=None):
         copy_number_table = pd.DataFrame({
             'Chromosome': ['1'],
             'Segment_Start': [0],
@@ -35,7 +35,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
         return sampletools.Sample(
             mutation_table,
             copy_number_table,
-            None,
+            subclone_table,
             sample_id='SMOKE',
             purity=0.8,
         )
@@ -197,7 +197,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             )
             self.assertIn('Phase_Group_ID', mutation_table.columns)
             self.assertFalse(any(
-                column.startswith('Prob_')
+                column.startswith('Log_Prob_')
                 or column.startswith('Alt_Count_Correction_')
                 for column in mutation_table.columns
             ))
@@ -286,12 +286,12 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             self.assertEqual(
                 count_group_likelihood_table.columns.tolist(),
                 tableschemas.COUNT_GROUP_LIKELIHOOD_BASE_COLUMNS
-                + ['Prob_Mult_1'],
+                + ['Log_Prob_Mult_1'],
             )
             self.assertEqual(len(count_group_likelihood_table), 1)
             self.assertEqual(
-                count_group_likelihood_table.loc[0, 'Prob_Mult_1'],
-                1.0,
+                count_group_likelihood_table.loc[0, 'Log_Prob_Mult_1'],
+                0.0,
             )
 
             segment_group_table = pd.read_csv(
@@ -350,6 +350,38 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             self.assertFalse(archive_path.exists())
             self.assertFalse(manifest_path.exists())
 
+    def test_subclonal_uniform_no_gain_requires_clone_share_archive(self):
+        sample = self.make_sample(pd.DataFrame({
+            'Cluster': ['subclone'], 'Subclone_CCF': [.6], 'Subclone_Fraction': [.3],
+        }))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / sample.sample_id
+            with (
+                mock.patch.object(gritictimer, 'write_timing_archive') as skipped,
+                self.assertRaises(OSError) as error,
+            ):
+                gritictimer.process_sample(sample, output, wgd_count=0, random_seed=37)
+            skipped.assert_called_once()
+            self.assertIn('1-0-1000_timing_dict.', str(error.exception))
+            self.assertFalse((output / 'SMOKE_gritic_diagnostics.json').exists())
+
+    def test_missing_group_table_prevents_completion_report(self):
+        sample = self.make_sample()
+        write_tsv = gritictimer._write_tsv
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / sample.sample_id
+            missing = output / 'SMOKE_segment_group_table.tsv'
+
+            def skip_group_table(table, path):
+                if path != missing:
+                    write_tsv(table, path)
+
+            with mock.patch.object(gritictimer, '_write_tsv', side_effect=skip_group_table):
+                with self.assertRaises(OSError) as error:
+                    gritictimer.process_sample(sample, output, wgd_count=0)
+            self.assertIn(missing.name, str(error.exception))
+            self.assertFalse((output / 'SMOKE_gritic_diagnostics.json').exists())
+
     def test_existing_sample_output_is_not_overwritten(self):
         sample = self.make_sample()
 
@@ -404,6 +436,40 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                 report['inputs']['paths'],
                 {'mutation_table': str(input_path.resolve())},
             )
+
+    def test_minor_phased_high_depth_observations_complete_route_fit(self):
+        cn = pd.DataFrame({
+            'Chromosome': ['1', '1'],
+            'Segment_Start': [0, 1_000],
+            'Segment_End': [1_000, 1_200],
+            'Major_CN': [1, 3],
+            'Minor_CN': [1, 2],
+        })
+        mutations = pd.DataFrame({
+            'Chromosome': ['1'] * 8,
+            'Position': [10, 11, 12, 13, 1010, 1011, 1012, 1013],
+            'Tumor_Ref_Count': [20] * 4 + [100] * 4,
+            'Tumor_Alt_Count': [5] * 4 + [150] * 4,
+            'Phasing': [None] * 4 + ['minor'] * 4,
+        })
+        sample = sampletools.Sample(
+            mutations, cn, None, sample_id='PHASED', purity=1.,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / sample.sample_id
+            gritictimer.process_sample(
+                sample, sample_dir=output, wgd_count=0, random_seed=5,
+            )
+            routes = pd.read_csv(output / 'PHASED_route_table.tsv', sep='\t')
+            groups = pd.read_csv(output / 'PHASED_segment_group_table.tsv', sep='\t')
+            phases = pd.read_csv(output / 'PHASED_phase_group_table.tsv', sep='\t')
+        gained = routes[routes['Segment_ID'] == '1-1000-1200']
+        self.assertAlmostEqual(gained['Probability'].sum(), 1.)
+        gained_groups = groups[groups['Segment_ID'] == '1-1000-1200'].merge(
+            phases, on='Phase_Group_ID',
+        )
+        self.assertEqual(gained_groups['Phasing'].tolist(), ['minor'])
+        self.assertEqual(gained_groups['N_Mutations'].tolist(), [4])
 
     def test_gained_segment_produces_aligned_route_and_posterior_outputs(self):
         sample = self.make_gained_sample()
@@ -559,6 +625,39 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                 route_timing['Mult'].shape[0],
                 gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT,
             )
+
+    def test_pooled_only_wgd_requires_class_manifest(self):
+        sample = self.make_wgd_sample()
+        write_archive = gritictimer.write_timing_archive
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / sample.sample_id
+            archive, manifest = timingio.get_timing_archive_paths(output / 'WGD_timing_dicts', 'WGD_minor_cn_1')
+
+            def omit_manifest(data, folder, segment_id):
+                paths = write_archive(data, folder, segment_id)
+                manifest.unlink()
+                return paths
+
+            with mock.patch.object(gritictimer, 'write_timing_archive', side_effect=omit_manifest):
+                with self.assertRaises(OSError) as error:
+                    gritictimer.process_sample(sample, output, wgd_count=1, random_seed=20260830)
+            self.assertTrue(archive.is_file())
+            self.assertIn(manifest.name, str(error.exception))
+            self.assertFalse((output / 'WGD_gritic_diagnostics.json').exists())
+
+    def test_pooled_only_wgd_requires_nonempty_clock_vector_file(self):
+        sample = self.make_wgd_sample()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / sample.sample_id
+            clock = output / 'WGD_timing_dicts' / timingio.WGD_TIMING_DRAWS_FILE
+            with (
+                mock.patch.object(timingio, 'write_wgd_timing_draws', side_effect=lambda *_: clock.touch()),
+                self.assertRaises(OSError) as error,
+            ):
+                gritictimer.process_sample(sample, output, wgd_count=1, random_seed=20260830)
+            self.assertEqual(clock.stat().st_size, 0)
+            self.assertIn(clock.name, str(error.exception))
+            self.assertFalse((output / 'WGD_gritic_diagnostics.json').exists())
 
     def test_forced_wgd_run_aligns_overlap_call_json_and_pooled_archive(self):
         sample = self.make_wgd_sample()

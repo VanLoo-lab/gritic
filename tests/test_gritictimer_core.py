@@ -77,37 +77,17 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
         self.assertEqual(route.get_average_events('N_Events'), 2)
         np.testing.assert_array_equal(route.get_node_timing(2), [0.5, 0.6])
 
-    def test_event_estimate_uses_one_shared_random_sample_index(self):
+    def test_event_estimate_uses_every_aligned_posterior_row(self):
         route = gritictimer.Route.__new__(gritictimer.Route)
-        route.route_tree = SimpleNamespace()
-        route.route_tree.get_n_events_batch = mock.Mock(return_value=(
-            np.array([1, 2, 3]),
-            np.array([0, 0, 0]),
-            np.array([1, 0, 1]),
-        ))
+        expected = (np.array([2, 3, 1, 3]), np.array([0, 1, 0, 0]), np.array([1, 0, 0, 1]))
+        route.route_tree = SimpleNamespace(get_n_events_batch=mock.Mock(return_value=expected))
         node_timing = np.arange(12).reshape(3, 4)
-        wgd_timing = np.array([0.1, 0.2, 0.3, 0.4])
-        indexes = np.array([3, 1, 3])
-        route.rng = mock.Mock(spec=np.random.Generator)
-        with mock.patch.object(
-            route.rng,
-            'choice',
-            return_value=indexes,
-        ):
-            result = route.get_n_events_estimate(
-                node_timing,
-                wgd_timing,
-                n_samples=3,
-            )
-        route.route_tree.get_n_events_batch.assert_called_once()
-        call = route.route_tree.get_n_events_batch.call_args.args
-        np.testing.assert_array_equal(call[0], node_timing[:, indexes])
-        np.testing.assert_array_equal(call[1], wgd_timing[indexes])
-        self.assertEqual(result, {
-            'N_Events': [1, 2, 3],
-            'Pre_WGD_Losses': [0, 0, 0],
-            'Post_WGD_Losses': [1, 0, 1],
-        })
+        wgd_timing = np.array([.1, .2, .3, .4])
+        counts = route.get_n_events_estimate(node_timing, wgd_timing)
+        route.route_tree.get_n_events_batch.assert_called_once_with(
+            node_timing, wgd_timing, gain_ranks=None, wgd_ranks=None)
+        for key, values in zip(('N_Events', 'Pre_WGD_Losses', 'Post_WGD_Losses'), expected):
+            np.testing.assert_array_equal(counts[key], values)
 
 
 class RouteClassifierOutputTest(unittest.TestCase):
@@ -292,11 +272,11 @@ class TimerHelperTest(unittest.TestCase):
             n_subclones=2,
         )
         expected_conditional_values = (
-            gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT * (5 + 9 + 1)
+            gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT * (5 + 9 + 1 + 2 + 1)
         )
         self.assertEqual(
             result,
-            8 * (expected_conditional_values + 900),
+            8 * (expected_conditional_values + 3 * gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT),
         )
         self.assertEqual(gritictimer.estimate_classifier_output_bytes({}, 5), 0)
 
@@ -412,8 +392,8 @@ class TimerHelperTest(unittest.TestCase):
             gritictimer.write_wgd_calling_info(
                 {
                     'WGD_Timing': np.float64(0.5),
-                    'WGD_Timing_CI_Low': np.nan,
-                    'WGD_Timing_CI_High': np.inf,
+                    'WGD_Timing_CI_Low': np.float64(.2),
+                    'WGD_Timing_CI_High': np.float64(.8),
                 },
                 overlap_proportion=np.float64(0.7),
                 best_overlap_timing=np.nan,
@@ -429,8 +409,10 @@ class TimerHelperTest(unittest.TestCase):
         self.assertNotIn('Infinity', text)
         self.assertEqual(json.loads(text), {
             'WGD_Timing': 0.5,
-            'WGD_Timing_CI_Low': None,
-            'WGD_Timing_CI_High': None,
+            'WGD_Timing_CI_Low': .2,
+            'WGD_Timing_CI_High': .8,
+            'WGD_Timing_CI_Width': .9,
+            'WGD_Timing_CI_Method': 'equal-tailed',
             'Major_CN_Mode': 2,
             'Overlap_Proportion': 0.7,
             'WGD_Status': True,

@@ -5,6 +5,7 @@ import hashlib
 import warnings
 
 from gritic.tableschemas import NODE_PHASING_LABELS
+from gritic.wgd_order import RouteEventOrder
 
 
 ALLELE_ATTRIBUTE = 'Allele'
@@ -50,58 +51,31 @@ def allPossibleFBT(n):
         return res
     return backtrack(n)
 
-def expand_loss_events(route_tree,wgd_timing,route_timing_summary,node_order,tol=1e-7):
-    """Insert WGD/loss events implied by surviving lineages crossing WGD.
+def expand_loss_events(route_tree, wgd_timing, route_timing_summary, node_order, *, rng=None):
+    """Insert WGD/loss nodes where an unmarked surviving lineage crosses WGD."""
+    timings = np.asarray(route_timing_summary)[:, None]
+    clocks = np.array([wgd_timing])
+    order = RouteEventOrder(route_tree, node_order)
+    gain_ranks, wgd_ranks = order.ranks(timings, clocks, rng)
+    gain_before = gain_ranks < wgd_ranks[:, None]
+    crossings = order.loss_crossings(timings, clocks, gain_before)[:, 0]
 
-    The expanded graph is used to count post-WGD losses. The input topology
-    and its allele identities remain unchanged.
-    """
     expanded_tree = route_tree.copy()
-    nx.set_node_attributes(expanded_tree,False,'Loss_Symbol')
-    for node in route_tree.nodes:
-        wgd_in_path = False
-        if route_tree.nodes[node]['WGD_Symbol']:
-            wgd_in_path = True
-        current_timing = route_timing_summary[node_order.index(node)]
-        for ancestor in nx.ancestors(route_tree,node):
-            if route_tree.nodes[ancestor]['WGD_Symbol']:
-                wgd_in_path = True
-        for descendant in nx.descendants(route_tree,node):
-            if route_tree.nodes[descendant]['WGD_Symbol']:
-                wgd_in_path = True
-
-        if not wgd_in_path:
-            predecessors = list(route_tree.predecessors(node))
-            if len(predecessors)==0:
-                predecessor = None
-                prev_timing = 0
-            else:
-                predecessor = predecessors[0]
-                prev_timing = route_timing_summary[node_order.index(predecessor)]
-                
-            if (current_timing > wgd_timing-tol) and prev_timing <= (wgd_timing+tol):
-                new_predecessor = max(list(expanded_tree.nodes))+1
-                new_loss =  max(list(expanded_tree.nodes))+2
-                expanded_tree.add_edge(new_predecessor,node)
-                expanded_tree.add_edge(new_predecessor,new_loss)
-
-                expanded_tree.nodes[new_predecessor]['Loss_Symbol']=False
-                expanded_tree.nodes[new_predecessor]['WGD_Symbol']=True
-                expanded_tree.nodes[new_predecessor][ALLELE_ATTRIBUTE] = (
-                    route_tree.nodes[node][ALLELE_ATTRIBUTE]
-                )
-                
-                expanded_tree.nodes[new_loss]['WGD_Symbol']=False
-                expanded_tree.nodes[new_loss]['Loss_Symbol']=True
-                expanded_tree.nodes[new_loss][ALLELE_ATTRIBUTE] = (
-                    route_tree.nodes[node][ALLELE_ATTRIBUTE]
-                )
-                if predecessor is not None:
-                    
-                    expanded_tree.remove_edge(predecessor,node)
-                    expanded_tree.add_edge(predecessor,new_predecessor)
-
+    nx.set_node_attributes(expanded_tree, False, 'Loss_Symbol')
+    for index in order.loss_nodes[crossings]:
+        node = node_order[index]
+        predecessor = next(route_tree.predecessors(node), None)
+        wgd_node = max(expanded_tree.nodes) + 1
+        loss_node = wgd_node + 1
+        allele = route_tree.nodes[node][ALLELE_ATTRIBUTE]
+        expanded_tree.add_node(wgd_node, Loss_Symbol=False, WGD_Symbol=True, Allele=allele)
+        expanded_tree.add_node(loss_node, Loss_Symbol=True, WGD_Symbol=False, Allele=allele)
+        expanded_tree.add_edges_from([(wgd_node, node), (wgd_node, loss_node)])
+        if predecessor is not None:
+            expanded_tree.remove_edge(predecessor, node)
+            expanded_tree.add_edge(predecessor, wgd_node)
     return expanded_tree
+
 
 def _get_allele_node_sets(tree):
     allele_nodes = {allele: set() for allele in NODE_PHASING_LABELS}

@@ -5,6 +5,7 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
+from scipy.special import logsumexp
 from scipy.stats import binom, poisson
 
 from gritic import dataloader, sampletools
@@ -229,6 +230,44 @@ class MultProbabilityStoreTest(unittest.TestCase):
 
 
 class SegmentDeterministicBehaviorTest(unittest.TestCase):
+    def test_minor_phased_likelihood_matches_direct_binomial_reference(self):
+        mixtures = np.array([[0.9, 0.1], [0.1, 0.9]])
+        states = np.zeros((2, 8))  # 3 unphased, 3 major, 2 minor states
+        states[:, -2:] = mixtures
+        for depth, alts in (
+            (250, [40, 40, 40, 150]),
+            (250, [150] * 4),
+            (25_000, [15_000] * 4),
+        ):
+            with self.subTest(depth=depth, alts=alts):
+                rows = make_segment_mutation_table().iloc[
+                    [0] * len(alts)
+                ].reset_index(drop=True)
+                rows['Major_CN'], rows['Minor_CN'] = 3, 2
+                rows['Tumor_Alt_Count'] = alts
+                rows['Tumor_Ref_Count'] = depth - np.array(alts)
+                rows['Phasing'] = 'minor'
+                segment = sampletools.Segment(
+                    rows, None, purity=1., sex=None, apply_reads_correction=False,
+                )
+                observed = segment.multiplicity_probabilities.evaluate_likelihood_array(states)
+                log_pmf = binom.logpmf(np.array(alts)[:, None], depth, [0.2, 0.4])
+                row_normalizers = logsumexp(log_pmf, axis=1)
+                expected = [
+                    np.sum(logsumexp(log_pmf + np.log(mixture), axis=1) - row_normalizers)
+                    for mixture in mixtures
+                ]
+                np.testing.assert_allclose(observed, expected, atol=1e-10)
+
+    def test_observation_with_zero_support_reports_phase_counts_and_segment(self):
+        rows = make_segment_mutation_table(phasing=('major',))
+        rows['Major_CN'], rows['Minor_CN'] = 1, 0
+        with self.assertRaisesRegex(
+            ValueError,
+            'segment-a, phase major, Tumor_Ref_Count=15, Tumor_Alt_Count=5: .*zero likelihood',
+        ):
+            sampletools.Segment(rows, None, purity=1., sex=None)
+
     def test_segment_metadata_clone_state_and_phase_arrays(self):
         segment = sampletools.Segment(
             make_segment_mutation_table(),
@@ -250,9 +289,9 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
         )
         self.assertEqual(segment.get_multiplicity_names(), ['Mult_1', 'Mult_2'])
 
-        probability_columns = ['Prob_Mult_1', 'Prob_Mult_2']
+        probability_columns = ['Log_Prob_Mult_1', 'Log_Prob_Mult_2']
         np.testing.assert_allclose(
-            segment.count_group_table[probability_columns].sum(axis=1),
+            np.exp(segment.count_group_table[probability_columns]).sum(axis=1),
             1.0,
         )
         store = segment.multiplicity_probabilities
@@ -295,13 +334,13 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
             ['Mult_1', 'Mult_2', 'Subclone_0', 'Subclone_1'],
         )
         probability_columns = [
-            'Prob_Mult_1',
-            'Prob_Mult_2',
-            'Prob_Subclone_0',
-            'Prob_Subclone_1',
+            'Log_Prob_Mult_1',
+            'Log_Prob_Mult_2',
+            'Log_Prob_Subclone_0',
+            'Log_Prob_Subclone_1',
         ]
         np.testing.assert_allclose(
-            segment.count_group_table[probability_columns].sum(axis=1),
+            np.exp(segment.count_group_table[probability_columns]).sum(axis=1),
             1.0,
         )
 
@@ -334,10 +373,10 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
             & segment.count_group_table['Tumor_Ref_Count'].eq(15)
         ].iloc[0]
         np.testing.assert_allclose(
-            first_group[['Prob_Mult_1', 'Prob_Mult_2']].to_numpy(
+            first_group[['Log_Prob_Mult_1', 'Log_Prob_Mult_2']].to_numpy(
                 dtype=float
             ),
-            expected_first_probabilities,
+            np.log(expected_first_probabilities),
         )
 
     def test_unique_segment_attribute_rejects_mixed_values(self):

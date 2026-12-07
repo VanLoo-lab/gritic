@@ -76,8 +76,7 @@ class RouteProblem:
         index = {node: i for i, node in enumerate(nodes)}
         gains = tree.timeable_nodes
         self.n_gains = len(gains)
-        gain_index = {node: i for i, node in enumerate(gains)}
-        self._gain_nodes = np.asarray([index[node] for node in gains], dtype=int)
+        self._gain_nodes = tree.event_order.gain_indices
         self._wgd_nodes = np.asarray([index[node] for node in tree.wgd_nodes], dtype=int)
         self.independent_wgd = self.variable_wgd and self._wgd_nodes.size == 0
         self._parents = np.array([
@@ -85,21 +84,9 @@ class RouteProblem:
         ], dtype=int)
         self._children = np.flatnonzero(self._parents >= 0)
         self._child_parents = self._parents[self._children]
-        self._gain_parents = tuple(
-            gain_index.get(tree.node_attributes[node]['Predecessor'], -1) for node in gains
-        )
-
-        # Propagate marker ancestry and descendancy once in topological order.
-        before = np.zeros(len(nodes), dtype=bool)
-        after = np.zeros(len(nodes), dtype=bool)
-        before[self._wgd_nodes] = True
-        after[self._wgd_nodes] = True
-        for i in self._children[::-1]:
-            before[self._parents[i]] |= before[i]
-        for i in self._children:
-            after[i] |= after[self._parents[i]]
-        self._before_wgd = before[self._gain_nodes]
-        self._after_wgd = after[self._gain_nodes]
+        self._gain_parents = tuple(tree.event_order.gain_parents)
+        self._before_wgd = tree.event_order.before_wgd
+        self._after_wgd = tree.event_order.after_wgd
         self._cuts, self._subtree_sizes = _forest_partitions(
             self._gain_parents, tuple(self._before_wgd), tuple(self._after_wgd),
             bool(self._wgd_nodes.size),
@@ -163,6 +150,29 @@ class RouteProblem:
         """Mask out gains pinned by an endpoint WGD atom."""
         w = np.atleast_1d(wgd)[:, None]
         return ~(((w == 0) & self._before_wgd) | ((w == 1) & self._after_wgd))
+
+    def has_empty_detection_support(self):
+        """Prove zero evidence only if no prior slice can produce all observed phases."""
+        # Each open-interval clock has the same forced equalities. At either
+        # endpoint the clock also pins every gain constrained beyond that end.
+        for clock in (0., .5, 1.):
+            if self.route.wgd_status:
+                represented = ((self.wgd_values > 0) & (self.wgd_values < 1)
+                               if clock == .5 else self.wgd_values == clock)
+                if not represented.any():
+                    continue
+            elif clock != .5:
+                continue
+            gains = np.where(self.free_gains([clock]), np.nan, clock)
+            fixed_times = self._all_times(gains, [clock])[0]
+            parent_times = np.zeros_like(fixed_times)
+            parent_times[self._children] = fixed_times[self._child_parents]
+            # Only edges with equal *fixed* endpoint times are necessarily
+            # zero. NaN denotes a free coordinate and retains that edge.
+            possible = self._timing_matrix[fixed_times != parent_times].any(axis=0)
+            if self.mult_probabilities.has_detectable_states(possible):
+                return False
+        return True
 
     @cached_property
     def wgd_log_volumes(self):

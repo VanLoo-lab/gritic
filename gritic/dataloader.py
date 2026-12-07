@@ -1488,6 +1488,8 @@ def generate_segment_ids(cn_table):
         + "-"
         + cn_table['Segment_End'].astype(str)
     )
+    for segment_id in cn_table['Segment_ID'].unique():
+        validation.validate_segment_id(segment_id)
     return cn_table
 
 

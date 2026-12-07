@@ -29,6 +29,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
         return SimpleNamespace(
             sample_id=sample_id,
             sex=None,
+            segments=[],
             get_mutation_table=lambda: pd.DataFrame({
                 'Mutation_ID': ['mutation'],
                 'Segment_ID': ['segment'],
@@ -64,7 +65,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
             get_count_group_likelihood_table=lambda: pd.DataFrame({
                 'Likelihood_Context_ID': [0],
                 'Count_Group_ID': [0],
-                'Prob_Mult_1': [1.0],
+                'Log_Prob_Mult_1': [0.0],
             }),
             get_segment_group_table=lambda: pd.DataFrame({
                 'Segment_ID': ['segment'],
@@ -138,10 +139,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
             note.write_text('keep root file')
             archive = timing / 'other.npz'
             archive.write_bytes(b'keep unmatched archive')
-            with (
-                mock.patch.object(gritictimer, 'get_major_cn_mode', return_value=1),
-                mock.patch.object(gritictimer, '_run_sample', return_value=({}, None)),
-            ):
+            with mock.patch.object(gritictimer, 'get_major_cn_mode', return_value=1):
                 gritictimer.process_sample(sample, sample_dir=output, overwrite=True)
             self.assertIn('Mutation_ID\tSegment_ID', previous.read_text())
             self.assertEqual(note.read_text(), 'keep root file')
@@ -154,7 +152,6 @@ class ProcessSampleGuardTest(unittest.TestCase):
             report = output / 'OPTIONAL_gritic_diagnostics.json'
             with (
                 mock.patch.object(gritictimer, 'get_major_cn_mode', return_value=1),
-                mock.patch.object(gritictimer, '_run_sample', return_value=({}, None)),
                 mock.patch.object(gritictimer, 'RunDiagnostics', side_effect=AssertionError('disabled tracker')),
             ):
                 gritictimer.process_sample(sample, output, write_diagnostics=False)
@@ -175,7 +172,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
                 gritictimer,
                 'get_major_cn_mode',
                 return_value=1,
-            ), mock.patch.object(gritictimer, '_run_sample', return_value=({}, None)) as run_sample:
+            ), mock.patch.object(gritictimer, '_run_sample', wraps=gritictimer._run_sample) as run_sample:
                 with self.assertRaisesRegex(FileExistsError, '--overwrite'):
                     gritictimer.process_sample(
                         sample, sample_dir=sample_output_path, wgd_count=0,

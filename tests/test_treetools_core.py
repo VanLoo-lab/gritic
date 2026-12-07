@@ -1,6 +1,7 @@
 import unittest
 
 import networkx as nx
+import numpy as np
 
 from gritic import treetools
 
@@ -362,11 +363,11 @@ class LossEventExpansionTest(unittest.TestCase):
             for _, attributes in expanded.nodes(data=True)
         ))
 
-    def test_crossing_tolerance_boundaries_are_inclusive_only_above_low_bound(self):
-        tolerance = 1e-7
+    def test_terminal_crossing_uses_strict_dates_and_follows_wgd_at_equality(self):
         for current_timing, expected_loss in (
-            (0.5 - tolerance, False),
-            (0.5 - tolerance / 2, True),
+            (np.nextafter(0.5, 0.), False),
+            (0.5, True),
+            (np.nextafter(0.5, 1.), True),
         ):
             with self.subTest(current_timing=current_timing):
                 tree = nx.DiGraph()
@@ -376,7 +377,6 @@ class LossEventExpansionTest(unittest.TestCase):
                     wgd_timing=0.5,
                     route_timing_summary=[current_timing],
                     node_order=[0],
-                    tol=tolerance,
                 )
                 self.assertEqual(
                     sum(

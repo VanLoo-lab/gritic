@@ -34,8 +34,8 @@ class NormalizedOutputContractTest(unittest.TestCase):
             'count_group_likelihood': pd.DataFrame({
                 'Likelihood_Context_ID': [0, 1],
                 'Count_Group_ID': [0, 1],
-                'Prob_Mult_1': [1.0, 0.4],
-                'Prob_Mult_2': [np.nan, 0.6],
+                'Log_Prob_Mult_1': [0.0, np.log(0.4)],
+                'Log_Prob_Mult_2': [np.nan, np.log(0.6)],
             }),
             'segment_group': pd.DataFrame({
                 'Segment_ID': ['A', 'A', 'B'],
@@ -121,7 +121,7 @@ class NormalizedOutputContractTest(unittest.TestCase):
         self.assertEqual(
             likelihoods.columns.tolist(),
             tableschemas.COUNT_GROUP_LIKELIHOOD_BASE_COLUMNS
-            + ['Prob_Mult_1', 'Prob_Mult_2'],
+            + ['Log_Prob_Mult_1', 'Log_Prob_Mult_2'],
         )
         self.assertEqual(
             segment_groups.columns.tolist(),
@@ -170,8 +170,8 @@ class NormalizedOutputContractTest(unittest.TestCase):
 
     def test_multiplicities_above_context_major_cn_must_be_blank(self):
         sample, mutation_table, tables = self.make_sample()
-        tables['count_group_likelihood'].loc[0, 'Prob_Mult_2'] = 0.1
-        tables['count_group_likelihood'].loc[0, 'Prob_Mult_1'] = 0.9
+        tables['count_group_likelihood'].loc[0, 'Log_Prob_Mult_2'] = 0.1
+        tables['count_group_likelihood'].loc[0, 'Log_Prob_Mult_1'] = np.log(0.9)
 
         with self.assertRaisesRegex(ValueError, 'above a context Major_CN'):
             gritictimer._prepare_group_output_tables(sample, mutation_table)

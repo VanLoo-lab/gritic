@@ -278,7 +278,7 @@ class SampleWideCountGroupingTest(unittest.TestCase):
             first.alt_count_correction_factors,
             second.alt_count_correction_factors,
         ))
-        probability_columns = ['Prob_Mult_1', 'Prob_Mult_2']
+        probability_columns = ['Log_Prob_Mult_1', 'Log_Prob_Mult_2']
         pd.testing.assert_frame_equal(
             first.count_group_table[
                 ['Count_Group_ID'] + probability_columns

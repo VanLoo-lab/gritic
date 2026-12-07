@@ -71,7 +71,7 @@ class RouteTreeBatchEventCountingTest(unittest.TestCase):
                     wgd_timing,
                 )
 
-    def test_batch_preserves_loss_expansion_tolerance_boundaries(self):
+    def test_distinct_event_times_preserve_strict_order_near_wgd(self):
         route_tree = self.make_split_wgd_route()
         node_indices = {
             node: index
@@ -97,9 +97,9 @@ class RouteTreeBatchEventCountingTest(unittest.TestCase):
             route_tree.get_n_events_batch(node_timing, wgd_timing)
         )
 
-        np.testing.assert_array_equal(post_wgd_losses, [0, 1, 2, 1, 0, 0])
+        np.testing.assert_array_equal(post_wgd_losses, [0, 0, 1, 1, 0, 0])
         np.testing.assert_array_equal(pre_wgd_losses, np.zeros(6, dtype=int))
-        np.testing.assert_array_equal(n_events, [2, 3, 4, 3, 2, 2])
+        np.testing.assert_array_equal(n_events, [2, 2, 3, 3, 2, 2])
         self.assert_batch_matches_scalar(route_tree, node_timing, wgd_timing)
 
     def test_non_wgd_batch_matches_scalar_and_marks_losses_unidentifiable(self):
@@ -130,6 +130,20 @@ class RouteTreeBatchEventCountingTest(unittest.TestCase):
         self.assertTrue(np.isnan(pre_wgd_losses).all())
         self.assertTrue(np.isnan(post_wgd_losses).all())
         self.assert_batch_matches_scalar(route_tree, node_timing, wgd_timing)
+
+    def test_same_rank_determines_loss_count_for_tied_gain_at_wgd(self):
+        route = self.make_split_wgd_route()
+        clocks = np.full(2048, .5)
+        times = np.ones((6, len(clocks)))
+        times[[0, 3], :] = clocks
+        ranks, wgd_ranks = route.event_order.ranks(times, clocks, np.random.default_rng(511))
+        # One unmarked copy crosses WGD if the independent split occurs
+        # afterwards. Both resulting copies cross when it occurs beforehand.
+        before = ranks[:, 0] < wgd_ranks
+        self.assertLess(abs(before.mean() - .5), .04)
+        counts, _, post_losses = route.get_n_events_batch(times, clocks, gain_ranks=ranks, wgd_ranks=wgd_ranks)
+        np.testing.assert_array_equal(post_losses, 1 + before)
+        np.testing.assert_array_equal(counts, 2 + post_losses)
 
     def test_empty_batch_returns_empty_arrays(self):
         route_tree = self.make_split_wgd_route()

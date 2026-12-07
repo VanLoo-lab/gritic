@@ -142,16 +142,16 @@ class RouteTreeConstructionTest(unittest.TestCase):
             wgd_status=True,
         )
         np.testing.assert_array_equal(
-            route._post_wgd_loss_node_indices,
+            route.event_order.loss_nodes,
             [1, 5],
         )
         np.testing.assert_array_equal(
-            route._post_wgd_loss_predecessor_indices,
+            route.event_order.loss_parents,
             [0, -1],
         )
-        self.assertEqual(route._post_wgd_loss_node_indices.dtype, np.intp)
+        self.assertEqual(route.event_order.loss_nodes.dtype, np.intp)
         self.assertEqual(
-            route._post_wgd_loss_predecessor_indices.dtype,
+            route.event_order.loss_parents.dtype,
             np.intp,
         )
 

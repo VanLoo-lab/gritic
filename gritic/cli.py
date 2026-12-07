@@ -150,8 +150,8 @@ def build_parser():
         required=True,
         type=validation.validate_sample_id,
         help=(
-            'A cross-platform-safe filename component used for sample '
-            'output filename prefixes.'
+            'A scheduler-safe ASCII sample ID matching [A-Za-z0-9_][A-Za-z0-9_.-]* '
+            'and usable as a portable output filename prefix.'
         ),
     )
     required_arguments.add_argument(
@@ -403,8 +403,8 @@ def build_parser():
         default=defaults.wgd_overlap.width,
         metavar='PROPORTION',
         help=(
-            'Hidden WGD-candidate overlap; changing this can change WGD inference'
-            ' interval width as a proportion greater than 0 and at most 1 '
+            'Probability mass of each candidate segment timing interval used '
+            'to infer WGD. Must be greater than 0 and at most 1 '
             f'(default: {defaults.wgd_overlap.width:g}).'
         ),
     )

@@ -12,7 +12,7 @@ TIMING_REPRESENTATIONS = (
 
 # Read-count and phasing groups are sample-wide dictionaries.  Likelihoods are
 # stored separately for the sparse set of count-group/copy-number contexts that
-# actually occurs.  ``Prob_Mult_*`` and ``Prob_Subclone_*`` columns follow
+# actually occurs.  ``Log_Prob_Mult_*`` and ``Log_Prob_Subclone_*`` columns follow
 # COUNT_GROUP_LIKELIHOOD_BASE_COLUMNS in canonical numeric order.
 COUNT_GROUP_TABLE_COLUMNS = [
     'Sample_ID',
@@ -82,6 +82,7 @@ ROUTE_TABLE_COLUMNS = [
     'Total_CN',
     'N_Mutations',
     'Mutation_Rate',
+    'Inference_Route',
     'Probability',
     'Penalized_Probability',
     'Average_N_Events',
@@ -110,7 +111,9 @@ GAIN_DRAW_COLUMNS = SEGMENT_METADATA_COLUMNS + [
     'Node',
     'Node_Phasing',
     'Gain_Timing',
+    'Gain_Rank',
     'WGD_Timing',
+    'WGD_Rank',
     'Gain_Index',
 ]
 
@@ -118,6 +121,7 @@ ROUTE_DRAW_COLUMNS = SEGMENT_METADATA_COLUMNS + [
     'Posterior_Sample_Index',
     'Route',
     'WGD_Timing',
+    'WGD_Rank',
 ]
 
 SUMMARY_VALUE_COLUMNS = [

@@ -1,4 +1,5 @@
 import unittest
+from copy import copy
 from types import SimpleNamespace
 import numpy as np
 
@@ -108,7 +109,7 @@ class MirrorRouteGuardTest(unittest.TestCase):
                         n_subclones=2,
                     )
 
-    def test_transform_mirror_timing_store_validates_source_node_rows(self):
+    def test_mirror_reuse_validates_source_node_rows(self):
         expected_rows = len(self.source.route_tree.non_phased_node_order)
         invalid_stores = (
             np.empty(3),
@@ -118,19 +119,18 @@ class MirrorRouteGuardTest(unittest.TestCase):
 
         for source_store in invalid_stores:
             with self.subTest(shape=source_store.shape):
+                source = copy(self.source)
+                source.node_timing = source_store
                 with self.assertRaisesRegex(
                     ValueError,
                     'rows must match the source route node order',
                 ):
-                    self.target._transform_mirror_timing_store(
-                        source_store,
-                        self.source,
-                    )
+                    self.target._reuse_fitted_unphased_mirror(source, 0)
 
     def test_reuse_requires_every_fitted_mirror_store(self):
         fitted_values = {
             'log_evidence': -1.0,
-            'node_timing': np.empty((1, 1)),
+            'node_timing': np.empty((len(self.source.route_tree.non_phased_node_order), 1)),
             'wgd_timing_store': np.empty(1),
             'mult_store': np.empty((1, 12)),
             'n_events_store': {},

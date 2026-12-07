@@ -3,17 +3,18 @@ from dataclasses import dataclass
 import warnings
 
 import numpy as np
-from scipy.special import softmax
 
-from gritic import route_smc
+from gritic import route_smc, route_smc_numba
 from gritic.distributiontools import get_interval_bounds
-from gritic.route_inference import ANCESTORS, POPULATIONS, TAIL_PROB, TIMING_TARGET
+from gritic.route_inference import (
+    ANCESTORS, INITIAL_POPULATIONS, POSTERIOR_DRAW_COUNT, TAIL_PROB, TIMING_TARGET, populations_needed,
+    select_population_rows,
+)
 
 
-WGD_DRAW_COUNT = 4096
-_MAX_POPULATIONS = 16
 _MAX_START_CORRELATION = .08
 _PILOT_DRAW_COUNT = 1024
+_CHAIN_BLOCK_SIZE = 64
 _REJUVENATION_CHECKS = (8, 16, 32, 64, 128, 256)
 _CLOCK_PROBS = np.array([.01, .025, .05, .5, .95, .975, .99])
 _CLOCK_TAILS = np.array([.01, .025, .05, .5, .05, .025, .01])
@@ -96,54 +97,74 @@ def _start_correlation(initial, current, cutoffs):
     return float(np.max(np.abs(np.sum(before * after, axis=0)) / denom))
 
 
-def _population_timing_se(populations):
-    """Delete each independent SMC population and evaluate tail-equivalent CDF SE at pooled quantiles."""
-    logz = np.array([pop[0] for pop in populations])
-    lengths = np.array([len(pop[1]) for pop in populations])
-    times = np.concatenate([pop[1][:, 0] for pop in populations])
-    order = np.argsort(times)
-    times = times[order]
-    source = np.repeat(np.arange(len(populations)), lengths)[order]
-    full_mass = (softmax(logz) / lengths)[source]
-    lower_cdf = np.cumsum(full_mass)
-    lower_cdf /= lower_cdf[-1]
-    rev_cdf = np.cumsum(full_mass[::-1])
-    rev_cdf /= rev_cdf[-1]
-    last = len(times) - 1
-    upper_mask = _CLOCK_PROBS > .5
-    cutoffs = np.array([
-        times[max(last - int(np.searchsorted(rev_cdf, tail, side="left")), 0)] if is_upper
-        else times[min(int(np.searchsorted(lower_cdf, tail, side="left")), last)]
-        for is_upper, tail in zip(upper_mask, _CLOCK_TAILS, strict=True)
-    ])
-    low_idx = np.searchsorted(times, cutoffs, side="right") - 1
-    high_idx = np.searchsorted(times, cutoffs, side="left")
-    coverages = []
-    for i in range(len(populations)):
-        leave_out = logz.copy()
-        leave_out[i] = -np.inf
-        w = (softmax(leave_out) / lengths)[source]
-        w /= w.sum()
-        cdf = np.cumsum(w)
-        upper_cdf = np.cumsum(w[::-1])[::-1]
-        low_cov = np.where(low_idx >= 0, cdf[np.maximum(low_idx, 0)], 0.)
-        high_cov = np.where(high_idx <= last, upper_cdf[np.minimum(high_idx, last)], 0.)
-        coverages.append(np.where(upper_mask, high_cov, low_cov))
-    return float(np.max(np.std(coverages, axis=0) * np.sqrt(len(populations) - 1) * _CLOCK_TAIL_SCALE))
+def _population_timing_se(times, origins, population_count):
+    """Delete each source population from the equal-weight draws used for the published clock."""
+    remaining = len(times) - np.bincount(origins, minlength=population_count)
+    if np.any(remaining == 0):
+        return np.inf
+    ordered = np.sort(times)
+    ranks = np.ceil(len(times) * _CLOCK_TAILS).astype(int)
+    upper = _CLOCK_PROBS > .5
+    cutoffs = ordered[np.where(upper, len(times) - ranks, ranks - 1)]
+    coverages = np.empty((population_count, len(cutoffs)))
+    for column, cutoff in enumerate(cutoffs):
+        in_tail = times >= cutoff if upper[column] else times <= cutoff
+        omitted = np.bincount(origins[in_tail], minlength=population_count)
+        coverages[:, column] = (in_tail.sum() - omitted) / remaining
+    return float(np.max(np.std(coverages, axis=0) * np.sqrt(population_count - 1) * _CLOCK_TAIL_SCALE))
 
 
-def _endpoint_chains(problem, populations, weights, factor, count, checkpoints, rng):
-    """Run separately initialized posterior chains, returning one state per chain."""
-    origins = rng.choice(len(populations), size=count, p=weights)
-    gains = np.empty((count, 1))
-    shares = np.empty((count, len(problem.alpha)))
-    for i, (_, times, _, fractions) in enumerate(populations):
-        chosen = origins == i
-        rows = rng.integers(len(times), size=np.count_nonzero(chosen))
-        gains[chosen], shares[chosen] = times[rows], fractions[rows]
+def _endpoint_chains(problem, populations, factor, count, checkpoints, rng):
+    """Start each chain from a distinct terminal SMC row and retain its population identity."""
+    ids = select_population_rows([len(p[1]) for p in populations], count, rng)
+    origins = np.repeat(np.arange(len(populations)), [len(rows) for rows in ids])
+    order = rng.permutation(len(origins))
+    gains = np.concatenate([p[1][rows] for p, rows in zip(populations, ids, strict=True)])[order]
+    shares = np.concatenate([p[3][rows] for p, rows in zip(populations, ids, strict=True)])[order]
     initial = gains[:, 0].copy()
     cutoffs = np.quantile(initial, _CLOCK_PROBS)
-    wgd = np.full(count, np.nan)
+    compiled = route_smc.get_compiled_target(problem)
+    if compiled is not None and compiled[0] == 'pooled':
+        pooled_target = compiled[1]
+        gains = np.ascontiguousarray(gains, dtype=np.float64)
+        shares = np.ascontiguousarray(shares, dtype=np.float64)
+        ll = route_smc_numba.eval_pooled_ll_compiled(pooled_target, gains, shares)
+        blocks = [(start, min(start + _CHAIN_BLOCK_SIZE, len(gains)))
+                  for start in range(0, len(gains), _CHAIN_BLOCK_SIZE)]
+        block_rngs = route_smc_numba.spawn_rngs(rng, len(blocks))
+        parallel = route_smc_numba.get_num_threads() > 1 and len(blocks) > 1
+        prev_step = 0
+        with route_smc_numba.thread_pool(
+            min(route_smc_numba.get_num_threads(), len(blocks)) if parallel else 1
+        ) as executor:
+            for checkpoint in checkpoints:
+                delta = checkpoint - prev_step
+                if executor is not None:
+                    futures = [
+                        executor.submit(
+                            route_smc_numba.advance_pooled_chains_compiled,
+                            problem, pooled_target,
+                            gains[lo:hi], shares[lo:hi], ll[lo:hi],
+                            factor, delta, block_rng, route_smc.UnresolvedRouteFitError,
+                        )
+                        for (lo, hi), block_rng in zip(blocks, block_rngs, strict=True)
+                    ]
+                    for future in futures:
+                        future.result()
+                else:
+                    for (lo, hi), block_rng in zip(blocks, block_rngs, strict=True):
+                        route_smc_numba.advance_pooled_chains_compiled(
+                            problem, pooled_target,
+                            gains[lo:hi], shares[lo:hi], ll[lo:hi],
+                            factor, delta, block_rng, route_smc.UnresolvedRouteFitError,
+                        )
+                prev_step = checkpoint
+                correlation = _start_correlation(initial, gains[:, 0], cutoffs)
+                if correlation <= _MAX_START_CORRELATION:
+                    break
+        return gains[:, 0].copy(), shares, origins[order], prev_step, correlation
+
+    wgd = np.full(len(gains), np.nan)
     ll = problem.log_likelihood(gains, wgd, shares)
     free = problem.free_gains(wgd)
     for step in range(1, checkpoints[-1] + 1):
@@ -152,41 +173,58 @@ def _endpoint_chains(problem, populations, weights, factor, count, checkpoints, 
             correlation = _start_correlation(initial, gains[:, 0], cutoffs)
             if correlation <= _MAX_START_CORRELATION:
                 break
-    return gains[:, 0].copy(), shares, step, correlation
+    return gains[:, 0].copy(), shares, origins[order], step, correlation
 
 
 def _rejuvenate(problem, populations, rng):
-    weights = softmax([logz for logz, _, _, _ in populations])
     # Estimate the proposal from the tempered populations and choose the chain
     # length on a separate pilot. The published chains use a fixed kernel and
     # length independent of their starting values and realized trajectories.
     coordinates = np.concatenate([
         route_smc._coordinates(gains, shares) for _, gains, _, shares in populations
     ])
-    row_weights = np.concatenate([
-        np.full(len(pop[1]), w / len(pop[1])) for w, pop in zip(weights, populations)
-    ])
+    row_weights = np.full(len(coordinates), 1. / len(coordinates))
     factor = route_smc._factor(coordinates, row_weights)
-    _, _, steps, _ = _endpoint_chains(problem, populations, weights, factor, _PILOT_DRAW_COUNT,
-                                      _REJUVENATION_CHECKS, rng)
-    return _endpoint_chains(problem, populations, weights, factor, WGD_DRAW_COUNT, (steps,), rng)
+    _, _, _, steps, _ = _endpoint_chains(problem, populations, factor, _PILOT_DRAW_COUNT,
+                                         _REJUVENATION_CHECKS, rng)
+    return _endpoint_chains(problem, populations, factor, POSTERIOR_DRAW_COUNT, (steps,), rng)
 
 
 def fit_pooled_wgd(problems, rng):
     """Fit a shared clock, returning equal-weight draws and aligned class shares."""
     target = _PooledWGD(problems)
+    compiled = (
+        route_smc.get_compiled_target(target)
+        if route_smc.sample_population is route_smc._ORIG_SAMPLE_POPULATION
+        else None
+    )
+    use_compiled_batch = compiled is not None and compiled[0] == 'pooled'
+    if use_compiled_batch:
+        route_smc_numba.ensure_pooled_kernels_compiled()
     populations = []
-    while len(populations) < _MAX_POPULATIONS:
-        for _ in range(POPULATIONS):
-            populations.append(route_smc.sample_population(target, ANCESTORS, rng))
-        timing_se = _population_timing_se(populations)
-        if timing_se <= .75 * TIMING_TARGET:
-            break
-    times, shares, steps, correlation = _rejuvenate(target, populations, rng)
+    timing_target = .75 * TIMING_TARGET
+    wanted = INITIAL_POPULATIONS
+    with route_smc_numba.thread_pool(None if use_compiled_batch else 1) as executor:
+        while len(populations) < wanted:
+            needed = wanted - len(populations)
+            pop_rngs = route_smc_numba.spawn_rngs(rng, needed)
+            if use_compiled_batch:
+                populations.extend(
+                    route_smc_numba.sample_pooled_wgd_batch_compiled(
+                        target, compiled[1], ANCESTORS, pop_rngs,
+                        route_smc.UnresolvedRouteFitError, executor=executor,
+                    )
+                )
+            else:
+                for pop_rng in pop_rngs:
+                    populations.append(route_smc.sample_population(target, ANCESTORS, pop_rng))
+            times, shares, origins, steps, correlation = _rejuvenate(target, populations, rng)
+            timing_se = _population_timing_se(times, origins, len(populations))
+            wanted = populations_needed(timing_se / timing_target, len(populations))
     diagnostics = dict(ancestors=ANCESTORS, populations=len(populations), draws=len(times),
                        timing_se=timing_se, quantile_probabilities=_CLOCK_PROBS.tolist(),
                        rejuvenation_steps=steps, max_start_correlation=correlation,
-                       met=bool(timing_se <= .75 * TIMING_TARGET and correlation <= _MAX_START_CORRELATION))
+                       met=bool(timing_se <= timing_target and correlation <= _MAX_START_CORRELATION))
     if not diagnostics["met"]:
         warnings.warn(f"Pooled WGD SMC precision target unmet: {diagnostics}", RuntimeWarning)
     return WGDPosterior(times, diagnostics), tuple(target.class_shares(shares))

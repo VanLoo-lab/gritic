@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -139,9 +140,14 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         with mock.patch.object(gritictimer.route_inference, 'solve_routes',
                                side_effect=AssertionError('fitted mirror was sampled again')):
             target.run_sampling(mult_probabilities, subclone_table, None, mirror_route=source)
+            source.run_sampling(mult_probabilities, subclone_table, None, mirror_route=target)
 
+        self.assertIsNone(source.unphased_mirror_source)
+        self.assertIs(target.unphased_mirror_source, source)
         self.assertEqual(target.log_evidence, source.log_evidence)
         self.assertFalse(hasattr(target, 'll_store'))
+        self.assertIs(target.n_events_store, source.n_events_store)
+        self.assertIs(target.wgd_timing_store, source.wgd_timing_store)
         np.testing.assert_array_equal(
             target.mult_store,
             self.expected_mirror_mult(source.mult_store, source.major_cn),
@@ -168,6 +174,7 @@ class BalancedMirrorReuseTest(unittest.TestCase):
             )
         }
         for source_node, target_node in node_map.items():
+            self.assertTrue(np.shares_memory(target.get_node_timing(target_node), source.get_node_timing(source_node)))
             np.testing.assert_array_equal(
                 target.node_timing[target_positions[target_node]],
                 source.node_timing[source_positions[source_node]],
@@ -177,7 +184,11 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         classifier, source, target = self.get_classifier_and_mirror_pair()
 
         classifier.routes = {r.route_id:r for r in (source, target)}
-        classifier.fit_routes(TimingLikelihood(-2.), None, None)
+        with mock.patch.object(gritictimer.route_inference, 'solve_routes',
+                               wraps=gritictimer.route_inference.solve_routes) as solve:
+            classifier.fit_routes(TimingLikelihood(-2.), None, None)
+        solve.assert_called_once()
+        self.assertEqual(set(solve.call_args.args[0]), {min(source.route_id, target.route_id)})
 
         self.assertEqual(
             classifier.route_probabilities[source.route_id],
@@ -190,6 +201,12 @@ class BalancedMirrorReuseTest(unittest.TestCase):
             route.short_id: classifier.route_probabilities[route.route_id]
             for route in classifier.routes.values()
         })
+        fitted, mirrored = sorted((source, target), key=lambda route: route.route_id)
+        self.assertEqual(fitted.inference_method, 'Waste_Free_SMC')
+        self.assertEqual(mirrored.inference_method, 'Unphased_Mirror')
+        table = classifier.get_route_table().set_index('Route')
+        self.assertEqual(table.Inference_Route.to_dict(), {
+            fitted.short_id: fitted.short_id, mirrored.short_id: fitted.short_id})
         with tempfile.TemporaryDirectory() as directory:
             archive_path, manifest_path = timingio.write_timing_archive(
                 timing_dict,
@@ -199,7 +216,33 @@ class BalancedMirrorReuseTest(unittest.TestCase):
             archived = timingio.load_timing_archive(
                 archive_path,
                 manifest_path,
+                expected_inference_routes=table.Inference_Route.to_dict(),
             )
+            with self.assertRaisesRegex(ValueError, 'Inference_Route'):
+                timingio.load_timing_archive(archive_path, expected_inference_routes={
+                    fitted.short_id: fitted.short_id, mirrored.short_id: mirrored.short_id})
+            manifest = json.loads(manifest_path.read_text())
+            entries = {entry['key']['value']: entry['value']
+                       for entry in manifest['hierarchy']['entries']}
+            mirror_entry = entries[mirrored.short_id]
+            self.assertEqual(mirror_entry['type'], 'unphased_mirror')
+            self.assertEqual(mirror_entry['source_route'], fitted.short_id)
+            fields = {entry['key']['value'] for entry in mirror_entry['fields']['entries']}
+            self.assertTrue({'Timing', 'Timing_Rank', 'WGD_Timing', 'WGD_Rank', 'Mult'}.isdisjoint(fields))
+            self.assertEqual(manifest['table_count'], len(timingio.ROUTE_PARTICLE_ARCHIVE_FIELDS) + len(fields))
+            mirror_entry['source_route'] = mirrored.short_id
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, 'fitted source route'):
+                timingio.load_timing_archive(archive_path)
+            mirror_entry['source_route'] = fitted.short_id
+            mirror_entry['source_timing_nodes'][0] = -999
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, 'node mapping'):
+                timingio.load_timing_archive(archive_path)
+            timing_dict[mirrored.short_id].fields['Interval_Multiplicity'][0] += 1
+            timingio.write_timing_archive(timing_dict, directory, 'balanced-segment')
+            with self.assertRaisesRegex(ValueError, 'interval topology'):
+                timingio.load_timing_archive(archive_path)
 
         source_archive = archived[source.short_id]
         target_archive = archived[target.short_id]
@@ -222,23 +265,16 @@ class BalancedMirrorReuseTest(unittest.TestCase):
             target_archive['WGD_Timing'],
             source_archive['WGD_Timing'],
         )
+        np.testing.assert_array_equal(target_archive['WGD_Rank'], source_archive['WGD_Rank'])
         node_map = gritictimer._get_mirror_node_map(
             source.route_tree.main_tree,
             target.route_tree.main_tree,
         )
-        source_columns = dict(zip(
-            source_archive['Timing_Node_ID'].tolist(),
-            source_archive['Timing'].T,
-        ))
-        target_columns = dict(zip(
-            target_archive['Timing_Node_ID'].tolist(),
-            target_archive['Timing'].T,
-        ))
-        for source_node in source.route_tree.timeable_nodes:
-            np.testing.assert_array_equal(
-                target_columns[node_map[source_node]],
-                source_columns[source_node],
-            )
+        for field in ('Timing', 'Timing_Rank'):
+            source_columns = dict(zip(source_archive['Timing_Node_ID'], source_archive[field].T, strict=True))
+            target_columns = dict(zip(target_archive['Timing_Node_ID'], target_archive[field].T, strict=True))
+            for source_node in source.route_tree.timeable_nodes:
+                np.testing.assert_array_equal(target_columns[node_map[source_node]], source_columns[source_node])
 
     def test_repeated_fit_replaces_scalar_evidence_and_stale_probabilities(self):
         classifier, source, target = self.get_classifier_and_mirror_pair()
