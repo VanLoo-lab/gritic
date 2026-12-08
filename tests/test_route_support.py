@@ -1,6 +1,4 @@
-"""Detection support, independent prior retries and endpoint route fits."""
-from types import SimpleNamespace
-
+"""Detection support and endpoint route fits."""
 import numpy as np
 import pytest
 
@@ -8,6 +6,7 @@ from gritic import route_smc
 from gritic.gritictimer import RouteClassifier
 from gritic.route_geometry import RouteProblem
 from gritic.sampletools import MultProbabilityStore
+from tests.smc_stores import mult_store
 
 
 def store_with_detection(corrections):
@@ -58,44 +57,13 @@ def test_detectable_subclones_and_interior_clock_retain_support():
     assert not RouteProblem(route, store, [1., 1.], [0.]).has_empty_detection_support()
 
 
-@pytest.mark.parametrize('clock', [0., 1.])
-def test_unresolved_sampled_route_stops_segment_without_normalizing(clock):
-    opaque = SimpleNamespace(use_major=False, use_minor=False, segment_id='unknown-support',
-                             evaluate_likelihood_array=lambda states: np.full(len(states), -np.inf))
-    fitted = classifier()
+def test_unresolved_sampled_route_stops_segment_without_normalizing():
+    # Only multiplicity two is detectable, and only at a WGD time so rare that no
+    # prior draw reaches it.
+    store = mult_store([.3, .7], [1], 2, 0, correction=[0., 1.], segment_id='unknown-support')
+    fitted = RouteClassifier(2, 0, True, 'Only_WGD', rng=np.random.default_rng(785))
     with pytest.raises(route_smc.UnresolvedRouteFitError, match='in segment unknown-support') as exc:
-        fitted.fit_routes(opaque, None, [clock])
+        fitted.fit_routes(store, None, np.repeat([0., .5], [10**6, 1]))
     assert exc.value.route.inference_method == 'Unresolved_Fit'
     assert exc.value.route.log_evidence is None
     assert fitted.route_probabilities == {}
-
-
-@pytest.mark.parametrize('clock', [0., 1.])
-@pytest.mark.parametrize('retry_hits', [0, 10])
-def test_prior_support_retry_accounts_for_empty_batch(monkeypatch, clock, retry_hits):
-    # Script a narrow-support likelihood missed by the regular initialization.
-    # Only the independent expansion of its second half can find support.
-    sizes = []
-    def draw_prior(n, rng):
-        successes = retry_hits if sizes else 0
-        sizes.append(n)
-        gains = np.zeros((n, 1))
-        gains[:successes] = 1.
-        return gains, np.full(n, np.nan), np.ones((n, 1))
-
-    problem = SimpleNamespace(draw_prior=draw_prior, route=SimpleNamespace(short_id='test-route'),
-                              independent_wgd=False, wgd_values=[clock],
-                              log_likelihood=lambda g, w, s: np.where(g[:, 0] > 0., -3., -np.inf))
-    def stage(problem, population, weights, beta, ancestors, rng):
-        return tuple(array[weights > 0] for array in population)
-
-    monkeypatch.setattr(route_smc, '_stage', stage)
-    if retry_hits:
-        logz, gains, _, _ = route_smc.sample_population(problem, 64, np.random.default_rng(793))
-        np.testing.assert_allclose(logz, -3. + np.log(.5 * retry_hits / 4096))
-        np.testing.assert_equal(gains, np.ones((retry_hits, 1)))
-    else:
-        with pytest.raises(route_smc.UnresolvedRouteFitError, match=f'test-route at WGD time {clock:g}') as exc:
-            route_smc.sample_population(problem, 64, np.random.default_rng(793))
-        assert exc.value.status == 'Unresolved_Fit'
-    assert sizes == [1024, 3584]

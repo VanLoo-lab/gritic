@@ -94,12 +94,14 @@ class TableSchemaContractTest(unittest.TestCase):
             'Segment',
             'Route',
             'Node',
+            'Inference_Route',
             'Node_Phasing',
             'Timing',
             'Timing_Mean',
             'Timing_Std',
             'Timing_CI_Low',
             'Timing_CI_High',
+            'Interval_SE',
         ])
         self.assertEqual(
             tableschemas.NODE_PHASING_LABELS,

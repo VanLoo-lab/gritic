@@ -166,6 +166,28 @@ class RouteTreeBatchEventCountingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same number of samples"):
             route_tree.get_n_events_batch(np.zeros((n_nodes, 2)), np.zeros(3))
 
+    def test_batch_validates_rank_arguments(self):
+        route_tree = self.make_split_wgd_route()
+        n_nodes = len(route_tree.non_phased_node_order)
+        n_gains = len(route_tree.event_order.gain_indices)
+        node_timing = np.zeros((n_nodes, 2))
+        wgd_timing = np.array([0.4, 0.6])
+        valid_gain_ranks = np.ones((2, n_gains), dtype=int)
+        valid_wgd_ranks = np.array([2, 2], dtype=int)
+
+        with self.assertRaisesRegex(ValueError, "provided together"):
+            route_tree.get_n_events_batch(node_timing, wgd_timing, gain_ranks=valid_gain_ranks)
+        with self.assertRaisesRegex(ValueError, "provided together"):
+            route_tree.get_n_events_batch(node_timing, wgd_timing, wgd_ranks=valid_wgd_ranks)
+        with self.assertRaisesRegex(ValueError, "gain_ranks must have shape"):
+            route_tree.get_n_events_batch(
+                node_timing, wgd_timing, gain_ranks=np.ones((2, n_gains + 1), dtype=int), wgd_ranks=valid_wgd_ranks,
+            )
+        with self.assertRaisesRegex(ValueError, "wgd_ranks must have shape"):
+            route_tree.get_n_events_batch(
+                node_timing, wgd_timing, gain_ranks=valid_gain_ranks, wgd_ranks=np.ones((2, 1), dtype=int),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

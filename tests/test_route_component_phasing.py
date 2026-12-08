@@ -79,6 +79,7 @@ class RouteComponentPhasingTest(unittest.TestCase):
             len(route.route_tree.non_phased_node_order),
             3,
         ))
+        route.gain_interval_se = dict.fromkeys(route.route_tree.timeable_nodes, 0.)
         classifier.route_probabilities[route_id] = 1.0
 
         timing_table = classifier.get_timing_table()

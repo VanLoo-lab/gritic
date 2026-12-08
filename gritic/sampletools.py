@@ -21,6 +21,7 @@ DEFAULT_COVERAGE_VAF_QUANTILE = 0.9
 DEFAULT_MIN_SUBCLONE_CCF = 0.01
 DEFAULT_MAX_SUBCLONE_CCF = 0.9
 DEFAULT_MIN_SUBCLONE_FRACTION = 0.1
+MULT_NEGATIVE_TOLERANCE = 1e-12
 
 PHASE_GROUP_ORDER = {
     'non_phased': 0,
@@ -436,6 +437,13 @@ def log_likelihood_numba_parallel(mult_array, mult_states, group_weights):
         log_likelihood_store[i] = log_likelihood
     return log_likelihood_store
 
+def nonnegative_multiplicity_mass(values, *, out=None):
+    """Remove roundoff at zero before normalizing mutation opportunities."""
+    if np.any(values < -MULT_NEGATIVE_TOLERANCE):
+        raise ValueError('Material negative multiplicity mass')
+    return np.maximum(values, 0.0, out=out)
+
+
 def evaluate_likelihood_array_numba(
     full_states,
     non_phased_array,
@@ -443,11 +451,12 @@ def evaluate_likelihood_array_numba(
     group_weights,
     tolerance=1e-8,
 ):
+    full_states = nonnegative_multiplicity_mass(np.asarray(full_states, dtype=float))
     full_states = np.multiply(full_states, reads_correction_array, dtype=float)
     detectable = full_states.sum(axis=1, keepdims=True)
     # At a WGD endpoint, every occupied state can have zero detection
     # probability. Such a state cannot produce the observed called mutations.
-    np.divide(full_states, detectable, out=full_states, where=detectable != 0)
+    np.divide(full_states, detectable, out=full_states, where=detectable > 0)
 
     if not np.allclose(non_phased_array.sum(axis=1), 1., rtol=0., atol=tolerance):
         raise ValueError('Every grouped read likelihood must sum to one')
@@ -456,7 +465,7 @@ def evaluate_likelihood_array_numba(
         np.ascontiguousarray(full_states, dtype=np.float64),
         np.ascontiguousarray(group_weights, dtype=np.int64),
     )
-    likelihood_array[detectable[:, 0] == 0] = -np.inf
+    likelihood_array[detectable[:, 0] <= 0] = -np.inf
 
     return likelihood_array
 
@@ -1005,13 +1014,18 @@ class Segment:
         )
         if mult_proportions is None:
             return np.nan
-        mult_states = np.concatenate([np.arange(self.major_cn)+1,np.ones(self.n_subclones)])
-        
-        mult_states = np.divide(mult_states,self.multiplicity_probabilities.reads_correction_combined_array)
-        mult_correction_factor = np.sum(np.multiply(mult_proportions,mult_states))
-        
-        mutation_rate = self.n_mutations*mult_correction_factor
-        return mutation_rate/self.width
+        multiplicities = np.concatenate([np.arange(1, self.major_cn + 1), np.ones(self.n_subclones)])
+        occupied = mult_proportions > 0
+        detection = self.multiplicity_probabilities.reads_correction_combined_array[occupied]
+        if np.any(detection == 0):
+            return np.inf
+
+        # An inverse detection probability can overflow even when the per-base rate is finite.
+        log_terms = np.log(mult_proportions[occupied]) + np.log(multiplicities[occupied]) - np.log(detection)
+        log_observed_rate = np.log(self.n_mutations / self.width)
+        with np.errstate(under='ignore'):
+            log_correction = np.logaddexp.reduce(log_terms)
+        return np.exp(log_observed_rate + log_correction)
 
     def assign_mutation_groups(self, sample_group_tables=None):
         """Attach this segment to the sample-wide grouping dictionaries."""

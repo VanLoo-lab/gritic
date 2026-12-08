@@ -42,7 +42,6 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
             'mult_store',
             'unphased_mirror_source',
             'density',
-            'density_high',
             'inference_method',
             'smc_precision',
         ):
@@ -95,6 +94,7 @@ class RouteClassifierOutputTest(unittest.TestCase):
         classifier = gritictimer.RouteClassifier(2, 1, False, 'No_WGD')
         route = next(iter(classifier.routes.values()))
         route.log_evidence = 0.0
+        route.gain_interval_se = {0: 0.0080123456789}
         route.node_timing = np.array([
             [0.1, 0.4, 0.9],
             [1.0, 1.0, 1.0],
@@ -110,7 +110,6 @@ class RouteClassifierOutputTest(unittest.TestCase):
         }
         route.run_time = 1.23456
         route.density = 0.8
-        route.density_high = 0.6
         classifier._finalize_fit()
         return classifier, route
 
@@ -149,6 +148,7 @@ class RouteClassifierOutputTest(unittest.TestCase):
         )
         self.assertEqual(len(table), 1)
         self.assertEqual(table.loc[0, 'Route'], route.short_id)
+        self.assertEqual(table.loc[0, 'Inference_Route'], route.short_id)
         self.assertEqual(table.loc[0, 'Node'], 0)
         self.assertEqual(table.loc[0, 'Node_Phasing'], 'Major')
         self.assertEqual(table.loc[0, 'Timing'], 0.4)
@@ -156,6 +156,7 @@ class RouteClassifierOutputTest(unittest.TestCase):
         self.assertEqual(table.loc[0, 'Timing_Std'], 0.33)
         self.assertEqual(table.loc[0, 'Timing_CI_Low'], 0.1)
         self.assertEqual(table.loc[0, 'Timing_CI_High'], 0.9)
+        self.assertEqual(table.loc[0, 'Interval_SE'], 0.0080123456789)
         np.testing.assert_array_equal(
             classifier.get_best_timing(),
             np.array([[0.1, 0.4, 0.9]]),

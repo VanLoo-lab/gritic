@@ -97,12 +97,14 @@ ROUTE_TABLE_COLUMNS = [
 ]
 
 GAIN_TIMING_TABLE_COLUMNS = GAIN_TIMING_KEY_COLUMNS + [
+    'Inference_Route',
     'Node_Phasing',
     'Timing',
     'Timing_Mean',
     'Timing_Std',
     'Timing_CI_Low',
     'Timing_CI_High',
+    'Interval_SE',
 ]
 
 GAIN_DRAW_COLUMNS = SEGMENT_METADATA_COLUMNS + [

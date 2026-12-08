@@ -23,6 +23,7 @@ TIMING_ARCHIVE_FORMAT = 'gritic_timing_archive'
 TIMING_ARCHIVE_SUFFIX = '_timing_dict.npz'
 WGD_TIMING_DRAWS_FILE = 'WGD_timing_draws.tsv'
 WGD_TIMING_DRAWS_COLUMN = 'WGD_Timing'
+WGD_REPORT_DECIMALS = 3
 _WGD_TIMES = ('WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High')
 _WGD_CALL_FIELDS = frozenset((*_WGD_TIMES, 'WGD_Status', 'Major_CN_Mode',
                               'Overlap_Proportion', 'Best_Overlap_Timing'))
@@ -269,6 +270,18 @@ def load_wgd_timing_draws(directory):
             return _validate_wgd_draws(np.asarray(draws, dtype=np.float64))
         except ValueError as error:
             raise ValueError(f'{path}: {error}') from error
+
+
+def load_wgd_draws_and_median(directory, reported_median):
+    """Load the full-precision pooled clock and verify the WGD calling report's median."""
+    reported_median = validate_proportion(reported_median, 'calling-info WGD_Timing')
+    draws = load_wgd_timing_draws(directory)
+    # Match get_wgd_info's quantile calculation even at floating-point rounding ties.
+    median = float(np.quantile(draws, 0.5))
+    if np.round(median, WGD_REPORT_DECIMALS) != np.round(reported_median, WGD_REPORT_DECIMALS):
+        raise ValueError(f'{Path(directory) / WGD_TIMING_DRAWS_FILE}: pooled WGD median {median!r} '
+                         f'disagrees with calling-info WGD_Timing {reported_median!r}')
+    return draws, median
 
 
 def validate_wgd_calling_info(info):

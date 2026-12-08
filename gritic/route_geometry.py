@@ -5,6 +5,8 @@ from functools import cached_property, lru_cache
 import numpy as np
 from scipy.special import xlog1py, xlogy
 
+from gritic.sampletools import nonnegative_multiplicity_mass
+
 
 @lru_cache(maxsize=512)
 def _forest_partitions(parents, before_wgd, after_wgd, has_marker):
@@ -202,14 +204,6 @@ class RouteProblem:
         return ((gains[:, self._before_wgd] <= w).all(axis=1)
                 & (gains[:, self._after_wgd] >= w).all(axis=1))
 
-    def bounds(self, wgd):
-        """Return lower and upper limits of a single gain at each WGD time."""
-        if self.n_gains != 1:
-            raise ValueError("Single-gain bounds require exactly one gain")
-        w = np.asarray(wgd, dtype=float)
-        return (w if self._after_wgd[0] else np.zeros_like(w),
-                w if self._before_wgd[0] else np.ones_like(w))
-
     def _all_times(self, gains, wgd):
         times = np.ones((len(gains), len(self._parents)))
         times[:, self._gain_nodes] = gains
@@ -237,12 +231,15 @@ class RouteProblem:
     def states(self, gains, wgd, shares):
         """Return cumulative node times and the full GRITIC multiplicity states."""
         times = self._all_times(gains, wgd)
-        mults = self._durations(times) @ self._timing_matrix
+        durations = self._durations(times)
+        nonnegative_multiplicity_mass(durations, out=durations)
+        mults = durations @ self._timing_matrix
         m = self.route.major_cn
         for block in (mults[:, :m], mults[:, m:2*m], mults[:, 2*m:]):
             if block.shape[1]:
                 block /= block.sum(axis=1, keepdims=True)
         if self.alpha.size > 1:
+            shares = nonnegative_multiplicity_mass(shares)
             mults *= shares[:, :1]
             mults = np.concatenate((mults, shares[:, 1:]), axis=1)
         return times, mults

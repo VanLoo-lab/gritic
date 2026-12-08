@@ -3,6 +3,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
 import math
+from numbers import Integral
 import threading
 from typing import NamedTuple
 
@@ -10,16 +11,21 @@ import numba
 from numba import njit
 import numpy as np
 
+from gritic.sampletools import MULT_NEGATIVE_TOLERANCE
+
 
 _CHECKPOINT_0 = 8
 _CHECKPOINT_1 = 16
 _CHECKPOINT_2 = 32
 _CHECKPOINT_3 = 64
 _CHECKPOINTS = (_CHECKPOINT_0, _CHECKPOINT_1, _CHECKPOINT_2, _CHECKPOINT_3)
-_MIN_FINAL_CHAIN_STATES = 4096
+_MIN_ANCESTORS = 64
 _ESS_FRACTION = 0.8
 _MAX_CORRELATION = 0.35
 _POOLED_CHAIN_BLOCK_SIZE = 64
+# Gain times are measured on the unit interval. Allow a few rounded operations
+# in forming the chord endpoint and the final displacement.
+GAIN_TIME_ROUNDOFF = 8 * np.finfo(np.float64).eps
 
 _STATUS_OK = 0
 _STATUS_NONFINITE_SHARES = 1
@@ -268,6 +274,15 @@ def _searchsorted_right(arr, value):
     return lo
 
 
+@njit(nogil=True, cache=True, inline='always')
+def _nonnegative_multiplicity_mass(value):
+    if value < 0.0:
+        if value < -MULT_NEGATIVE_TOLERANCE:
+            raise ValueError('Material negative multiplicity mass')
+        return 0.0
+    return value
+
+
 @njit(nogil=True, cache=True)
 def _phase_log_likelihood(raw_mult, block_start, block_len, shares, n_clones,
                           prob_array, corr, weights, state_buf):
@@ -276,29 +291,31 @@ def _phase_log_likelihood(raw_mult, block_start, block_len, shares, n_clones,
         return 0.0
     block_sum = 0.0
     for j in range(block_len):
-        block_sum += raw_mult[block_start + j]
-    clonal_share = shares[0]
+        raw = _nonnegative_multiplicity_mass(raw_mult[block_start + j])
+        state_buf[j] = raw
+        block_sum += raw
+    clonal_share = _nonnegative_multiplicity_mass(shares[0])
     n_sub = n_clones - 1
     n_cols = block_len + n_sub
     detectable = 0.0
-    if block_sum == 0.0:
+    if math.isnan(block_sum) or block_sum <= 0.0:
         return np.nan
     inv_block = clonal_share / block_sum
     for j in range(block_len):
-        val = raw_mult[block_start + j] * inv_block * corr[j]
+        val = state_buf[j] * inv_block * corr[j]
         state_buf[j] = val
         detectable += val
     for s in range(n_sub):
-        val = shares[1 + s] * corr[block_len + s]
+        val = _nonnegative_multiplicity_mass(shares[1 + s]) * corr[block_len + s]
         state_buf[block_len + s] = val
         detectable += val
-    if detectable == 0.0:
-        return -np.inf
     if math.isnan(detectable):
         return np.nan
-    inv_det = 1.0 / detectable
+    if detectable <= 0.0:
+        return -np.inf
+    # A positive subnormal total can have an infinite reciprocal.
     for c in range(n_cols):
-        p = state_buf[c] * inv_det
+        p = state_buf[c] / detectable
         if p < 0.0:
             p = 0.0
         elif p > 1.0:
@@ -351,6 +368,8 @@ def _eval_route_particle_ll(target, gains_row, wgd_val, shares_row,
         dur_buf[i] = times_buf[i]
     for k in range(target.children.shape[0]):
         dur_buf[target.children[k]] -= times_buf[target.child_parents[k]]
+    for i in range(n_nodes):
+        dur_buf[i] = _nonnegative_multiplicity_mass(dur_buf[i])
 
     n_mult_cols = 2 * target.major_cn + target.minor_cn
     for j in range(n_mult_cols):
@@ -573,20 +592,26 @@ def _systematic_parents(weights, m, rng):
     rng.shuffle(perm)
     cdf = np.empty(n, dtype=np.float64)
     total = 0.0
+    active = 0
     for i in range(n):
-        total += weights[perm[i]]
-        cdf[i] = total
-    inv_total = 1.0 / total
-    for i in range(n):
-        cdf[i] *= inv_total
-    cdf[n - 1] = 1.0
+        parent = perm[i]
+        if weights[parent] > 0.0:
+            total += weights[parent]
+            perm[active] = parent
+            cdf[active] = total
+            active += 1
+    if active == 0:
+        raise ValueError("Resampling requires a positive particle weight")
+    for i in range(active):
+        cdf[i] /= total
 
     parents = np.empty(m, dtype=np.int64)
     u = rng.random()
     idx = 0
+    upper = np.nextafter(1.0, 0.0)
     for k in range(m):
-        pos = (k + u) / m
-        while idx < n - 1 and cdf[idx] <= pos:
+        pos = min((k + u) / m, upper)
+        while idx < active - 1 and cdf[idx] <= pos:
             idx += 1
         parents[k] = perm[idx]
     return parents
@@ -656,12 +681,37 @@ def _reflect_scalar(step, lo, hi):
         width = hi - lo
         if width <= 0.0:
             return 0.0
-        two_w = 2.0 * width
-        offset = (step - lo) % two_w
-        if offset < 0.0:
-            offset += two_w
-        other = two_w - offset
-        return lo + (offset if offset < other else other)
+        if step > hi:
+            over = step - hi
+            if over <= width:
+                res = hi - over
+            else:
+                two_w = 2.0 * width
+                if not math.isfinite(two_w):
+                    res = lo
+                else:
+                    rem = over % two_w
+                    if rem < 0.0:
+                        rem += two_w
+                    res = hi - rem if rem <= width else lo + (rem - width)
+        else:
+            over = lo - step
+            if over <= width:
+                res = lo + over
+            else:
+                two_w = 2.0 * width
+                if not math.isfinite(two_w):
+                    res = hi
+                else:
+                    rem = over % two_w
+                    if rem < 0.0:
+                        rem += two_w
+                    res = lo + rem if rem <= width else hi - (rem - width)
+        if res < lo:
+            return lo
+        if res > hi:
+            return hi
+        return res
     if step < lo and math.isinf(hi) and hi > 0.0:
         return 2.0 * lo - step
     if step > hi and math.isinf(lo) and lo < 0.0:
@@ -702,6 +752,8 @@ def _decorrelated(origin, current):
         for i in range(n):
             vb = origin[i, c]
             va = current[i, c]
+            if not (math.isfinite(vb) and math.isfinite(va)):
+                return False
             if vb < min_b:
                 min_b = vb
             if vb > max_b:
@@ -730,9 +782,18 @@ def _decorrelated(origin, current):
             nb2 += db * db
             na2 += da * da
         denom = math.sqrt(nb2) * math.sqrt(na2)
-        if abs(dot) > _MAX_CORRELATION * denom:
+        if not (abs(dot) <= _MAX_CORRELATION * denom):
             return False
     return True
+
+
+@njit(nogil=True, cache=True, inline="always")
+def _bounded_gain_time(value, lower, upper):
+    if value < lower:
+        return lower if lower - value <= GAIN_TIME_ROUNDOFF else np.nan
+    if value > upper:
+        return upper if value - upper <= GAIN_TIME_ROUNDOFF else np.nan
+    return value
 
 
 @njit(nogil=True, cache=True)
@@ -766,6 +827,7 @@ def _gaussian_move_route(target, gains, wgd, shares, ll, beta, factor, free, rng
                 s += factor[j, k] * normals[k]
             direction[j] = s
         step = 2.38 * rng.standard_normal()
+        u = rng.random()
 
         if n_gains > 0:
             for j in range(n_gains):
@@ -797,8 +859,21 @@ def _gaussian_move_route(target, gains, wgd, shares, ll, beta, factor, free, rng
                     if cross < hi:
                         hi = cross
             step = _reflect_scalar(step, lo, hi)
+            feasible = True
             for j in range(n_gains):
-                cand_gains[j] = gains[i, j] + step * direction[j]
+                # Gain columns are in tree order, so the proposed parent
+                # time already respects its own ancestry and WGD bounds.
+                lower = wgd[i] if target.after_wgd[j] else 0.0
+                parent = target.gain_parents[j]
+                if parent >= 0:
+                    lower = max(lower, cand_gains[parent])
+                upper = wgd[i] if target.before_wgd[j] else 1.0
+                cand_gains[j] = _bounded_gain_time(gains[i, j] + step * direction[j], lower, upper)
+                if math.isnan(cand_gains[j]):
+                    feasible = False
+                    break
+            if not feasible:
+                continue
 
         if n_clones > 1:
             log_s0 = math.log(shares[i, 0])
@@ -828,7 +903,6 @@ def _gaussian_move_route(target, gains, wgd, shares, ll, beta, factor, free, rng
             cand_shares[0] = 1.0
             ratio = 0.0
 
-        u = rng.random()
         if ratio == -np.inf:
             continue
         new_ll = _eval_route_particle_ll(
@@ -1110,13 +1184,12 @@ def _sample_route_population_numba(target, ancestors, rng):
             count = step + 1
             if (count == _CHECKPOINT_0 or count == _CHECKPOINT_1
                     or count == _CHECKPOINT_2 or count == _CHECKPOINT_3):
-                if (not is_final) or (count * ancestors >= _MIN_FINAL_CHAIN_STATES):
-                    _fill_features(
-                        cur_gains, cur_wgd, cur_shares, cur_ll,
-                        n_gains, n_clones, update_wgd, current_feat,
-                    )
-                    if _decorrelated(origin_feat, current_feat):
-                        break
+                _fill_features(
+                    cur_gains, cur_wgd, cur_shares, cur_ll,
+                    n_gains, n_clones, update_wgd, current_feat,
+                )
+                if _decorrelated(origin_feat, current_feat):
+                    break
 
         if is_final:
             gains = cur_gains
@@ -1183,7 +1256,10 @@ def _gaussian_move_pooled(pooled, gains, shares, ll, beta, factor, rng,
             lo = -np.inf
             hi = np.inf
         step = _reflect_scalar(step, lo, hi)
-        cand_t = t_cur + step * d0
+        cand_t = _bounded_gain_time(t_cur + step * d0, 0.0, 1.0)
+        u = rng.random()
+        if math.isnan(cand_t):
+            continue
 
         if n_clones > 1:
             log_s0 = math.log(shares[i, 0])
@@ -1213,7 +1289,6 @@ def _gaussian_move_pooled(pooled, gains, shares, ll, beta, factor, rng,
             cand_shares[0] = 1.0
             ratio = 0.0
 
-        u = rng.random()
         if ratio == -np.inf:
             continue
         new_ll = _eval_pooled_particle_ll(
@@ -1565,9 +1640,17 @@ def check_status(status, problem, ancestors, unresolved_error_cls):
     raise RuntimeError(f"Unknown Numba SMC status code: {status}")
 
 
+def validate_ancestors(ancestors):
+    """Require an integer ancestor count meeting the SMC minimum budget."""
+    if isinstance(ancestors, bool) or not isinstance(ancestors, Integral) or ancestors < _MIN_ANCESTORS:
+        raise ValueError(f"At least {_MIN_ANCESTORS} integer ancestors are required")
+    return int(ancestors)
+
+
 def sample_route_population_compiled(problem, target, ancestors, rng, unresolved_error_cls):
+    ancestors = validate_ancestors(ancestors)
     ensure_route_kernel_compiled()
-    status, logz, gains, wgd, shares = _sample_route_population_numba(target, int(ancestors), rng)
+    status, logz, gains, wgd, shares = _sample_route_population_numba(target, ancestors, rng)
     check_status(status, problem, ancestors, unresolved_error_cls)
     return float(logz), gains, wgd, shares
 
@@ -1593,8 +1676,8 @@ def sample_pooled_wgd_batch_compiled(problem, pooled_target, ancestors, pop_rngs
     identical across ``T = 1, 2, ..., N`` while saturating all worker threads even
     when fewer than ``N`` populations are requested in a round.
     """
+    ancestors = validate_ancestors(ancestors)
     ensure_pooled_kernels_compiled()
-    ancestors = int(ancestors)
     pop_rngs = list(pop_rngs)
     if not pop_rngs:
         return []
@@ -1731,10 +1814,7 @@ def sample_pooled_wgd_batch_compiled(problem, pooled_target, ancestors, pop_rngs
             st['path_shares'] = empty_path_3d
             st['path_ll'] = empty_path_2d
         st['stage_rngs'] = spawn_rngs(st['rng'], n_blocks)
-        st['checkpoints'] = tuple(
-            cp for cp in _CHECKPOINTS
-            if (not is_final) or (cp * ancestors >= _MIN_FINAL_CHAIN_STATES)
-        )
+        st['checkpoints'] = _CHECKPOINTS
         st['cp_index'] = 0
         st['prev_count'] = 1
         st['phase'] = 'stage'
@@ -1877,13 +1957,13 @@ def get_num_threads():
 @contextmanager
 def thread_pool(max_workers=None):
     """Reuse one ThreadPoolExecutor across phases without nesting pools."""
-    existing = _ACTIVE_EXECUTOR.get()
-    if existing is not None:
-        yield existing
-        return
     workers = get_num_threads() if max_workers is None else int(max_workers)
     if workers <= 1:
         yield None
+        return
+    existing = _ACTIVE_EXECUTOR.get()
+    if existing is not None:
+        yield existing
         return
     with ThreadPoolExecutor(max_workers=workers) as executor:
         token = _ACTIVE_EXECUTOR.set(executor)

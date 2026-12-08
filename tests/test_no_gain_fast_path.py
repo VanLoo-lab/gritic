@@ -10,6 +10,7 @@ from gritic.tableschemas import (
     TIMING_REPRESENTATION_COLUMN,
     UNIFORM_NO_GAIN_REPRESENTATION,
 )
+from tests.smc_stores import favouring
 
 
 def make_multiplicity_probabilities(*, minor_cn, n_subclones):
@@ -112,23 +113,19 @@ class UniformNoGainFitTest(unittest.TestCase):
             classifier.fit_routes(store, None, [1.])
 
     def test_marked_zero_gain_route_samples_empirical_wgd_posterior(self):
-        class Likelihood:
-            use_major = use_minor = False
-
-            def evaluate_likelihood_array(self, states):
-                return np.log1p(6 * states[:, 1])
-
+        # Likelihood (1 + 6 * multiplicity-two share) / 8.
+        likelihood_store = favouring(1, 6., 2, 0)
         dates = np.array([.2, .2, .8])
         classifier = gritictimer.RouteClassifier(
             2, 0, True, 'Only_WGD', rng=np.random.default_rng(58031),
         )
-        classifier.fit_routes(Likelihood(), None, dates)
+        classifier.fit_routes(likelihood_store, None, dates)
         route, = classifier.routes.values()
         self.assertEqual(route.inference_method, 'Waste_Free_SMC')
         # Before this duplication a mutation has multiplicity two. After it,
         # two copies accumulate multiplicity-one mutations.
         likelihood = 1 + 6 * dates / (2 - dates)
-        self.assertAlmostEqual(np.exp(route.log_evidence), likelihood.mean(), delta=.07)
+        self.assertAlmostEqual(np.exp(route.log_evidence), likelihood.mean() / 8, delta=.07 / 8)
         self.assertAlmostEqual(np.mean(route.wgd_timing_store == .8),
                                likelihood[-1] / likelihood.sum(), delta=.035)
         np.testing.assert_array_equal(route.get_node_timing(route.route_tree.wgd_nodes[0]),
@@ -160,7 +157,6 @@ class UniformNoGainFitTest(unittest.TestCase):
         route = next(iter(classifier.routes.values()))
         self.assertIsNone(route.clone_share_store)
         self.assertEqual(route.density, 1.0)
-        self.assertEqual(route.density_high, 1.0)
         self.assertIsNone(classifier.get_timing_dict())
         route_table = classifier.get_route_table()
         self.assertEqual(

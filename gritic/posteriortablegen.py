@@ -269,7 +269,7 @@ def _validate_gain_timing_table(gain_timing_table, route_table, sample_id):
 
     _validate_identifiers(
         gain_timing_table,
-        GAIN_TIMING_KEY_COLUMNS,
+        [*GAIN_TIMING_KEY_COLUMNS, 'Inference_Route'],
         'gain timing table',
     )
     unexpected_sample_ids = sorted(
@@ -335,6 +335,32 @@ def _validate_gain_timing_table(gain_timing_table, route_table, sample_id):
             'The gain timing table contains routes absent from the route '
             f'table: {_format_keys(unexpected_routes)}'
         )
+
+    if 'Inference_Route' in route_table.columns:
+        route_inference = dict(
+            zip(
+                route_table[ROUTE_KEY_COLUMNS].itertuples(index=False, name=None),
+                route_table['Inference_Route'],
+                strict=True,
+            )
+        )
+        mismatched = sorted({
+            key
+            for key, inference_route in zip(
+                gain_timing_table[GAIN_TIMING_KEY_COLUMNS[:3]].itertuples(
+                    index=False,
+                    name=None,
+                ),
+                gain_timing_table['Inference_Route'],
+                strict=True,
+            )
+            if route_inference[key] != inference_route
+        }, key=str)
+        if mismatched:
+            raise ValueError(
+                'The gain timing table Inference_Route disagrees with the route '
+                f'table for: {_format_keys(mismatched)}'
+            )
 
     uniform_segment_keys = set(
         route_table.loc[
@@ -980,6 +1006,9 @@ def _validate_draw_tables(gain_draw_table, route_draw_table):
         raise ValueError(
             'Every gain draw must reference a draw in the route draw table'
         )
+    no_gain_draws = ~ledger.index.isin(gain_keys)
+    if (ledger.loc[no_gain_draws, 'WGD_Rank'] > 1).any():
+        raise ValueError('WGD_Rank must be one when WGD is the only event in a draw')
     if not np.array_equal(
         matching['Route'].to_numpy(),
         gain_draw_table['Route'].to_numpy(),

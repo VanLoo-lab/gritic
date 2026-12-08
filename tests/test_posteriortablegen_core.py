@@ -155,6 +155,7 @@ def make_gain_timing_row(
     segment_id='segment',
     route='route-a',
     node=10,
+    inference_route=None,
     node_phasing='Major',
 ):
     return {
@@ -162,12 +163,14 @@ def make_gain_timing_row(
         'Segment': segment_id,
         'Route': route,
         'Node': node,
+        'Inference_Route': route if inference_route is None else inference_route,
         'Node_Phasing': node_phasing,
         'Timing': 0.5,
         'Timing_Mean': 0.5,
         'Timing_Std': 0.2,
         'Timing_CI_Low': 0.2,
         'Timing_CI_High': 0.8,
+        'Interval_SE': 0.005,
     }
 
 
@@ -520,6 +523,7 @@ class InputTableValidationTest(unittest.TestCase):
             ('Segment', None),
             ('Route', ' '),
             ('Node', np.nan),
+            ('Inference_Route', ''),
         ):
             with self.subTest(column=column):
                 gains = timing_table([make_gain_timing_row()])
@@ -545,6 +549,10 @@ class InputTableValidationTest(unittest.TestCase):
         cases.append((
             timing_table([make_gain_timing_row(route='missing')]),
             'routes absent',
+        ))
+        cases.append((
+            timing_table([make_gain_timing_row(inference_route='other-route')]),
+            'Inference_Route disagrees',
         ))
         for gains, message in cases:
             with self.subTest(message=message):
@@ -1287,6 +1295,7 @@ class PosteriorDrawValidationAndSummaryTest(unittest.TestCase):
 
     def test_single_gain_draw_has_zero_posterior_standard_deviation(self):
         gain_draws, route_draws = self.valid_tables()
+        route_draws.loc[1:, 'WGD_Rank'] = 1
         result = posteriortablegen.get_segment_posterior_table_summary(
             gain_draws.iloc[[0]],
             route_draws,
@@ -1372,6 +1381,14 @@ class PosteriorDrawValidationAndSummaryTest(unittest.TestCase):
         route_only['WGD_Rank'] = 2
         with self.assertRaisesRegex(ValueError, 'WGD_Rank must be one'):
             posteriortablegen.get_sample_posterior_table_summary(pd.DataFrame(columns=GAIN_DRAW_COLUMNS), route_only)
+
+        gain_draws, route_draws = self.valid_tables()
+        mixed_zero_gain = pd.concat(
+            [route_draws, pd.DataFrame([make_route_draw(posterior_index=99, wgd_rank=2)], columns=ROUTE_DRAW_COLUMNS)],
+            ignore_index=True,
+        )
+        with self.assertRaisesRegex(ValueError, 'WGD_Rank must be one'):
+            posteriortablegen._validate_draw_tables(gain_draws, mixed_zero_gain)
 
     def test_sample_summary_rejects_invalid_threshold_and_metadata(self):
         gain_draws, route_draws = self.valid_tables()

@@ -65,7 +65,7 @@ class FusedLikelihoodEquivalenceTest(unittest.TestCase):
         ])
         full_states = np.array([
             [0.30, 0.25, 0.20, 0.25],
-            [1.20, -0.10, 0.40, 0.25],
+            [0.35, 0.00, 0.40, 0.25],
             [0.00, 0.25, 0.50, 0.25],
         ])
         reads_correction_array = np.array([0.25, 0.75, 0.50, 1.00])
@@ -126,7 +126,7 @@ class FusedLikelihoodEquivalenceTest(unittest.TestCase):
         )
         full_states = np.array([
             [0.15, 0.25, 0.60, 0.40, 0.35, 0.25, 0.80, 0.20, 0.45],
-            [1.10, -0.20, 0.25, 0.55, 0.20, 0.25, 0.30, 0.70, 0.35],
+            [0.40, 0.00, 0.25, 0.20, 0.20, 0.25, 0.30, 0.35, 0.35],
         ])
 
         expected = reference_array_likelihood(

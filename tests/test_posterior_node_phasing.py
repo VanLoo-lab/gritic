@@ -32,12 +32,14 @@ class PosteriorNodePhasingValidationTest(unittest.TestCase):
                 'Segment': 'segment',
                 'Route': 'route',
                 'Node': node,
+                'Inference_Route': 'route',
                 'Node_Phasing': label,
                 'Timing': 0.5,
                 'Timing_Mean': 0.5,
                 'Timing_Std': 0.15,
                 'Timing_CI_Low': 0.25,
                 'Timing_CI_High': 0.75,
+                'Interval_SE': 0.005,
             })
         return pd.DataFrame(rows, columns=GAIN_TIMING_TABLE_COLUMNS)
 

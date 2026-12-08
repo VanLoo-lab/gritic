@@ -135,7 +135,6 @@ class MirrorRouteGuardTest(unittest.TestCase):
             'mult_store': np.empty((1, 12)),
             'n_events_store': {},
             'density': 1.0,
-            'density_high': 1.0,
         }
         original_values = {
             name: getattr(self.source, name, None)

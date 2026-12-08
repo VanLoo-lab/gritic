@@ -7,14 +7,14 @@ import warnings
 import numpy as np
 from scipy.special import expit, logsumexp, softmax
 
-from gritic import route_smc, route_smc_numba
+from gritic import route_smc_numba
 from gritic.route_smc import sample_population
 
 
 # At equal odds, a change of .075 nat changes either probability by .01875
 # to first order. Use this probability scale across the posterior.
 ROUTE_PROBABILITY_TARGET = .075 / 4
-TIMING_TARGET = .005
+TIMING_TARGET = .008
 ANCESTORS = 512
 INITIAL_POPULATIONS = 4
 MAX_POPULATIONS = 16
@@ -33,55 +33,59 @@ def populations_needed(ratio, current):
 
 
 def _segment_precision_ratio(diagnostics):
+    timing_se = diagnostics['timing_se']
     return np.max((
         diagnostics['leading_pair_probability_se'] / ROUTE_PROBABILITY_TARGET,
         diagnostics['max_probability_se'] / ROUTE_PROBABILITY_TARGET,
-        diagnostics['timing_se'] / TIMING_TARGET,
+        0. if timing_se is None else timing_se / TIMING_TARGET,
     ))
 
 
 def select_population_rows(sizes, count, rng):
-    """Keep all endpoints up to count, then sample without replacement across populations."""
+    """Draw a uniform subset of joint endpoints and return local indices by population."""
     sizes = np.asarray(sizes, dtype=np.intp)
-    total = sizes.sum()
+    total = int(sizes.sum())
+    if count <= 0:
+        return [np.empty(0, dtype=np.intp) for _ in sizes]
     if total <= count:
-        return [np.arange(size) for size in sizes]
-    # Give each population its floor or ceiling share of rows using a common
-    # random offset. Integer boundaries keep the quota exact for any offset.
-    boundaries = (np.cumsum(sizes) * count + rng.integers(total)) // total
-    counts = np.diff(boundaries, prepend=0)
-    return [np.arange(size) if n == size else rng.choice(size, size=n, replace=False)
-            for size, n in zip(sizes, counts, strict=True)]
+        return [np.arange(size, dtype=np.intp) for size in sizes]
+    selected = np.sort(rng.choice(total, size=count, replace=False))
+    boundaries = np.cumsum(sizes)
+    blocks = np.split(selected, np.searchsorted(selected, boundaries[:-1]))
+    return [rows - start for rows, start in zip(blocks, boundaries - sizes, strict=True)]
 
 
 def _endpoints(values):
-    """Inclusive 2.5% endpoints read from either end of an equal-weight empirical distribution."""
+    """Inclusive 2.5% endpoints of an equal-weight empirical distribution."""
     last = len(values) - 1
     rank = math.ceil(TAIL_PROB * len(values)) - 1
     ordered = np.partition(values, (rank, last - rank), axis=0)
     return ordered[rank], ordered[last - rank]
 
 
-def _mixture_endpoints(earliest, weights):
-    """Find the exact tail cutoffs of the full route-weighted earliest-gain mixture."""
+def _mixture_endpoints(earliest, route_weights):
+    """Combine equal-weight rows within each route using the route posterior probabilities."""
     if len(earliest) == 1:
         return _endpoints(earliest[0])
-    dates = np.concatenate(earliest)
-    mass = np.concatenate([np.full(len(times), weight / len(times))
-                           for times, weight in zip(earliest, weights, strict=True)])
-    order = np.argsort(dates)
-    weights = mass[order]
-    tail = TAIL_PROB * weights.sum()
-    lower = np.searchsorted(np.cumsum(weights), tail)
-    upper = np.searchsorted(np.cumsum(weights[::-1]), tail)
-    return dates[order[lower]], dates[order[-1 - upper]]
+    values = np.concatenate(earliest)
+    weights = np.concatenate([np.full(len(times), weight / len(times))
+                              for times, weight in zip(earliest, route_weights, strict=True)])
+    if weights.min() == weights.max():
+        return _endpoints(values)
+    order = np.argsort(values, kind='mergesort')
+    w = weights[order]
+    total = w.sum()
+    tail = TAIL_PROB * total
+    lower = min(int(np.searchsorted(np.cumsum(w), tail)), len(order) - 1)
+    upper = min(int(np.searchsorted(np.cumsum(w[::-1]), tail)), len(order) - 1)
+    return values[order[lower]], values[order[-1 - upper]]
 
 
 def _tail_coverages(values, sizes, endpoints):
-    """Inclusive tail probabilities in the archive and after dropping each source population."""
+    """Inclusive tail probabilities in the pool and after dropping each source population."""
     low, high = endpoints
     hits = np.stack((values <= low, values >= high), axis=-1)
-    # The archived rows are contiguous by source population, including any empty blocks.
+    # Rows are contiguous by source population, including any empty blocks.
     boundaries = np.cumsum(sizes)
     cumulative = np.cumsum(hits, axis=0)[np.maximum(boundaries - 1, 0)]
     cumulative[boundaries == 0] = 0
@@ -97,19 +101,19 @@ class RoutePool:
         self.rng = rng
         self.archive_size = archive_size
         self.gain_count = None
+        self.gain_interval_se = np.empty(0)
         self.track_wgd = bool(getattr(problem, "variable_wgd", False)
                               and not problem.independent_wgd)
         self.logz = []
         self.populations = []
         self._archive = None
-        self.population_counts = None
         self.seconds = 0.
 
     def record_population(self, logz, gains, wgd, shares, seconds):
         self.logz.append(logz)
         self.populations.append((gains, wgd, shares))
         self.gain_count = gains.shape[1]
-        self._archive = self.population_counts = None
+        self._archive = None
         self.seconds += seconds
 
     def add_population(self, ancestors, *, rng=None):
@@ -119,11 +123,16 @@ class RoutePool:
         )
         self.record_population(logz, gains, wgd, shares, time.perf_counter() - start)
 
+    def endpoints(self):
+        """All terminal chain endpoints across completed populations, with counts per population."""
+        sizes = np.array([len(draws[0]) for draws in self.populations], dtype=np.intp)
+        draws = tuple(np.concatenate(arrays) for arrays in zip(*self.populations, strict=True))
+        return draws, sizes
+
     def archive(self):
         if self._archive is None:
             sizes = [len(draws[0]) for draws in self.populations]
             rows = select_population_rows(sizes, self.archive_size, self.rng)
-            self.population_counts = np.array([len(idx) for idx in rows])
             self._archive = tuple(np.concatenate([array[idx] for array, idx in zip(arrays, rows, strict=True)])
                                   for arrays in zip(*self.populations, strict=True))
         return self._archive
@@ -175,6 +184,9 @@ def _precision(pools, fixed, prior_weights, *, ancestors=ANCESTORS):
     pair_probability_se = float(np.sqrt(pair_probability_variance))
 
     gain_indices = [i for i, key in enumerate(keys) if key in pools and pools[key].gain_count]
+    timing_quantities = ['labeled_gain_times', 'earliest_gain_time'] if gain_indices else []
+    if any(key in pools and pools[key].track_wgd for key in keys):
+        timing_quantities.append('wgd_time')
     gain_weights = np.zeros_like(logz)
     if gain_indices:
         gain_weights[:, gain_indices] = softmax(scores[:, gain_indices], axis=1)
@@ -186,15 +198,19 @@ def _precision(pools, fixed, prior_weights, *, ancestors=ANCESTORS):
         pool = pools.get(key)
         if pool is None or not (pool.gain_count or pool.track_wgd):
             continue
-        gains, wgd, _ = pool.archive()
-        sizes = pool.population_counts
-        # A deletion that removes every retained date cannot estimate timing precision.
-        if np.count_nonzero(sizes) == 1:
+        (gains, wgd, _), sizes = pool.endpoints()
+        # A deletion that removes every available date cannot estimate timing precision.
+        if np.count_nonzero(sizes) <= 1:
             undefined_timing = True
-            break
+            pool.gain_interval_se = np.full(pool.gain_count, np.nan)
+            continue
         if pool.gain_count:
             coverage = _tail_coverages(gains, sizes, _endpoints(gains))
-            labeled_variance += gain_weights[0, i] * np.mean(jackknife_changes(coverage) ** 2)
+            squared_changes = jackknife_changes(coverage) ** 2
+            # Keep the larger endpoint SE for each labeled gain before combining
+            # gains, tails and routes for the segment stopping decision.
+            pool.gain_interval_se = np.sqrt(squared_changes.mean(axis=0).max(axis=-1))
+            labeled_variance += gain_weights[0, i] * squared_changes.mean()
             earliest.append(gains.min(axis=1))
             earliest_sizes.append(sizes)
         if pool.track_wgd:
@@ -206,11 +222,14 @@ def _precision(pools, fixed, prior_weights, *, ancestors=ANCESTORS):
         for i, dates, sizes in zip(gain_indices, earliest, earliest_sizes, strict=True):
             mixture += gain_weights[:, i, None] * _tail_coverages(dates, sizes, cutoffs)
         mixture_variance = np.mean(jackknife_changes(mixture) ** 2)
-    timing_se = np.inf if undefined_timing else float(np.sqrt(max(labeled_variance, mixture_variance, wgd_variance)))
+    timing_se = None
+    if timing_quantities:
+        timing_se = np.inf if undefined_timing else float(np.sqrt(max(labeled_variance, mixture_variance, wgd_variance)))
     diagnostics = dict(ancestors=int(ancestors), populations=count, leading_fit_ids=[keys[i] for i in leading],
                        odds_se=float(np.sqrt(odds_variance)), all_pairs_odds_se=float(np.sqrt(all_pairs_variance)),
                        leading_pair_probability_se=pair_probability_se, max_probability_se=probability_se,
-                       timing_se=timing_se)
+                       timing_se=timing_se, timing_quantities=timing_quantities,
+                       clone_share_precision_assessed=False)
     diagnostics['met'] = bool(_segment_precision_ratio(diagnostics) <= 1.)
     return diagnostics
 
@@ -247,20 +266,12 @@ def _finalize_pools(pools, diagnostics, diagnostic_seconds):
         logz = logsumexp(pool.logz) - np.log(len(pool.logz))
         draws = pool.archive()
         seconds = pool.seconds + diagnostic_seconds / len(pools) + (time.perf_counter() - start)
-        results[key] = (logz, *draws, seconds)
+        results[key] = (logz, *draws, pool.gain_interval_se, seconds)
     return results, diagnostics
 
 
-def _can_parallelize(problem_groups):
-    if sample_population is not _ORIG_SAMPLE_POPULATION:
-        return False
-    if route_smc_numba.get_num_threads() <= 1:
-        return False
-    for problems in problem_groups:
-        for problem in problems.values():
-            if route_smc.get_compiled_target(problem) is None:
-                return False
-    return True
+def _can_parallelize():
+    return route_smc_numba.get_num_threads() > 1
 
 
 def _drain_and_raise_first(ordered_futures, in_flight):
@@ -282,12 +293,12 @@ def solve_routes(problems, fixed, prior_weights, archive_size):
     can share a fitted key and retain their individual prior weights.
     """
     pools = _make_pools(problems, archive_size)
-    parallel = _can_parallelize((problems,))
+    parallel = _can_parallelize()
     if parallel:
         route_smc_numba.ensure_route_kernel_compiled()
     current, wanted = 0, INITIAL_POPULATIONS
     diagnostic_seconds = 0.
-    max_round_tasks = INITIAL_POPULATIONS * len(pools)
+    max_round_tasks = max(INITIAL_POPULATIONS, MAX_POPULATIONS - INITIAL_POPULATIONS) * len(pools)
     with route_smc_numba.thread_pool(
         min(route_smc_numba.get_num_threads(), max(1, max_round_tasks)) if parallel else 1
     ) as executor:
@@ -346,11 +357,7 @@ def solve_segment_batch(segment_specs, archive_size):
     segment_specs = list(segment_specs)
     if not segment_specs:
         return []
-    if (
-        len(segment_specs) == 1
-        or solve_routes is not _ORIG_SOLVE_ROUTES
-        or not _can_parallelize(spec[0] for spec in segment_specs)
-    ):
+    if len(segment_specs) == 1 or not _can_parallelize():
         return [
             solve_routes(problems, fixed, prior_weights, archive_size)
             for problems, fixed, prior_weights in segment_specs
@@ -466,7 +473,3 @@ def solve_segment_batch(segment_specs, archive_size):
         if state['unmet_warning'] is not None:
             warnings.warn(state['unmet_warning'], RuntimeWarning, stacklevel=2)
     return [state['result'] for state in states]
-
-
-_ORIG_SAMPLE_POPULATION = sample_population
-_ORIG_SOLVE_ROUTES = solve_routes

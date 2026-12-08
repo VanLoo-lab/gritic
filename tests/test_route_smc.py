@@ -1,224 +1,191 @@
-import unittest
-from unittest.mock import patch
-
+"""The compiled SMC sampler against answers computed another way."""
 import numpy as np
+import pytest
 from scipy.special import logsumexp
 
-from gritic import route_smc
+from gritic import route_smc, route_smc_numba
 from gritic.gritictimer import RouteClassifier
-from gritic.route_geometry import RouteProblem
+from gritic.route_geometry import EmpiricalWGD, RouteProblem
+from gritic.wgd_posterior import fit_pooled_wgd
+from tests.smc_stores import favouring, mult_store
 
 
-def marked_route_problem(route_id, atoms):
-    routes = RouteClassifier(4, 0, True, "Default", rng=np.random.default_rng(93)).routes
-    route, = [r for r in routes.values() if r.short_id == route_id]
-    return RouteProblem(route, None, [2., 3.], atoms)
+def route_problem(copy_number, route_id, store, alpha, wgd):
+    routes = RouteClassifier(*copy_number, True, "Default", rng=np.random.default_rng(93)).routes
+    route, = [r for r in routes.values() if route_id is None or r.short_id == route_id]
+    return RouteProblem(route, store, alpha, wgd)
 
 
-def pre_wgd_gain_problem():
-    """One pre-WGD gain and two clone shares with analytic posterior moments."""
-    problem = marked_route_problem("63a90ee3a", [0., .25, .25, .6, 1.])
-
-    def log_likelihood(gains, wgd, shares):
-        return np.log(.2 + gains[:, 0]) + 2*np.log(shares[:, 1])
-
-    problem.log_likelihood = log_likelihood
-    return problem
-
-
-class EmptyProblem:
-    n_gains = 0
-    alpha = np.ones(1)
-    variable_wgd = False
-    independent_wgd = False
-
-    def draw_prior(self, n, rng):
-        return np.empty((n, 0)), np.full(n, np.nan), np.ones((n, 1))
-
-    def free_gains(self, wgd):
-        return np.empty((len(wgd), 0), dtype=bool)
-
-    def log_likelihood(self, gains, wgd, shares):
-        return np.full(len(wgd), -1e7)
+def brute_force(problem, rng, draws=400_000):
+    """Evidence and posterior means by weighting prior draws at each WGD time."""
+    log_z, gains, shares = [], [], []
+    for time in problem.wgd_values:
+        single = RouteProblem(problem.route, problem.mult_probabilities, problem.alpha, np.array([time]))
+        particle_gains, wgd, particle_shares = single.draw_prior(draws, rng)
+        ll = single.log_likelihood(particle_gains, wgd, particle_shares)
+        weights = np.exp(ll - logsumexp(ll))
+        log_z.append(logsumexp(ll) - np.log(draws))
+        gains.append(weights @ particle_gains)
+        shares.append(weights @ particle_shares)
+    joint = np.log(problem.wgd_probs) + log_z
+    atoms = np.exp(joint - logsumexp(joint))
+    return logsumexp(joint), atoms, atoms @ gains, atoms @ shares
 
 
-class RouteSMCTest(unittest.TestCase):
-    def test_reflection_repeated_half_line_and_fixed_chords(self):
-        steps = np.array([-3.5, 5.5, 4., -4., 12., -100., .25])
-        low = np.array([-1., -1., -np.inf, -1., -np.inf, 0., -1.])
-        high = np.array([1., 1., 1., np.inf, np.inf, 0., 1.])
-        np.testing.assert_allclose(route_smc._reflect(steps, low, high),
-                                   [.5, .5, -2., 2., 12., 0., .25])
+def test_route_posterior_matches_brute_force():
+    # One gain is tied to each side of WGD, a third can fall on either side, the
+    # three WGD times have unequal masses and a subclone share is unknown.
+    rows = np.ones((5, 5)) + 7 * np.eye(5)
+    store = mult_store(rows, [6, 3, 2, 2, 2], 4, 2, 1)
+    atoms = EmpiricalWGD(np.repeat([.05, .4, .95], [2, 1, 7]))
+    problem = route_problem((4, 2), "d0cb357ea", store, [1.8, 1.2], atoms)
+    log_z, wgd_probs, gains, shares = brute_force(problem, np.random.default_rng(7))
 
-    def test_tempered_evidence_and_joint_posterior_on_wgd_atoms(self):
-        problem = pre_wgd_gain_problem()
-        fits = []
-        for seed in (263, 819, 280, 614):
-            with (patch.object(route_smc, "_stage", wraps=route_smc._stage) as stages,
-                  patch.object(route_smc, "_wgd_move", wraps=route_smc._wgd_move) as wgd_moves):
-                z, gains, wgd, shares = route_smc.sample_population(
-                    problem, 512, np.random.default_rng(seed),
-                )
-            self.assertTrue(wgd_moves.called)
-            # Check every factor against the actual preceding population. This
-            # also covers the variable denominator after changing chain length.
-            last_beta, evidence = 0., 0.
-            self.assertGreater(len(stages.call_args_list), 1)
-            for call in stages.call_args_list:
-                _, (_, _, _, ll), weights, beta, _, _ = call.args
-                inc = (beta-last_beta)*ll
-                logsum = logsumexp(inc)
-                np.testing.assert_allclose(weights, np.exp(inc-logsum), rtol=1e-12)
-                evidence += logsum - np.log(len(ll))
-                last_beta = beta
-            self.assertEqual(last_beta, 1.)
-            self.assertAlmostEqual(z, evidence)
-            self.assertEqual(len(gains), 512)
-            np.testing.assert_array_equal(gains[wgd == 0], 0.)
-            self.assertTrue(np.all((gains[:, 0] >= -1e-12) & (gains[:, 0] <= wgd+1e-12)))
-            np.testing.assert_allclose(shares.sum(axis=1), 1.)
-            fits.append([np.exp(z), np.mean(wgd==0), wgd.mean(), gains.mean(), shares[:, 1].mean()])
-        # Joint prior W~empirical atoms, X|W~Unif(0,W), C~Beta(3,2);
-        # L=(.2+X)*C**2. The endpoint atom W=0 has a deterministic gain.
-        w, mass = problem.wgd_values, problem.wgd_probs
-        norm = mass @ (.2+w/2)
-        truth = [norm*.4, mass[0]*.2/norm, mass @ (w*(.2+w/2))/norm,
-                 mass @ (.2*w/2+w**2/3)/norm, 5/7]
-        np.testing.assert_allclose(np.mean(fits, axis=0), truth, rtol=0, atol=.02)
-
-    def test_fixed_gain_wgd_move_obeys_conditional_detailed_balance(self):
-        # One independent gain on each side gives a conditional prior density
-        # 1/[w(1-w)] for every feasible pair of labeled gain times.
-        atoms = [0., .005, .02, .35, .55, .55, .88, .99, 1.]
-        problem = marked_route_problem("6e3f333cb", atoms)
-        feasible = np.array([.02, .35, .55, .88])
-        draws = 24000
-        wgd = np.repeat(feasible, draws)
-        gains = np.tile([.01, .94], (len(wgd), 1))
-        rng = np.random.default_rng(1138)
-        shares = rng.dirichlet(problem.alpha, len(wgd))
-        original_gains, original_shares = gains.copy(), shares.copy()
-
-        def log_likelihood(gains, wgd, shares):
-            # Infeasible proposals must be rejected before scoring.
-            self.assertTrue(np.all((gains[:, 0] <= wgd) & (wgd <= gains[:, 1])))
-            return 5*wgd + np.log(shares[:, 1])
-
-        problem.log_likelihood = log_likelihood
-        ll = log_likelihood(gains, wgd, shares)
-        beta = .4
-        route_smc._wgd_move(problem, gains, wgd, shares, ll, beta, 1.3, rng)
-        np.testing.assert_array_equal(gains, original_gains)
-        np.testing.assert_array_equal(shares, original_shares)
-        np.testing.assert_array_equal(ll, log_likelihood(gains, wgd, shares))
-
-        # Count transitions separately for each starting atom. The fixed
-        # shares' likelihood term cancels between atoms for every particle.
-        transition = np.stack([(wgd.reshape(-1, draws) == w).mean(axis=1)
-                               for w in feasible], axis=1)
-        self.assertTrue(np.all(transition.diagonal(offset=1) > .01))
-        np.testing.assert_allclose(transition.sum(axis=1), 1.)
-        atom_counts = np.array([1., 1., 2., 1.])
-        mass = atom_counts * np.exp(beta * 5 * feasible) / (feasible * (1-feasible))
-        flux = (mass/mass.sum())[:, None] * transition
-        np.testing.assert_allclose(flux, flux.T, rtol=0, atol=.0025)
-
-    def test_fixed_gain_wgd_move_keeps_pinned_endpoint_strata(self):
-        problem = marked_route_problem("6e3f333cb", [0., .25, .5, .75, 1.])
-        rng = np.random.default_rng(3259)
-        wgd = np.repeat([0., 1.], 512)
-        gains = np.repeat([[0., .9], [.1, 1.]], 512, axis=0)
-        shares = rng.dirichlet(problem.alpha, len(wgd))
-        ll = np.zeros(len(wgd))
-        expected = [a.copy() for a in (gains, wgd, shares, ll)]
-        problem.log_likelihood = lambda gains, wgd, shares: np.zeros(len(wgd))
-        route_smc._wgd_move(problem, gains, wgd, shares, ll, 1., 1.3, rng)
-        for original, actual in zip(expected, (gains, wgd, shares, ll)):
-            np.testing.assert_array_equal(actual, original)
-
-    def test_last_chain_position_only_at_the_posterior_temperature(self):
-        m = 512
-        problem = EmptyProblem()
-        # Tag each chain state by its step so the final row can be identified
-        # independently of the particle count or the selected parent.
-        problem.variable_wgd = False
-        problem.n_gains = 1
-        problem.free_gains = lambda wgd: np.ones((len(wgd), 1), dtype=bool)
-        population = np.zeros((m, 1)), np.full(m, np.nan), np.ones((m, 1)), np.zeros(m)
-
-        def tag_step(problem, gains, *args):
-            gains[:, 0] += 1
-
-        with patch.object(route_smc, '_gaussian_move', side_effect=tag_step):
-            intermediate = route_smc._stage(problem, population, np.full(m, 1/m), .5, m,
-                                             np.random.default_rng(189))
-            final = route_smc._stage(problem, population, np.full(m, 1/m), 1., m,
-                                     np.random.default_rng(189))
-        np.testing.assert_array_equal(intermediate[0][:, 0], np.repeat(np.arange(8), m))
-        np.testing.assert_array_equal(final[0][:, 0], np.full(m, 7))
-
-    def test_zero_dimensional_population_and_bad_budget(self):
-        p = EmptyProblem()
-        z, gains, wgd, shares = route_smc.sample_population(p, 64, np.random.default_rng(213))
-        self.assertEqual(z, -1e7)
-        self.assertEqual(gains.shape, (64, 0))
-        self.assertTrue(np.isnan(wgd).all())
-        np.testing.assert_array_equal(shares, np.ones((64, 1)))
-        for n in (32, 64., True):
-            with self.subTest(ancestors=n), self.assertRaisesRegex(ValueError, "ancestors"):
-                route_smc.sample_population(p, n, np.random.default_rng(23))
-
-    def test_pinned_real_gain_still_allows_clone_share_moves(self):
-        class CloneOnlyLikelihood:
-            def evaluate_likelihood_array(self, full_states):
-                return 3*np.log(full_states[:, -1])
-
-        classifier = RouteClassifier(3, 1, True, "Default", rng=np.random.default_rng(125))
-        candidates = [RouteProblem(r, CloneOnlyLikelihood(), [2., 3.], [0.])
-                      for r in classifier.routes.values()]
-        problem, = [p for p in candidates if p.n_gains == 1 and not p.free_gains([0.]).any()]
-        z, gains, wgd, shares = route_smc.sample_population(problem, 128, np.random.default_rng(251400))
-        self.assertEqual(len(shares), 128)
-        self.assertGreater(np.unique(shares[:, 1]).size, 100)
-        np.testing.assert_array_equal(gains, 0.)
-        np.testing.assert_array_equal(wgd, 0.)
-        self.assertAlmostEqual(np.exp(z), 2/7, delta=.035)
-        self.assertAlmostEqual(shares[:, 1].mean(), .75, delta=.02)
-
-    def test_unmarked_wgd_draws_are_independent_of_informative_gains(self):
-        class MultiplicityLikelihood:
-            def evaluate_likelihood_array(self, states):
-                return 10*np.log(.1 + states[:, 1])
-
-        clf = RouteClassifier(3, 1, True, 'Default', rng=np.random.default_rng(29))
-        route, = [r for r in clf.routes.values() if not r.route_tree.wgd_nodes]
-        prior = np.array([0., .25, .25, 1.])
-        problem = RouteProblem(route, MultiplicityLikelihood(), [1.], prior)
-        self.assertTrue(problem.independent_wgd)
-        rng = np.random.default_rng(4348)
-        with patch.object(problem, 'draw_prior', wraps=problem.draw_prior) as prior_draws:
-            _, gains, wgd, _ = route_smc.sample_population(problem, 4096, rng)
-        prior_draws.assert_called_once_with(16*4096, rng)
-        # In each quartile of the returned gains, WGD has the source atom
-        # frequencies, including the repeated atom, irrespective of selection.
-        for rows in np.array_split(np.argsort(gains[:, 0]), 4):
-            values, counts = np.unique(wgd[rows], return_counts=True)
-            np.testing.assert_array_equal(values, [0., .25, 1.])
-            np.testing.assert_allclose(counts/len(rows), [.25, .5, .25], atol=.06)
-
-    def test_hard_support_contributes_prior_mass_at_first_power(self):
-        p = pre_wgd_gain_problem()
-        p.log_likelihood = lambda gains,wgd,shares: np.where(wgd==0, -5., -np.inf)
-        seed = 12041
-        _, prior_wgd, _ = p.draw_prior(16*64, np.random.default_rng(seed))
-        z, gains, wgd, _ = route_smc.sample_population(p, 64, np.random.default_rng(seed))
-        self.assertAlmostEqual(z, -5. + np.log(np.mean(prior_wgd==0)))
-        np.testing.assert_array_equal(wgd, 0.)
-        np.testing.assert_array_equal(gains, 0.)
-        p.log_likelihood = lambda gains,wgd,shares: np.full(len(wgd), -np.inf)
-        with self.assertRaisesRegex(ValueError, "zero likelihood"):
-            route_smc.sample_population(p, 64, np.random.default_rng(seed))
+    rng = np.random.default_rng(1)
+    runs = [route_smc.sample_population(problem, 512, rng) for _ in range(16)]
+    evidence = np.array([run[0] for run in runs])
+    assert logsumexp(evidence) - np.log(len(runs)) == pytest.approx(log_z, abs=.06)
+    gain_draws = np.concatenate([run[1] for run in runs])
+    wgd_draws = np.concatenate([run[2] for run in runs])
+    share_draws = np.concatenate([run[3] for run in runs])
+    np.testing.assert_allclose([np.mean(wgd_draws == t) for t in problem.wgd_values], wgd_probs, atol=.02)
+    np.testing.assert_allclose(gain_draws.mean(axis=0), gains, atol=.015)
+    np.testing.assert_allclose(share_draws.mean(axis=0), shares, atol=.008)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def move_wgd(problem, gains, wgd, shares, ll, beta, scale, rng):
+    target = route_smc.compiled_target(problem)
+    buffers = (np.empty(target.n_nodes), np.empty(target.n_nodes),
+               np.empty(2 * target.major_cn + target.minor_cn),
+               np.empty(target.major_cn + target.n_clones - 1))
+    status = route_smc_numba._wgd_move_route(target, gains, wgd, shares, ll, beta, scale, rng, *buffers)
+    assert status == route_smc_numba._STATUS_OK
+
+
+def test_wgd_move_obeys_detailed_balance():
+    # With one gain on each side, the feasible gain region at WGD time w has area
+    # w * (1 - w). The move must weigh each atom's mass against that area.
+    atoms = np.array([0., .005, .02, .35, .55, .55, .88, .99, 1.])
+    problem = route_problem((4, 0), "6e3f333cb", favouring(1, 3, 4, 0, 1, count=3), [2., 3.], atoms)
+    feasible = np.array([.02, .35, .55, .88])
+    draws = 24000
+    wgd = np.repeat(feasible, draws)
+    gains = np.tile([.01, .94], (len(wgd), 1))
+    shares = np.tile([.7, .3], (len(wgd), 1))
+    ll = problem.log_likelihood(gains, wgd, shares)
+    start_gains = gains.copy()
+    start_ll = ll[::draws].copy()
+    beta = .4
+    move_wgd(problem, gains, wgd, shares, ll, beta, 1.3, np.random.default_rng(1138))
+    np.testing.assert_array_equal(gains, start_gains)
+    np.testing.assert_allclose(ll, problem.log_likelihood(gains, wgd, shares))
+
+    transition = np.stack([(wgd.reshape(-1, draws) == t).mean(axis=1) for t in feasible], axis=1)
+    assert np.all(transition.diagonal(offset=1) > .01)
+    np.testing.assert_allclose(transition.sum(axis=1), 1.)
+    atom_counts = np.array([1., 1., 2., 1.])
+    density = atom_counts * np.exp(beta * start_ll) / (feasible * (1 - feasible))
+    flux = (density / density.sum())[:, None] * transition
+    np.testing.assert_allclose(flux, flux.T, rtol=0, atol=.0025)
+
+
+def test_wgd_move_stays_off_endpoint_times_that_pin_gains():
+    problem = route_problem((4, 0), "6e3f333cb", favouring(1, 3, 4, 0, 1), [2., 3.],
+                            [0., .25, .5, .75, 1.])
+    wgd = np.repeat([0., 1.], 512)
+    gains = np.repeat([[0., .9], [.1, 1.]], 512, axis=0)
+    shares = np.tile([.6, .4], (len(wgd), 1))
+    ll = problem.log_likelihood(gains, wgd, shares)
+    start = [value.copy() for value in (gains, wgd, shares, ll)]
+    move_wgd(problem, gains, wgd, shares, ll, 1., 1.3, np.random.default_rng(3259))
+    for before, after in zip(start, (gains, wgd, shares, ll)):
+        np.testing.assert_array_equal(after, before)
+
+
+def test_prior_retry_keeps_the_evidence_unbiased():
+    # Only a rare WGD time of .5 can produce the reads (multiplicity 2 is the only
+    # detectable state), so most runs miss it in their first half and retry.
+    store = mult_store([.3, .7], [1], 2, 0, correction=[0., 1.])
+    routes = RouteClassifier(2, 0, True, "Only_WGD", rng=np.random.default_rng(1)).routes
+    route, = routes.values()
+    problem = RouteProblem(route, store, [1.], np.repeat([0., .5], [2999, 1]))
+    estimates = []
+    for seed in range(1000):
+        try:
+            log_z, _, wgd, _ = route_smc.sample_population(problem, 64, np.random.default_rng(seed))
+        except route_smc.UnresolvedRouteFitError:
+            estimates.append(0.)
+            continue
+        np.testing.assert_array_equal(wgd, .5)
+        estimates.append(np.exp(log_z))
+    assert np.mean(estimates) == pytest.approx(.7 / 3000, rel=.2)
+
+
+def test_unmarked_route_draws_wgd_afresh_from_the_prior():
+    # Without a WGD node the reads say nothing about the WGD time, so each draw
+    # must come from the empirical distribution rather than a surviving ancestor.
+    routes = RouteClassifier(3, 1, True, "Default", rng=np.random.default_rng(29)).routes
+    route, = [r for r in routes.values() if not r.route_tree.wgd_nodes]
+    problem = RouteProblem(route, favouring(1, 20, 3, 1, count=10), [1.], np.linspace(0., 1., 5000))
+    assert problem.independent_wgd
+    _, gains, wgd, _ = route_smc.sample_population(problem, 4096, np.random.default_rng(4348))
+    # 4,096 independent draws from 5,000 times hit about 2,800 distinct ones.
+    assert len(np.unique(wgd)) > 2600
+    for rows in np.array_split(np.argsort(gains[:, 0]), 4):
+        assert wgd[rows].mean() == pytest.approx(.5, abs=.03)
+
+
+def test_gain_pinned_by_wgd_still_lets_the_clone_share_move():
+    routes = RouteClassifier(3, 1, True, "Default", rng=np.random.default_rng(125)).routes
+    candidates = [RouteProblem(r, favouring(-1, 9, 3, 1, 1, count=3), [2., 3.], [0.]) for r in routes.values()]
+    problem, = [p for p in candidates if p.n_gains == 1 and not p.free_gains([0.]).any()]
+    log_z, gains, wgd, shares = route_smc.sample_population(problem, 512, np.random.default_rng(251400))
+    # The subclone share s has prior Beta(3, 2) and likelihood ((1 + 9s) / 13) ** 3.
+    s = (np.arange(20000) + .5) / 20000
+    density = s**2 * (1 - s) * ((1 + 9 * s) / 13)**3 * 12
+    assert np.exp(log_z) == pytest.approx(density.mean(), rel=.1)
+    assert shares[:, 1].mean() == pytest.approx(s @ density / density.sum(), abs=.025)
+    assert np.unique(shares[:, 1]).size > 300
+    np.testing.assert_array_equal(gains, 0.)
+    np.testing.assert_array_equal(wgd, 0.)
+
+
+def pooled_classes():
+    problems = []
+    for minor_cn, rows, counts in ((0, [[6, 1, 1], [1, 6, 1], [1, 1, 6]], [9, 6, 3]),
+                                   (1, [[6, 1, 1], [1, 6, 1], [1, 1, 6]], [7, 4, 4])):
+        routes = RouteClassifier(2, minor_cn, False, "No_WGD", rng=np.random.default_rng(1)).routes
+        route, = routes.values()
+        problems.append(RouteProblem(route, mult_store(rows, counts, 2, minor_cn, 1), [1.8, 1.2], None))
+    return problems
+
+
+def test_pooled_wgd_matches_quadrature():
+    # Two classes share one duplication time and each has its own subclone share.
+    problems = pooled_classes()
+    times = (np.arange(1000) + .5) / 1000
+    s = (np.arange(300) + .5) / 300
+    shares = np.column_stack((1 - s, s))
+    log_prior = np.log(s) * .2 + np.log1p(-s) * .8  # Beta(1.2, 1.8)
+    log_time, share_means = 0., []
+    for problem in problems:
+        grid_times = np.repeat(times, len(s))[:, None]
+        ll = problem.log_likelihood(grid_times, np.full(len(grid_times), np.nan), np.tile(shares, (len(times), 1)))
+        joint = ll.reshape(len(times), len(s)) + log_prior
+        log_time = log_time + logsumexp(joint, axis=1)
+        share_means.append(np.exp(joint - logsumexp(joint, axis=1, keepdims=True)) @ s)
+    density = np.exp(log_time - logsumexp(log_time))
+    cdf = np.cumsum(density) - density / 2
+
+    posterior, class_shares = fit_pooled_wgd(problems, np.random.default_rng(804))
+    probs = [.05, .5, .95]
+    np.testing.assert_allclose(posterior.quantile(probs), np.interp(probs, cdf, times), atol=.015)
+    for block, conditional_mean in zip(class_shares, share_means, strict=True):
+        assert block[:, 1].mean() == pytest.approx(density @ conditional_mean, abs=.015)
+
+
+@pytest.mark.parametrize("ancestors", [32, 64., True])
+def test_ancestor_budget(ancestors):
+    problem = pooled_classes()[0]
+    with pytest.raises(ValueError, match="ancestors"):
+        route_smc.sample_population(problem, ancestors, np.random.default_rng(23))

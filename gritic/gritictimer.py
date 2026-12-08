@@ -16,6 +16,7 @@ from gritic.route_catalogue import get_routes
 from scipy.special import logsumexp
 
 from gritic.sampletools import (
+    MULT_NEGATIVE_TOLERANCE,
     MultProbabilityStore,
     Segment,
     get_major_cn_mode,
@@ -63,7 +64,6 @@ logger = logging.getLogger(__name__)
 
 MIN_WGD_MUTATIONS = 10
 ROUTE_CONDITIONAL_SAMPLE_COUNT = route_inference.POSTERIOR_DRAW_COUNT
-_MULT_NEGATIVE_TOLERANCE = 1e-12
 # Bound simultaneous per-segment posterior output while still sharing costly
 # route geometry across high-copy-number segment pairs.
 SHARED_FIT_OUTPUT_MEMORY_BUDGET = 1_900_000_000
@@ -247,10 +247,10 @@ class Route:
         self.unphased_mirror_source = None
         self.mirror_source_nodes = None
         self.density = None
-        self.density_high = None
         self.run_time = np.nan
         self.inference_method = None
         self.smc_precision = None
+        self.gain_interval_se = {}
 
     def get_average_events(self, event_type):
         if self.n_events_store is None:
@@ -369,7 +369,6 @@ class Route:
             'mult_store',
             'n_events_store',
             'density',
-            'density_high',
         )
         if mirror_route.inference_method == 'Zero_Support':
             required_attributes = ('log_evidence',)
@@ -382,6 +381,7 @@ class Route:
 
         node_map = _get_mirror_node_map(mirror_route.route_tree.main_tree, self.route_tree.main_tree)
         self.mirror_source_nodes = {target: source for source, target in node_map.items()}
+        self.gain_interval_se = {node_map[node]: se for node, se in mirror_route.gain_interval_se.items()}
         self._node_timing = source_timing
         self._mult_store = mirror_route.mult_store
         self.n_subclones = n_subclones
@@ -390,7 +390,6 @@ class Route:
         self.n_events_store = mirror_route.n_events_store
         self.clone_share_store = mirror_route.clone_share_store
         self.density = mirror_route.density
-        self.density_high = mirror_route.density_high
         self.unphased_mirror_source = mirror_route
         self.inference_method = ('Zero_Support' if mirror_route.inference_method == 'Zero_Support'
                                  else 'Unphased_Mirror')
@@ -630,6 +629,7 @@ class RouteClassifier:
     ):
         timing_table_data = {
             'Route': [],
+            'Inference_Route': [],
             'Node': [],
             'Node_Phasing': [],
             'Timing': [],
@@ -637,9 +637,12 @@ class RouteClassifier:
             'Timing_Std': [],
             'Timing_CI_Low': [],
             'Timing_CI_High': [],
+            'Interval_SE': [],
         }
         output_routes = self._get_output_routes()
         for route, _ in output_routes:
+            source = getattr(route, 'unphased_mirror_source', None)
+            inference_route = source.short_id if source is not None else route.short_id
             for node in route.route_tree.timeable_nodes:
                 node_timing = np.asarray(route.get_node_timing(node))
                 timing_ci_low, timing_ci_high = get_interval_bounds(
@@ -647,6 +650,7 @@ class RouteClassifier:
                     interval,
                 )
                 timing_table_data['Route'].append(route.short_id)
+                timing_table_data['Inference_Route'].append(inference_route)
                 timing_table_data['Node'].append(node)
                 timing_table_data['Node_Phasing'].append(
                     route.route_tree.node_attributes[node]['Phasing']
@@ -666,6 +670,7 @@ class RouteClassifier:
                 timing_table_data['Timing_CI_High'].append(
                     np.round(timing_ci_high, rounding_digits)
                 )
+                timing_table_data['Interval_SE'].append(route.gain_interval_se[node])
 
         timing_table = pd.DataFrame(timing_table_data)
         duplicate_gains = timing_table.duplicated(
@@ -1029,7 +1034,7 @@ class RouteClassifier:
             )
             if (
                 not np.all(np.isfinite(mult_store))
-                or np.any(mult_store < -_MULT_NEGATIVE_TOLERANCE)
+                or np.any(mult_store < -MULT_NEGATIVE_TOLERANCE)
             ):
                 raise ValueError(
                     'Self-describing route particles require finite Mult '
@@ -1180,20 +1185,21 @@ def _route_share_alpha(mult_probabilities, subclone_table, mode):
 
 
 def _store_route_fit(problem, result, method, precision=None):
-    log_evidence, gains, wgd, shares, seconds = result
+    log_evidence, gains, wgd, shares, gain_interval_se, seconds = result
     start = time.perf_counter()
     route = problem.route
     route.log_evidence = float(log_evidence)
     route.n_subclones = len(problem.alpha) - 1
     route.inference_method = method
     route.smc_precision = precision
-    route.density = route.density_high = np.nan
+    route.gain_interval_se = dict(zip(route.route_tree.timeable_nodes, gain_interval_se, strict=True))
+    route.density = np.nan
     if route.is_uniform_no_gain:
         if route.n_subclones:
             route.clone_share_store = shares
         route._set_uniform_no_gain_event_store()
         if method == 'Uniform_No_Gain':
-            route.density = route.density_high = 1.0
+            route.density = 1.0
     else:
         times, route.mult_store = problem.states(gains, wgd, shares)
         route.node_timing = times.T
@@ -1229,7 +1235,7 @@ def _prepare_route_fit(routes, mult_probabilities, subclone_table, wgd, prior_mo
                 raise ValueError('The fixed route must return a finite or negative-infinite log likelihood')
             if np.isfinite(logz):
                 method = 'Uniform_No_Gain' if route.is_uniform_no_gain else 'Fixed_No_Gain'
-                _store_route_fit(problem, (logz, gains, wgds, shares, time.perf_counter() - start), method)
+                _store_route_fit(problem, (logz, gains, wgds, shares, (), time.perf_counter() - start), method)
                 fixed[key] = logz
                 continue
 
@@ -2227,7 +2233,7 @@ def _open_segment_table(path, columns):
 def get_wgd_info(
     wgd_posterior,
     interval=DEFAULT_TIMING_INTERVALS.sample_wgd,
-    rounding_digits=3,
+    rounding_digits=timingio.WGD_REPORT_DECIMALS,
 ):
     if wgd_posterior is None:
         wgd_timing = np.nan
@@ -2326,7 +2332,7 @@ def _get_wgd_segment_result(segment, classifier, interval_config):
     wgd_timing_table = pd.merge(
         wgd_route_table,
         wgd_timing_table,
-        on='Route',
+        on=['Route', 'Inference_Route'],
         how='inner',
         validate='one_to_many',
     )
@@ -2526,10 +2532,35 @@ def _build_pooled_wgd_class(
     return classifier, RouteProblem(route, mult_probabilities, alpha, None)
 
 
+_WGD_CLASS_ARCHIVE_NAMES = frozenset(
+    f'WGD_minor_cn_{minor_cn}{suffix}'
+    for minor_cn in (0, 1, 2)
+    for suffix in (timingio.TIMING_ARCHIVE_SUFFIX, timingio.TIMING_MANIFEST_SUFFIX)
+)
+
+
 def _remove_unused_wgd_classes(timing_dict_dir, retained):
     for minor_cn in {0, 1, 2}.difference(retained):
         for path in timingio.get_timing_archive_paths(timing_dict_dir, f'WGD_minor_cn_{minor_cn}'):
             path.unlink(missing_ok=True)
+
+
+def _remove_unused_segment_archives(timing_dict_dir, retained_segment_ids):
+    directory = pathlib.Path(timing_dict_dir)
+    if not directory.is_dir():
+        return
+    retained_names = set(_WGD_CLASS_ARCHIVE_NAMES)
+    for segment_id in retained_segment_ids:
+        for path in timingio.get_timing_archive_paths(directory, segment_id):
+            retained_names.add(path.name)
+    suffixes = (timingio.TIMING_ARCHIVE_SUFFIX, timingio.TIMING_MANIFEST_SUFFIX)
+    for entry in directory.iterdir():
+        if (
+            entry.name.endswith(suffixes)
+            and entry.name not in retained_names
+            and (entry.is_file() or entry.is_symlink())
+        ):
+            entry.unlink(missing_ok=True)
 
 
 def get_combined_segment_timing_cn_2(
@@ -2803,6 +2834,7 @@ def process_segments(
     route_table_path = output_dir/f"{sample_id}_route_table.tsv"
     timing_table_path = output_dir/f"{sample_id}_gain_timing_table.tsv"
     inference_summary = {}
+    retained_archive_segments = set()
 
     with (
         _open_segment_table(route_table_path, ROUTE_TABLE_COLUMNS) as route_output,
@@ -2887,11 +2919,21 @@ def process_segments(
                     wgd_timing_distribution,
                 )
 
-                for segment, (classifier, _, _) in zip(
+                for segment, (classifier, _, segment_subclone_table) in zip(
                     segment_batch,
                     classifier_jobs,
                 ):
                     logger.info('Writing gained segment: %s', segment)
+                    has_subclones = (
+                        segment_subclone_table is not None
+                        and len(segment_subclone_table.index) > 0
+                    )
+                    if (
+                        getattr(classifier, 'timing_representation', None)
+                        != UNIFORM_NO_GAIN_REPRESENTATION
+                        or has_subclones
+                    ):
+                        retained_archive_segments.add(segment.segment_id)
                     inference_summary[segment.segment_id] = _write_segment_results(
                         segment,
                         classifier,
@@ -2906,6 +2948,7 @@ def process_segments(
                     )
                 del classifier_jobs
                 del classifier
+    _remove_unused_segment_archives(timing_dict_dir, retained_archive_segments)
     return inference_summary
 
 
@@ -2921,6 +2964,7 @@ def _run_sample(
     major_cn_mode,
     rng,
 ):
+    wgd_candidates_evaluated = False
     if wgd_count is not None:
         if major_cn_mode == 1 and wgd_count == 1:
             warnings.warn(
@@ -2948,6 +2992,7 @@ def _run_sample(
                 unordered_balanced_route_prior=unordered_balanced_route_prior,
                 rng=rng,
             )
+            wgd_candidates_evaluated = True
             wgd_status = True
         else:
             wgd_status = False
@@ -2977,6 +3022,7 @@ def _run_sample(
             unordered_balanced_route_prior=unordered_balanced_route_prior,
             rng=rng,
         )
+        wgd_candidates_evaluated = True
         if overlap_proportion < min_wgd_overlap:
             warnings.warn(
                 'The major CN mode is 2, but the overlap proportion is '
@@ -2991,6 +3037,11 @@ def _run_sample(
             wgd_status = False
         else:
             wgd_status = True
+
+    if not wgd_candidates_evaluated:
+        (output_dir / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv').unlink(
+            missing_ok=True
+        )
 
     wgd_info = get_wgd_info(
         wgd_posterior,

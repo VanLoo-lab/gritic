@@ -555,6 +555,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                     'Timing_Std',
                     'Timing_CI_Low',
                     'Timing_CI_High',
+                    'Interval_SE',
                 ]].between(0, 1).all()
             )
             self.assertLessEqual(

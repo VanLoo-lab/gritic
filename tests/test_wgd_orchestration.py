@@ -102,6 +102,34 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             self.assertEqual(call['Overlap_Proportion'], .5)
             self.assertTrue((output / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv').exists())
 
+    def test_non_wgd_overwrite_removes_stale_wgd_segment_table_and_segment_archives(self):
+        sample = self.make_sample()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / sample.sample_id
+            timing = output / f'{sample.sample_id}_timing_dicts'
+            timing.mkdir(parents=True)
+            stale_wgd_table = output / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv'
+            stale_wgd_table.write_text('stale\n')
+            stale_segment_paths = timingio.get_timing_archive_paths(timing, '9-0-500')
+            stale_wgd_paths = [
+                timing / timingio.WGD_TIMING_DRAWS_FILE,
+                *timingio.get_timing_archive_paths(timing, 'WGD_minor_cn_1'),
+            ]
+            for path in (*stale_segment_paths, *stale_wgd_paths):
+                path.touch()
+            unrelated = timing / 'unrelated.npz'
+            unrelated.touch()
+
+            with self.assertWarnsRegex(UserWarning, 'WGD count 0'):
+                gritictimer.process_sample(sample, output, wgd_count=0, overwrite=True, random_seed=2026)
+
+            self.assertFalse(stale_wgd_table.exists())
+            self.assertFalse(any(path.exists() for path in stale_segment_paths))
+            self.assertFalse(any(path.exists() for path in stale_wgd_paths))
+            self.assertTrue(unrelated.exists())
+            retained_paths = timingio.get_timing_archive_paths(timing, '1-1000-1200')
+            self.assertTrue(all(path.exists() for path in retained_paths))
+
     def test_missing_timing_archive_fails_with_or_without_diagnostics(self):
         sample = self.make_sample()
         original_write = gritictimer.write_timing_archive
@@ -199,7 +227,10 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             info = diagnostics['analysis']['route_inference']['1-1000-1200']
             self.assertEqual(set(info['methods']), {'Waste_Free_SMC'})
             self.assertEqual(set(info['methods']['Waste_Free_SMC']), set(route_trees))
-            self.assertEqual(diagnostics['analysis']['wgd_inference']['draws'], len(wgd_grid))
+            clock_precision = diagnostics['analysis']['wgd_inference']
+            self.assertEqual(clock_precision['draws'], len(wgd_grid))
+            self.assertEqual(clock_precision['timing_quantities'], ['wgd_time'])
+            self.assertFalse(clock_precision['clone_share_precision_assessed'])
             precision = info['precision']
             self.assertEqual(precision['ancestors'], 512)
             self.assertLessEqual(4, precision['populations'])
@@ -208,7 +239,9 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
                 self.assertEqual(precision['populations'], 16)
             self.assertEqual(set(precision), {'ancestors', 'populations', 'leading_fit_ids', 'odds_se',
                                               'all_pairs_odds_se', 'leading_pair_probability_se',
-                                              'max_probability_se', 'timing_se', 'met'})
+                                              'max_probability_se', 'timing_se', 'timing_quantities',
+                                              'clone_share_precision_assessed', 'met'})
+            self.assertFalse(precision['clone_share_precision_assessed'])
             self.assertIsInstance(precision['met'], bool)
             self.assertTrue(set(precision['leading_fit_ids']) <= set(route_trees))
             for field in ('odds_se', 'all_pairs_odds_se', 'leading_pair_probability_se',

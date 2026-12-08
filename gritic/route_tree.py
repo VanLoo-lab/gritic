@@ -1,3 +1,5 @@
+from functools import cached_property
+
 import numpy as np
 import networkx as nx
 import gritic.treetools as treetools
@@ -24,8 +26,6 @@ class RouteTree:
 
         self.timeable_nodes = self.get_timeable_nodes()
         self.wgd_nodes = self.get_wgd_nodes()
-        self.sum_constraint_matrix = self.get_sum_constraint_matrix()
-        self.wgd_constraint_matrix = self.get_wgd_constraint_matrix()
 
         self.timing_matrix = self.get_timing_matrix()
 
@@ -78,6 +78,14 @@ class RouteTree:
             if node in self.minor_tree.nodes():
                 timing_matrix[i, final_mult - mult_offset + 2 * self.major_cn] = 1
         return timing_matrix
+
+    @cached_property
+    def sum_constraint_matrix(self):
+        return self.get_sum_constraint_matrix()
+
+    @cached_property
+    def wgd_constraint_matrix(self):
+        return self.get_wgd_constraint_matrix()
 
     # an mxn matrix
     # m = number of paths through the tree
@@ -202,6 +210,21 @@ class RouteTree:
             )
 
         n_samples = node_timing.shape[1]
+        if (gain_ranks is None) != (wgd_ranks is None):
+            raise ValueError("gain_ranks and wgd_ranks must be provided together")
+        if gain_ranks is not None:
+            gain_ranks = np.asarray(gain_ranks)
+            wgd_ranks = np.asarray(wgd_ranks)
+            expected_gain_shape = (n_samples, len(self.event_order.gain_indices))
+            if gain_ranks.shape != expected_gain_shape:
+                raise ValueError(
+                    f"gain_ranks must have shape {expected_gain_shape}, got {gain_ranks.shape}"
+                )
+            if wgd_ranks.shape != (n_samples,):
+                raise ValueError(
+                    f"wgd_ranks must have shape {(n_samples,)}, got {wgd_ranks.shape}"
+                )
+
         n_gains = sum(
             len(list(self.main_tree.successors(node))) == 2
             for node in self.main_tree.nodes

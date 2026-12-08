@@ -155,6 +155,20 @@ class RouteTreeConstructionTest(unittest.TestCase):
             np.intp,
         )
 
+    def test_constraint_matrices_are_computed_lazily(self):
+        route = RouteTree(
+            make_three_plus_one_tree(),
+            major_cn=3,
+            minor_cn=1,
+            wgd_status=True,
+        )
+        self.assertNotIn('sum_constraint_matrix', route.__dict__)
+        self.assertNotIn('wgd_constraint_matrix', route.__dict__)
+        sum_matrix = route.sum_constraint_matrix
+        wgd_matrix = route.wgd_constraint_matrix
+        self.assertIs(route.sum_constraint_matrix, sum_matrix)
+        self.assertIs(route.wgd_constraint_matrix, wgd_matrix)
+
 
 class RouteTreeEventCountingTest(unittest.TestCase):
     def test_non_wgd_counts_binary_gains_and_unidentifiable_minor_loss(self):

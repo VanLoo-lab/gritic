@@ -36,12 +36,14 @@ class GainTimingNodeDtypeTest(unittest.TestCase):
                 'Segment': ['0002', '0002'],
                 'Route': ['NA', 'NULL'],
                 'Node': [0, 2],
+                'Inference_Route': ['NA', 'NULL'],
                 'Node_Phasing': ['Major', 'Major'],
                 'Timing': [0.1, 0.9],
                 'Timing_Mean': [0.1, 0.9],
                 'Timing_Std': [0.05, 0.05],
                 'Timing_CI_Low': [0.0, 0.8],
                 'Timing_CI_High': [0.2, 1.0],
+                'Interval_SE': [0.003, 0.006],
             }
         )
 

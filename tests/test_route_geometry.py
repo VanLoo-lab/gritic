@@ -75,12 +75,7 @@ class RouteGeometryTest(unittest.TestCase):
         np.testing.assert_allclose(problem.wgd_log_volumes,
                                    [-np.inf, 2*np.log(1e-250)-np.log(2), -np.log(2)])
 
-    def test_bounds_zero_dimensions_and_unmarked_routes_in_wgd_samples(self):
-        route = get_route(4, 0, True, '63a90ee3a')
-        problem = RouteProblem(route, None, [1.], [0., .5, 1.])
-        lo, hi = problem.bounds(problem.wgd_values)
-        np.testing.assert_equal(lo, [0., 0., 0.])
-        np.testing.assert_equal(hi, [0., .5, 1.])
+    def test_zero_dimensions_and_unmarked_routes_in_wgd_samples(self):
         route = get_route(2, 2, True, '126357471')
         problem = RouteProblem(route, None, [1.], [.17, .41])
         gains, wgd, shares = problem.draw_prior(50, np.random.default_rng(70))

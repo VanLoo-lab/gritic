@@ -433,6 +433,35 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
         ):
             self.assertTrue(np.isnan(segment.get_mutation_rate()))
 
+    def test_mutation_rate_is_finite_when_inverse_detection_overflows(self):
+        mutations = make_segment_mutation_table(phasing=(np.nan,)).assign(
+            Segment_Start=0, Segment_End=10_000, Major_CN=1, Minor_CN=1,
+            Tumor_Ref_Count=480, Tumor_Alt_Count=500,
+        )
+        segment = sampletools.Segment(mutations, None, purity=0.1, sex=None, min_mutation_alt_count=500)
+        detection = segment.multiplicity_probabilities.reads_correction_combined_array.item()
+        self.assertGreater(detection, 0.0)
+        self.assertLess(detection, 1.0 / np.finfo(float).max)
+        # With one mutation of multiplicity one, scaling by width first gives a finite reference.
+        expected = (1.0 / segment.width) / detection
+        self.assertTrue(np.isfinite(expected))
+        with np.errstate(over='raise', divide='raise', invalid='raise'):
+            rate = segment.get_info_dict(rng=np.random.default_rng(5))['Mutation_Rate']
+        np.testing.assert_allclose(rate, expected, rtol=2e-13, atol=0.0)
+
+    def test_mutation_rate_uses_zero_detection_only_for_occupied_states(self):
+        segment = sampletools.Segment.__new__(sampletools.Segment)
+        segment.major_cn, segment.n_subclones = 2, 0
+        segment.n_mutations, segment.width = 1, 100
+        segment.multiplicity_probabilities = types.SimpleNamespace(
+            reads_correction_combined_array=np.array([0.0, 0.5]),
+        )
+        for proportions, expected in (([0.0, 1.0], 0.04), ([0.5, 0.5], np.inf)):
+            with self.subTest(proportions=proportions), mock.patch.object(
+                sampletools.multiplicityoptimiser, 'unconstrained_mult_optimisation', return_value=np.array(proportions),
+            ), np.errstate(divide='raise', invalid='raise'):
+                np.testing.assert_allclose(segment.get_mutation_rate(), expected)
+
 
 class SampleTableHelperTest(unittest.TestCase):
     def test_filter_mutation_table_applies_both_read_thresholds(self):

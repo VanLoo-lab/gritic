@@ -8,21 +8,12 @@ import numpy as np
 import pandas as pd
 
 from gritic import gritictimer, timingio
+from tests.smc_stores import favouring
 
 
-class TimingLikelihood:
-    """One likelihood per candidate; optional data distinguish the major allele."""
-
-    def __init__(self, offset, phased=False):
-        self.offset = offset
-        self.use_major = phased
-        self.use_minor = False
-
-    def evaluate_likelihood_array(self, states):
-        if self.use_major:
-            # A balanced 4-copy tree has no multiplicity-3 branch; a comb does.
-            return self.offset + np.log1p(4 * states[:, 4 + 2])
-        return np.full(len(states), self.offset)
+def constant_likelihood(major_cn, minor_cn, count):
+    """A real grouped-read likelihood that is constant at ``-count * log(major_cn)``."""
+    return favouring(0, 0., major_cn, minor_cn, count=count)
 
 
 class BalancedMirrorReuseTest(unittest.TestCase):
@@ -78,7 +69,6 @@ class BalancedMirrorReuseTest(unittest.TestCase):
             'Post_WGD_Losses': np.array([np.nan, np.nan, np.nan]),
         }
         route.density = 0.93
-        route.density_high = 0.81
 
     def test_grouped_gained_routes_use_each_segments_likelihood(self):
         # The same one-gain geometry supports two independently normalized
@@ -86,11 +76,11 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         first = gritictimer.RouteClassifier(2, 1, False, 'No_WGD', rng=np.random.default_rng(70))
         second = gritictimer.RouteClassifier(2, 1, False, 'No_WGD', rng=np.random.default_rng(71))
         gritictimer.fit_route_classifiers([
-            (first, TimingLikelihood(-2.), None),
-            (second, TimingLikelihood(-8.), None),
+            (first, constant_likelihood(2, 1, 2), None),
+            (second, constant_likelihood(2, 1, 8), None),
         ], None)
 
-        for clf, expected in ((first, -2.), (second, -8.)):
+        for clf, expected in ((first, -2 * np.log(2)), (second, -8 * np.log(2))):
             self.assertAlmostEqual(sum(clf.route_probabilities.values()), 1.)
             for route in clf.routes.values():
                 self.assertAlmostEqual(route.log_evidence, expected, places=10)
@@ -103,10 +93,10 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         route, = classifiers[0].routes.values()
         self.assertFalse(route.route_tree.timeable_nodes)
         gritictimer.fit_route_classifiers([
-            (classifiers[0], TimingLikelihood(-3.), None),
-            (classifiers[1], TimingLikelihood(-9.), None),
+            (classifiers[0], constant_likelihood(2, 1, 3), None),
+            (classifiers[1], constant_likelihood(2, 1, 9), None),
         ], np.array([.4]))
-        for clf, offset in zip(classifiers, (-3., -9.)):
+        for clf, offset in zip(classifiers, (-3 * np.log(2), -9 * np.log(2))):
             fitted, = clf.routes.values()
             self.assertEqual(fitted.inference_method, 'Fixed_No_Gain')
             self.assertAlmostEqual(fitted.log_evidence, offset)
@@ -115,8 +105,8 @@ class BalancedMirrorReuseTest(unittest.TestCase):
     def test_run_sampling_keeps_scalar_evidence_and_joint_archive(self):
         classifier = gritictimer.RouteClassifier(2, 1, False, 'No_WGD', rng=np.random.default_rng(481))
         route, = classifier.routes.values()
-        route.run_sampling(TimingLikelihood(-4.), None, None)
-        self.assertAlmostEqual(route.log_evidence, -4., places=10)
+        route.run_sampling(constant_likelihood(2, 1, 4), None, None)
+        self.assertAlmostEqual(route.log_evidence, -4 * np.log(2), places=10)
         self.assertFalse(hasattr(route, 'll_store'))
         self.assertEqual(len(route.wgd_timing_store), gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT)
         self.assertTrue(np.isnan(route.wgd_timing_store).all())
@@ -186,7 +176,7 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         classifier.routes = {r.route_id:r for r in (source, target)}
         with mock.patch.object(gritictimer.route_inference, 'solve_routes',
                                wraps=gritictimer.route_inference.solve_routes) as solve:
-            classifier.fit_routes(TimingLikelihood(-2.), None, None)
+            classifier.fit_routes(constant_likelihood(4, 4, 2), None, None)
         solve.assert_called_once()
         self.assertEqual(set(solve.call_args.args[0]), {min(source.route_id, target.route_id)})
 
@@ -204,6 +194,15 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         fitted, mirrored = sorted((source, target), key=lambda route: route.route_id)
         self.assertEqual(fitted.inference_method, 'Waste_Free_SMC')
         self.assertEqual(mirrored.inference_method, 'Unphased_Mirror')
+        timing_table = classifier.get_timing_table()
+        gain_se = timing_table.set_index(['Route', 'Node']).Interval_SE
+        self.assertEqual(set(timing_table.Inference_Route), {fitted.short_id})
+        self.assertEqual(set(fitted.gain_interval_se), set(fitted.route_tree.timeable_nodes))
+        self.assertTrue(np.isfinite(gain_se).all())
+        for node in mirrored.route_tree.timeable_nodes:
+            source_node = mirrored.mirror_source_nodes[node]
+            self.assertEqual(gain_se[mirrored.short_id, node], gain_se[fitted.short_id, source_node])
+            self.assertEqual(gain_se[fitted.short_id, source_node], fitted.gain_interval_se[source_node])
         table = classifier.get_route_table().set_index('Route')
         self.assertEqual(table.Inference_Route.to_dict(), {
             fitted.short_id: fitted.short_id, mirrored.short_id: fitted.short_id})
@@ -279,13 +278,13 @@ class BalancedMirrorReuseTest(unittest.TestCase):
     def test_repeated_fit_replaces_scalar_evidence_and_stale_probabilities(self):
         classifier, source, target = self.get_classifier_and_mirror_pair()
         classifier.routes = {r.route_id:r for r in (source, target)}
-        classifier.fit_routes(TimingLikelihood(-2.), None, None)
-        self.assertAlmostEqual(source.log_evidence, -2.)
+        classifier.fit_routes(constant_likelihood(4, 4, 2), None, None)
+        self.assertAlmostEqual(source.log_evidence, -2 * np.log(4))
         classifier.route_probabilities['stale-route'] = 1.0
 
-        classifier.fit_routes(TimingLikelihood(-8.), None, None)
+        classifier.fit_routes(constant_likelihood(4, 4, 8), None, None)
         self.assertNotIn('stale-route', classifier.route_probabilities)
-        self.assertAlmostEqual(source.log_evidence, -8.)
+        self.assertAlmostEqual(source.log_evidence, -8 * np.log(4))
         self.assertEqual(target.log_evidence, source.log_evidence)
 
     def test_phased_mirrors_use_oriented_multiplicities_and_aligned_clone_shares(self):
@@ -294,7 +293,9 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         classifier.subclone_fraction_prior = 'supplied'
         table = pd.DataFrame({'Subclone_Fraction': [0.2]})
 
-        classifier.fit_routes(TimingLikelihood(-2., phased=True), table, None)
+        # A balanced 4-copy tree has no multiplicity-3 branch on the major allele;
+        # a comb does.
+        classifier.fit_routes(favouring(2, 4., 4, 4, 1, major_allele=True), table, None)
         evidences = []
         for route in (first, second):
             self.assertIsNone(route.unphased_mirror_source)
@@ -309,7 +310,7 @@ class BalancedMirrorReuseTest(unittest.TestCase):
         (absent, uninformative), (present, informative) = sorted(evidences)
         self.assertAlmostEqual(absent, 0.)
         self.assertGreater(present, .05)
-        self.assertAlmostEqual(uninformative, -2., places=9)
+        self.assertAlmostEqual(uninformative, -np.log(9), places=9)
         self.assertGreater(informative, uninformative + .01)
 
     def test_wgd_decorated_mirror_node_map_preserves_wgd_structure(self):
