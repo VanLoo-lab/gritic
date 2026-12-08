@@ -795,6 +795,7 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
             paths = {
                 output / 'sample_route_table.tsv': gritictimer.ROUTE_TABLE_COLUMNS,
                 output / 'sample_gain_timing_table.tsv': gritictimer.GAIN_TIMING_TABLE_COLUMNS,
+                output / 'sample_gritic_precision.tsv': gritictimer.precisionio.GRITIC_PRECISION_COLUMNS,
             }
             for path in paths:
                 path.write_text('stale rows\n')
@@ -867,13 +868,15 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
                 {'WGD_Timing': 0.5},
             )
 
-        # Each batch uses the same two open handles. Both close at the end of the run.
-        route_output, timing_output = write_results.call_args.args[-2:]
+        # Each batch uses the same three open handles. All close at the end of the run.
+        route_output, timing_output, precision_output = write_results.call_args.args[-3:]
         for call in write_results.call_args_list:
-            self.assertIs(call.args[-2], route_output)
-            self.assertIs(call.args[-1], timing_output)
+            self.assertIs(call.args[-3], route_output)
+            self.assertIs(call.args[-2], timing_output)
+            self.assertIs(call.args[-1], precision_output)
         self.assertTrue(route_output.closed)
         self.assertTrue(timing_output.closed)
+        self.assertTrue(precision_output.closed)
         self.assertEqual(route_classifier.call_count, 3)
         shared_route_trees = {
             route_id: route.route_tree

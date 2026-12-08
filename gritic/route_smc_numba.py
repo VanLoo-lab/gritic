@@ -240,7 +240,7 @@ def build_pooled_wgd_target(pooled_problem):
     )
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _int_pow(base, exp):
     result = 1.0
     for _ in range(exp):
@@ -248,7 +248,7 @@ def _int_pow(base, exp):
     return result
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _searchsorted_left(arr, value):
     lo = 0
     hi = arr.shape[0]
@@ -261,7 +261,7 @@ def _searchsorted_left(arr, value):
     return lo
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _searchsorted_right(arr, value):
     lo = 0
     hi = arr.shape[0]
@@ -274,7 +274,7 @@ def _searchsorted_right(arr, value):
     return lo
 
 
-@njit(nogil=True, cache=True, inline='always')
+@njit(nogil=True, cache=False, inline='always')
 def _nonnegative_multiplicity_mass(value):
     if value < 0.0:
         if value < -MULT_NEGATIVE_TOLERANCE:
@@ -283,7 +283,7 @@ def _nonnegative_multiplicity_mass(value):
     return value
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _phase_log_likelihood(raw_mult, block_start, block_len, shares, n_clones,
                           prob_array, corr, weights, state_buf):
     n_groups = prob_array.shape[0]
@@ -354,7 +354,7 @@ def _phase_log_likelihood(raw_mult, block_start, block_len, shares, n_clones,
     return ll
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _eval_route_particle_ll(target, gains_row, wgd_val, shares_row,
                             times_buf, dur_buf, raw_mult_buf, state_buf):
     n_nodes = target.n_nodes
@@ -411,7 +411,7 @@ def _eval_route_particle_ll(target, gains_row, wgd_val, shares_row,
     return ll
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _eval_pooled_particle_ll(pooled, t_val, shares_row,
                              gain_buf, block_buf, times_buf, dur_buf, raw_mult_buf, state_buf):
     gain_buf[0] = t_val
@@ -456,7 +456,7 @@ def _eval_pooled_particle_ll(pooled, t_val, shares_row,
     return ll
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _draw_one_prior_timing(target, gains_row, rng, mass_buf):
     if target.variable_wgd:
         u = rng.random()
@@ -512,7 +512,7 @@ def _draw_one_prior_timing(target, gains_row, rng, mass_buf):
     return w
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _draw_one_dirichlet(alpha, shares_row, rng):
     n_clones = alpha.shape[0]
     if n_clones == 1:
@@ -534,7 +534,7 @@ def _draw_one_dirichlet(alpha, shares_row, rng):
     return True
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _next_beta(beta, ll):
     n = ll.shape[0]
     n_finite = 0
@@ -585,7 +585,7 @@ def _next_beta(beta, ll):
     return candidate if candidate > stepped else stepped
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _systematic_parents(weights, m, rng):
     n = weights.shape[0]
     perm = np.arange(n, dtype=np.int64)
@@ -617,7 +617,7 @@ def _systematic_parents(weights, m, rng):
     return parents
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _weighted_factor(gains, shares, weights, n_gains, n_clones):
     dim = n_gains + (n_clones - 1)
     factor = np.zeros((dim, dim), dtype=np.float64)
@@ -673,7 +673,7 @@ def _weighted_factor(gains, shares, weights, n_gains, n_clones):
     return factor
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _reflect_scalar(step, lo, hi):
     if step >= lo and step <= hi:
         return step
@@ -719,7 +719,7 @@ def _reflect_scalar(step, lo, hi):
     return step
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _fill_features(gains, wgd, shares, ll, n_gains, n_clones, update_wgd, out):
     n = ll.shape[0]
     for i in range(n):
@@ -738,7 +738,7 @@ def _fill_features(gains, wgd, shares, ll, n_gains, n_clones, update_wgd, out):
         out[i, col] = ll[i]
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _decorrelated(origin, current):
     n = origin.shape[0]
     ncols = origin.shape[1]
@@ -787,7 +787,7 @@ def _decorrelated(origin, current):
     return True
 
 
-@njit(nogil=True, cache=True, inline="always")
+@njit(nogil=True, cache=False, inline="always")
 def _bounded_gain_time(value, lower, upper):
     if value < lower:
         return lower if lower - value <= GAIN_TIME_ROUNDOFF else np.nan
@@ -796,7 +796,7 @@ def _bounded_gain_time(value, lower, upper):
     return value
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _gaussian_move_route(target, gains, wgd, shares, ll, beta, factor, free, rng,
                          normals, direction, cand_gains, cand_shares, logits,
                          times_buf, dur_buf, raw_mult_buf, state_buf):
@@ -922,7 +922,7 @@ def _gaussian_move_route(target, gains, wgd, shares, ll, beta, factor, free, rng
     return _STATUS_OK
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _timing_refresh_route(target, gains, wgd, shares, ll, beta, free, rng,
                           cand_gains, mass_buf, times_buf, dur_buf, raw_mult_buf, state_buf):
     n = ll.shape[0]
@@ -947,7 +947,7 @@ def _timing_refresh_route(target, gains, wgd, shares, ll, beta, free, rng,
     return _STATUS_OK
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _wgd_move_route(target, gains, wgd, shares, ll, beta, scale, rng,
                     times_buf, dur_buf, raw_mult_buf, state_buf):
     n = ll.shape[0]
@@ -992,7 +992,7 @@ def _wgd_move_route(target, gains, wgd, shares, ll, beta, scale, rng,
     return _STATUS_OK
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _sample_route_population_numba(target, ancestors, rng):
     half = 8 * ancestors
     n_init = 2 * half
@@ -1214,7 +1214,7 @@ def _sample_route_population_numba(target, ancestors, rng):
     return _STATUS_OK, logz, gains, wgd, shares
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _gaussian_move_pooled(pooled, gains, shares, ll, beta, factor, rng,
                           normals, direction, cand_shares, logits,
                           gain_buf, block_buf, times_buf, dur_buf, raw_mult_buf, state_buf):
@@ -1307,7 +1307,7 @@ def _gaussian_move_pooled(pooled, gains, shares, ll, beta, factor, rng,
     return _STATUS_OK
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _pooled_init_block_numba(pooled, gains, shares, ll, rng):
     n = ll.shape[0]
     max_nodes = max(pooled.target0.n_nodes, max(pooled.target1.n_nodes, pooled.target2.n_nodes))
@@ -1345,7 +1345,7 @@ def _pooled_init_block_numba(pooled, gains, shares, ll, rng):
     return _STATUS_OK
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _pooled_prepare_stage_numba(beta, gains, shares, ll, ancestors, rng):
     n_clones = shares.shape[1]
     dim = 1 + (n_clones - 1)
@@ -1397,7 +1397,7 @@ def _pooled_prepare_stage_numba(beta, gains, shares, ll, ancestors, rng):
     return _STATUS_OK, next_b, logz_inc, factor, cur_gains, cur_shares, cur_ll, origin_feat
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _pooled_stage_block_numba(pooled, gains_slice, shares_slice, ll_slice, beta, factor,
                               lo, start_step, n_steps, record_path,
                               path_gains, path_shares, path_ll, rng):
@@ -1448,7 +1448,7 @@ def _pooled_stage_block_numba(pooled, gains_slice, shares_slice, ll_slice, beta,
     return _STATUS_OK
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _pooled_check_decorrelated_numba(origin_feat, cur_gains, cur_shares, cur_ll):
     ancestors = cur_ll.shape[0]
     n_clones = cur_shares.shape[1]
@@ -1458,7 +1458,7 @@ def _pooled_check_decorrelated_numba(origin_feat, cur_gains, cur_shares, cur_ll)
     return _decorrelated(origin_feat, current_feat)
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _eval_pooled_ll_batch_numba(pooled, gains, shares):
     n = gains.shape[0]
     ll = np.empty(n, dtype=np.float64)
@@ -1490,7 +1490,7 @@ def _eval_pooled_ll_batch_numba(pooled, gains, shares):
     return ll
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True, cache=False)
 def _advance_pooled_chains_numba(pooled, gains, shares, ll, factor, n_steps, rng):
     dim = factor.shape[0]
     n_clones = pooled.alpha.shape[0]
@@ -1575,7 +1575,7 @@ def _dummy_route_target():
 
 
 def ensure_route_kernel_compiled():
-    """Compile or load the cached route SMC kernel once before threaded dispatch."""
+    """Compile the route SMC kernel once before threaded dispatch."""
     global _ROUTE_COMPILED
     if _ROUTE_COMPILED:
         return
@@ -1587,7 +1587,7 @@ def ensure_route_kernel_compiled():
 
 
 def ensure_pooled_kernels_compiled():
-    """Compile or load the cached pooled-WGD SMC kernels once before threaded dispatch."""
+    """Compile the pooled-WGD SMC kernels once before threaded dispatch."""
     global _POOLED_COMPILED
     if _POOLED_COMPILED:
         return

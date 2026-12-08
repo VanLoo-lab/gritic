@@ -106,6 +106,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                 'SMOKE_count_group_table.tsv',
                 'SMOKE_count_group_likelihood_table.tsv',
                 'SMOKE_gain_timing_table.tsv',
+                'SMOKE_gritic_precision.tsv',
                 'SMOKE_likelihood_context_table.tsv',
                 'SMOKE_mutation_table.tsv',
                 'SMOKE_phase_group_table.tsv',
@@ -562,6 +563,16 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                 gain_table.loc[0, 'Timing_CI_Low'],
                 gain_table.loc[0, 'Timing_CI_High'],
             )
+            precision_rows = gritictimer.precisionio.read_gritic_precision_table(
+                output_directory / 'GAIN_gritic_precision.tsv',
+                sample_id='GAIN',
+            )
+            self.assertEqual(len(precision_rows), 1)
+            self.assertEqual(precision_rows[0].segment, '1-1000-1200')
+            self.assertEqual(precision_rows[0].route, route_id)
+            self.assertEqual(precision_rows[0].node_phasing, 'Major')
+            self.assertEqual(precision_rows[0].interval_se_target, gritictimer.precisionio.TIMING_TARGET)
+            self.assertAlmostEqual(precision_rows[0].interval_se, gain_table.loc[0, 'Interval_SE'])
 
             for apply_penalty in (False, True):
                 summary = pd.read_csv(

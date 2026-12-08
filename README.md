@@ -32,6 +32,7 @@ The method is described in [Baker et al. (2024), *The History of Chromosomal Ins
   - [Posterior timing summaries](#posterior-timing-summaries)
   - [`_route_table.tsv`](#_route_tabletsv)
   - [`_gain_timing_table.tsv`](#_gain_timing_tabletsv)
+  - [`_gritic_precision.tsv`](#_gritic_precisiontsv)
   - [`_wgd_calling_info.json`](#_wgd_calling_infojson)
   - [`_gritic_diagnostics.json`](#_gritic_diagnosticsjson)
   - [`_gain_timing_table_wgd_segments.tsv`](#_gain_timing_table_wgd_segmentstsv)
@@ -327,6 +328,7 @@ Append each suffix below to `SAMPLE_ID`. We recommend only considering gained se
 | [`_posterior_timing_table_summary_penalty_*.tsv`](#posterior-timing-summaries) | Main gain-timing summaries, with ordinary and penalized route weights. |
 | [`_route_table.tsv`](#_route_tabletsv) | Route probabilities and segment metadata. |
 | [`_gain_timing_table.tsv`](#_gain_timing_tabletsv) | Gain-node timing conditional on each route. |
+| [`_gritic_precision.tsv`](#_gritic_precisiontsv) | Mandatory per-gain SMC precision, targets, route probabilities, and status for independently fitted routes. |
 | [`_wgd_calling_info.json`](#_wgd_calling_infojson) | Sample WGD call, timing and interval settings. |
 | `_timing_dicts/WGD_timing_draws.tsv` | Equal-weight SMC draws of the shared tumour WGD time for WGD-positive runs. |
 | [`_gritic_diagnostics.json`](#_gritic_diagnosticsjson) | Run settings, software, analysis summaries and execution measurements. |
@@ -385,6 +387,12 @@ For each gain, `Timing` is the median, `Timing_Mean` is the mean, `Timing_Std` i
 Each route has its own rows, including mirror orientations that reuse a fit (which share the fitted route's `Inference_Route` and `Interval_SE` values). A route with no independent gains contributes no rows. The separate segment-level `timing_se` in the diagnostics JSON combines squared jackknife changes across gains and both tails weighted by each route's posterior probability for the stopping decision; because of that weighting and averaging, a converged segment can still contain individual gain rows whose per-gain `Interval_SE` exceeds 0.008.
 
 `Node_Phasing` is `Major` or `Minor`; a route with one extant allele component labels every node `Major`.
+
+### _gritic_precision.tsv
+
+Every successful run writes `SAMPLE_ID_gritic_precision.tsv`, including runs using `--no-diagnostics`. The table contains one row per independently timeable gain node in each independently fitted route (unphased mirror orientations that reuse another route's fit are omitted so each fitted gain appears once; samples with no timeable gains write a header-only table).
+
+Columns are `Sample_ID`, `Segment`, `Route`, `Node`, `Node_Phasing`, `Route_Probability`, `Penalized_Route_Probability`, `Route_Higher_Probability_Mass`, `Penalized_Route_Higher_Probability_Mass`, `Interval_SE`, `Interval_SE_Target`, `Status`, `Populations`, `Draws_Total`, and `Precision_Method`. `Route_Higher_Probability_Mass` and `Penalized_Route_Higher_Probability_Mass` give the normalized probability mass of all routes in the segment (including 0-gain and mirrored routes) with strictly higher probability than the row's route, allowing downstream consumers to filter by cumulative route probability mass without opening `_route_table.tsv`. `Status` is `met` when `Interval_SE <= Interval_SE_Target`, `unmet` when finite and above target, and `undefined` when `NaN` or `Infinity`. Use `gritic.precisionio.read_gritic_precision_table(path)` to read and validate the table without importing Numba.
 
 ### _wgd_calling_info.json
 

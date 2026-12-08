@@ -8,18 +8,16 @@ import numpy as np
 from scipy.special import expit, logsumexp, softmax
 
 from gritic import route_smc_numba
+from gritic.precisionio import (
+    ANCESTORS,
+    INITIAL_POPULATIONS,
+    MAX_POPULATIONS,
+    POSTERIOR_DRAW_COUNT,
+    ROUTE_PROBABILITY_TARGET,
+    TAIL_PROB,
+    TIMING_TARGET,
+)
 from gritic.route_smc import sample_population
-
-
-# At equal odds, a change of .075 nat changes either probability by .01875
-# to first order. Use this probability scale across the posterior.
-ROUTE_PROBABILITY_TARGET = .075 / 4
-TIMING_TARGET = .008
-ANCESTORS = 512
-INITIAL_POPULATIONS = 4
-MAX_POPULATIONS = 16
-POSTERIOR_DRAW_COUNT = INITIAL_POPULATIONS * ANCESTORS
-TAIL_PROB = .025
 
 
 def populations_needed(ratio, current):

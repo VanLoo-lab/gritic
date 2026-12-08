@@ -413,7 +413,7 @@ def get_major_cn_mode(sample):
         )
     return get_major_cn_mode_from_cn_table(cn_table, _validated=True)
 
-@njit(parallel=True, cache=True)
+@njit(parallel=True, cache=False)
 def log_likelihood_numba_parallel(mult_array, mult_states, group_weights):
     log_likelihood_store = np.zeros(mult_states.shape[0])
     for i in prange(mult_states.shape[0]):

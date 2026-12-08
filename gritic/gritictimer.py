@@ -21,7 +21,7 @@ from gritic.sampletools import (
     Segment,
     get_major_cn_mode,
 )
-from gritic import dataloader, outputtools, route_inference, route_smc_numba, tableio, timingio, validation
+from gritic import dataloader, outputtools, precisionio, route_inference, route_smc_numba, tableio, timingio, validation
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
 from gritic.route_smc import UnresolvedRouteFitError
 from gritic.wgd_posterior import fit_pooled_wgd
@@ -2759,6 +2759,7 @@ def _write_segment_results(
     interval_config,
     route_output,
     timing_output,
+    precision_output,
 ):
     segment_route_table = classifier.get_route_table()
     segment_timing_table = classifier.get_timing_table(
@@ -2798,6 +2799,16 @@ def _write_segment_results(
 
     write_route_table(segment_route_table, route_output, header=False)
     write_gain_timing_table(segment_timing_table, timing_output, header=False)
+    precisionio.write_gritic_precision_rows(
+        precision_output,
+        precisionio.gritic_precision_rows(
+            sample_id=sample_id,
+            segment_id=segment.segment_id,
+            segment_route_table=segment_route_table,
+            output_routes=classifier._get_output_routes(),
+            interval_se_target=route_inference.TIMING_TARGET,
+        ),
+    )
     methods = {}
     precision = None
     for route in classifier.routes.values():
@@ -2833,12 +2844,14 @@ def process_segments(
     validation.validate_sample_id(sample_id)
     route_table_path = output_dir/f"{sample_id}_route_table.tsv"
     timing_table_path = output_dir/f"{sample_id}_gain_timing_table.tsv"
+    precision_table_path = output_dir/f"{sample_id}{precisionio.GRITIC_PRECISION_SUFFIX}"
     inference_summary = {}
     retained_archive_segments = set()
 
     with (
         _open_segment_table(route_table_path, ROUTE_TABLE_COLUMNS) as route_output,
         _open_segment_table(timing_table_path, GAIN_TIMING_TABLE_COLUMNS) as timing_output,
+        _open_segment_table(precision_table_path, precisionio.GRITIC_PRECISION_COLUMNS) as precision_output,
     ):
         for cn_state, state_segments in segments.items():
             state_segments = list(state_segments)
@@ -2945,6 +2958,7 @@ def process_segments(
                         interval_config,
                         route_output,
                         timing_output,
+                        precision_output,
                     )
                 del classifier_jobs
                 del classifier
@@ -3301,6 +3315,7 @@ def process_sample(
         sample_subclone_table_path,
         route_table_path,
         output_dir / f'{sample.sample_id}_gain_timing_table.tsv',
+        output_dir / f'{sample.sample_id}{precisionio.GRITIC_PRECISION_SUFFIX}',
         calling_info_path,
         *(output_dir / f'{sample.sample_id}_posterior_timing_table_summary_'
           f'penalty_{penalty}.tsv' for penalty in (False, True)),

@@ -107,6 +107,28 @@ GAIN_TIMING_TABLE_COLUMNS = GAIN_TIMING_KEY_COLUMNS + [
     'Interval_SE',
 ]
 
+GRITIC_PRECISION_SUFFIX = '_gritic_precision.tsv'
+GRITIC_PRECISION_METHOD = 'delete_one_population_jackknife'
+GRITIC_PRECISION_STATUSES = ('met', 'unmet', 'undefined')
+GRITIC_PRECISION_KEY_COLUMNS = ('Sample_ID', 'Segment', 'Route', 'Node')
+GRITIC_PRECISION_COLUMNS = (
+    'Sample_ID',
+    'Segment',
+    'Route',
+    'Node',
+    'Node_Phasing',
+    'Route_Probability',
+    'Penalized_Route_Probability',
+    'Route_Higher_Probability_Mass',
+    'Penalized_Route_Higher_Probability_Mass',
+    'Interval_SE',
+    'Interval_SE_Target',
+    'Status',
+    'Populations',
+    'Draws_Total',
+    'Precision_Method',
+)
+
 GAIN_DRAW_COLUMNS = SEGMENT_METADATA_COLUMNS + [
     'Posterior_Sample_Index',
     'Route',
