@@ -13,7 +13,7 @@ import numpy as np
 import networkx as nx
 from gritic.route_catalogue import get_routes
 
-from scipy.special import logsumexp
+from scipy.special import logsumexp, softmax
 
 from gritic.sampletools import (
     MULT_NEGATIVE_TOLERANCE,
@@ -251,6 +251,10 @@ class Route:
         self.inference_method = None
         self.smc_precision = None
         self.gain_interval_se = {}
+        self.population_log_evidence = None
+        self.archive_population_sizes = None
+        self.probability_se = np.nan
+        self.penalized_probability_se = np.nan
 
     def get_average_events(self, event_type):
         if self.n_events_store is None:
@@ -394,6 +398,8 @@ class Route:
         self.inference_method = ('Zero_Support' if mirror_route.inference_method == 'Zero_Support'
                                  else 'Unphased_Mirror')
         self.smc_precision = mirror_route.smc_precision
+        self.population_log_evidence = mirror_route.population_log_evidence
+        self.archive_population_sizes = mirror_route.archive_population_sizes
 
     def run_sampling(
         self,
@@ -536,17 +542,157 @@ class RouteClassifier:
         for route in self.routes.values():
             route.reset_fit()
 
+    @staticmethod
+    def _jackknife_se(loo_values):
+        count = loo_values.shape[0]
+        centered = loo_values - loo_values.mean(axis=0, keepdims=True)
+        variance = ((count - 1) / count) * np.sum(centered * centered, axis=0)
+        return np.sqrt(np.maximum(0.0, variance))
+
+    @staticmethod
+    def _loo_route_mean_events(route, populations):
+        if route.n_events_store is None or 'N_Events' not in route.n_events_store:
+            return None
+        events = np.asarray(route.n_events_store['N_Events'], dtype=float)
+        if events.ndim != 1 or events.size == 0 or not np.isfinite(events).all() or np.any(events < 0):
+            return None
+        if route.archive_population_sizes is not None:
+            sizes = np.asarray(route.archive_population_sizes, dtype=np.intp)
+            if sizes.ndim != 1 or len(sizes) != populations or int(sizes.sum()) != events.size:
+                raise ValueError(
+                    'Archived population sizes must match the population count '
+                    'and route N_Events draw count'
+                )
+            boundaries = np.cumsum(sizes)
+            starts = boundaries - sizes
+            pop_sums = np.array([events[s:e].sum() for s, e in zip(starts, boundaries)], dtype=float)
+            remaining = events.size - sizes
+            if np.any(remaining <= 0):
+                return None
+            return ( float(pop_sums.sum()) - pop_sums ) / remaining
+        if events.size == 1 or np.all(events == events[0]):
+            return np.full(populations, float(events[0]), dtype=float)
+        if events.size >= populations:
+            blocks = np.array_split(events, populations)
+            sizes = np.array([len(block) for block in blocks], dtype=np.intp)
+            pop_sums = np.array([block.sum() for block in blocks], dtype=float)
+            return (float(pop_sums.sum()) - pop_sums) / (events.size - sizes)
+        return np.full(populations, float(events.mean()), dtype=float)
+
     def _finalize_fit(self):
         route_ids = sorted(self.routes)
-        log_scores = np.asarray([
-            self.routes[route_id].log_evidence
-            + np.log(self.get_route_prior_weight(self.routes[route_id]))
+        prior_log_weights = np.asarray([
+            np.log(self.get_route_prior_weight(self.routes[route_id]))
             for route_id in route_ids
-        ])
+        ], dtype=float)
+        log_evidences = np.asarray([
+            self.routes[route_id].log_evidence
+            for route_id in route_ids
+        ], dtype=float)
+        log_scores = log_evidences + prior_log_weights
         if not np.isfinite(log_scores).any():
             raise ValueError('All routes have zero or undefined likelihood for this segment')
         probabilities = np.exp(log_scores - logsumexp(log_scores))
         self.route_probabilities = dict(zip(route_ids, probabilities))
+
+        supported = [idx for idx, score in enumerate(log_scores) if np.isfinite(score)]
+        supported_set = set(supported)
+        for idx, route_id in enumerate(route_ids):
+            if idx not in supported_set:
+                route = self.routes[route_id]
+                route.probability_se = 0.0
+                route.penalized_probability_se = 0.0
+
+        supported_routes = [self.routes[route_ids[idx]] for idx in supported]
+        events_finite = all(
+            route.n_events_store is not None
+            and 'N_Events' in route.n_events_store
+            and len(route.n_events_store['N_Events']) > 0
+            and np.all(np.isfinite(route.n_events_store['N_Events']))
+            and np.all(np.asarray(route.n_events_store['N_Events'], dtype=float) >= 0)
+            for route in supported_routes
+        )
+
+        if len(supported) <= 1:
+            for route in supported_routes:
+                route.probability_se = 0.0
+                route.penalized_probability_se = 0.0 if events_finite else np.nan
+            return
+
+        pop_counts = {
+            len(route.population_log_evidence)
+            for route in supported_routes
+            if route.population_log_evidence is not None
+        }
+        if not pop_counts:
+            if events_finite:
+                avg_events = np.array([
+                    float(route.get_average_events('N_Events'))
+                    for route in supported_routes
+                ], dtype=float)
+                with np.errstate(over='ignore'):
+                    pen_scores = log_scores[supported] - posteriortablegen.NON_PARSIMONY_PENALTY_COEFFICIENT * avg_events
+                pen_valid = bool(np.isfinite(pen_scores).any())
+            else:
+                pen_valid = False
+            for route in supported_routes:
+                route.probability_se = 0.0
+                route.penalized_probability_se = 0.0 if pen_valid else np.nan
+            return
+
+        if len(pop_counts) != 1:
+            raise ValueError('Supported SMC routes in a segment must share one population count')
+        populations = pop_counts.pop()
+        if populations < 2:
+            raise ValueError('Delete-one-population jackknife requires at least two populations')
+
+        deletions = ~np.eye(populations, dtype=bool)
+        loo_logz_columns = []
+        for route in supported_routes:
+            if route.population_log_evidence is not None:
+                pop_logz = np.asarray(route.population_log_evidence, dtype=float)
+                scaled = np.where(deletions, pop_logz, -np.inf)
+                loo_logz_columns.append(logsumexp(scaled, axis=1) - np.log(populations - 1))
+            else:
+                loo_logz_columns.append(np.full(populations, float(route.log_evidence), dtype=float))
+
+        loo_scores = np.column_stack(loo_logz_columns) + prior_log_weights[supported][None, :]
+        loo_probs = softmax(loo_scores, axis=1)
+        prob_ses = self._jackknife_se(loo_probs)
+
+        loo_event_cols = (
+            [self._loo_route_mean_events(route, populations) for route in supported_routes]
+            if events_finite
+            else [None]
+        )
+        if all(col is not None for col in loo_event_cols):
+            loo_mean_events = np.column_stack(loo_event_cols)
+            with np.errstate(over='ignore'):
+                loo_pen_scores = (
+                    loo_scores
+                    - posteriortablegen.NON_PARSIMONY_PENALTY_COEFFICIENT * loo_mean_events
+                )
+            finite_mask = np.isfinite(loo_pen_scores)
+            if finite_mask.any(axis=1).all():
+                row_max = np.max(
+                    np.where(finite_mask, loo_pen_scores, -np.inf),
+                    axis=1,
+                    keepdims=True,
+                )
+                weights = np.exp(loo_pen_scores - row_max)
+                normalizers = weights.sum(axis=1, keepdims=True)
+                if np.all(np.isfinite(normalizers) & (normalizers > 0)):
+                    pen_ses = self._jackknife_se(weights / normalizers)
+                else:
+                    pen_ses = np.full(len(supported_routes), np.nan)
+            else:
+                pen_ses = np.full(len(supported_routes), np.nan)
+        else:
+            pen_ses = np.full(len(supported_routes), np.nan)
+
+        for route, prob_se, pen_se in zip(supported_routes, prob_ses, pen_ses, strict=True):
+            route.probability_se = float(prob_se)
+            route.penalized_probability_se = float(pen_se)
 
     def fit_routes(
         self,
@@ -594,6 +740,8 @@ class RouteClassifier:
             'Inference_Route': [],
             TIMING_REPRESENTATION_COLUMN: [],
             'Probability': [],
+            'Probability_SE': [],
+            'Penalized_Probability_SE': [],
             'Average_N_Events': [],
             'Average_Pre_WGD_Losses': [],
             'Average_Post_WGD_Losses': [],
@@ -608,6 +756,8 @@ class RouteClassifier:
                 self.timing_representation
             )
             route_table_data['Probability'].append(probability)
+            route_table_data['Probability_SE'].append(route.probability_se)
+            route_table_data['Penalized_Probability_SE'].append(route.penalized_probability_se)
             route_table_data['Average_N_Events'].append(
                 route.get_average_events('N_Events')
             )
@@ -2458,7 +2608,17 @@ def time_wgd_major_cn_2(
         )
     
     wgd_timing_table = pd.concat(wgd_timing_tables)
-    wgd_timing_table = wgd_timing_table.drop(columns=['Node','Average_Pre_WGD_Losses','Average_Post_WGD_Losses','Probability'])
+    wgd_timing_table = wgd_timing_table.drop(
+        columns=[
+            'Node',
+            'Average_Pre_WGD_Losses',
+            'Average_Post_WGD_Losses',
+            'Probability',
+            'Probability_SE',
+            'Penalized_Probability_SE',
+        ],
+        errors='ignore',
+    )
  
     max_segment_width = sum(segment_width_store.values())
     segments_with_max_overlap,overlap_width,best_overlap_timing = distributiontools.get_ids_with_maximum_overlap(segment_ci_store,segment_width_store)

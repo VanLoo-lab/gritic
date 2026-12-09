@@ -143,6 +143,11 @@ def add_penalized_probability(route_table):
                 segment_indexes,
                 'Penalized_Probability',
             ] = np.nan
+            if 'Penalized_Probability_SE' in penalized_table.columns:
+                penalized_table.loc[
+                    segment_indexes,
+                    'Penalized_Probability_SE',
+                ] = np.nan
             continue
 
         with np.errstate(divide='ignore', over='ignore'):
@@ -156,6 +161,11 @@ def add_penalized_probability(route_table):
                 segment_indexes,
                 'Penalized_Probability',
             ] = np.nan
+            if 'Penalized_Probability_SE' in penalized_table.columns:
+                penalized_table.loc[
+                    segment_indexes,
+                    'Penalized_Probability_SE',
+                ] = np.nan
             continue
 
         log_weights -= np.max(log_weights[finite_weights])
@@ -166,6 +176,11 @@ def add_penalized_probability(route_table):
                 segment_indexes,
                 'Penalized_Probability',
             ] = np.nan
+            if 'Penalized_Probability_SE' in penalized_table.columns:
+                penalized_table.loc[
+                    segment_indexes,
+                    'Penalized_Probability_SE',
+                ] = np.nan
             continue
         penalized_table.loc[
             segment_indexes,
@@ -214,6 +229,17 @@ def _validate_route_table(route_table, sample_id):
             route_table[probability_column],
             errors='coerce',
         )
+    for se_column in ('Probability_SE', 'Penalized_Probability_SE'):
+        raw_se = route_table[se_column]
+        if pd.api.types.is_bool_dtype(raw_se.dtype) or (
+            raw_se.dtype == object
+            and any(isinstance(value, (bool, np.bool_)) for value in raw_se)
+        ):
+            raise ValueError('Route probability standard errors must be finite and non-negative')
+        numeric_se = pd.to_numeric(raw_se, errors='coerce')
+        if numeric_se.isna().any() or not np.isfinite(numeric_se).all() or (numeric_se < 0).any():
+            raise ValueError('Route probability standard errors must be finite and non-negative')
+        route_table[se_column] = numeric_se
     route_table['Average_N_Events'] = pd.to_numeric(
         route_table['Average_N_Events'],
         errors='coerce',

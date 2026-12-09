@@ -114,7 +114,9 @@ def make_route_row(
     segment_id='segment',
     route='route-a',
     probability=1.0,
+    probability_se=0.0,
     penalized_probability=1.0,
+    penalized_probability_se=0.0,
     average_events=2.0,
     chromosome='1',
     segment_start=10,
@@ -136,7 +138,9 @@ def make_route_row(
         'N_Mutations': 12,
         'Mutation_Rate': 0.01,
         'Probability': probability,
+        'Probability_SE': probability_se,
         'Penalized_Probability': penalized_probability,
+        'Penalized_Probability_SE': penalized_probability_se,
         'Average_N_Events': average_events,
         'Average_Pre_WGD_Losses': 0.0,
         'Average_Post_WGD_Losses': 0.0,
@@ -256,12 +260,14 @@ class PenalizedProbabilityTest(unittest.TestCase):
                 segment_id='s1',
                 route='a',
                 probability=0.75,
+                penalized_probability_se=0.0125,
                 average_events=1,
             ),
             make_route_row(
                 segment_id='s1',
                 route='b',
                 probability=0.25,
+                penalized_probability_se=0.0125,
                 average_events=2,
             ),
             make_route_row(
@@ -282,6 +288,10 @@ class PenalizedProbabilityTest(unittest.TestCase):
         result = posteriortablegen.add_penalized_probability(table)
 
         pd.testing.assert_frame_equal(table, original)
+        np.testing.assert_array_equal(
+            result.loc[result['Segment_ID'] == 's1', 'Penalized_Probability_SE'],
+            [0.0125, 0.0125],
+        )
         for _, segment in result.groupby(['Sample_ID', 'Segment_ID']):
             self.assertAlmostEqual(segment['Penalized_Probability'].sum(), 1)
         coefficient = posteriortablegen.NON_PARSIMONY_PENALTY_COEFFICIENT
@@ -333,6 +343,7 @@ class PenalizedProbabilityTest(unittest.TestCase):
                 ])
                 result = posteriortablegen.add_penalized_probability(table)
                 self.assertTrue(result['Penalized_Probability'].isna().all())
+                self.assertTrue(result['Penalized_Probability_SE'].isna().all())
 
     def test_zero_probability_route_stays_zero_when_segment_is_valid(self):
         table = pd.DataFrame([
@@ -378,12 +389,16 @@ class InputTableValidationTest(unittest.TestCase):
     def test_route_table_coerces_numeric_strings(self):
         table = route_table([make_route_row(
             probability='0.75',
+            probability_se='0.01',
             penalized_probability='0.25',
+            penalized_probability_se='0.02',
             average_events='2.5',
         )])
         posteriortablegen._validate_route_table(table, 'sample')
         self.assertEqual(table.loc[0, 'Probability'], 0.75)
+        self.assertEqual(table.loc[0, 'Probability_SE'], 0.01)
         self.assertEqual(table.loc[0, 'Penalized_Probability'], 0.25)
+        self.assertEqual(table.loc[0, 'Penalized_Probability_SE'], 0.02)
         self.assertEqual(table.loc[0, 'Average_N_Events'], 2.5)
 
     def test_route_table_rejects_missing_columns_and_blank_identifiers(self):
@@ -406,12 +421,18 @@ class InputTableValidationTest(unittest.TestCase):
         cases = (
             ('Probability', -0.1, 'probabilities'),
             ('Penalized_Probability', -0.1, 'probabilities'),
+            ('Probability_SE', -0.01, 'standard errors'),
+            ('Penalized_Probability_SE', -0.01, 'standard errors'),
+            ('Probability_SE', np.nan, 'standard errors'),
+            ('Penalized_Probability_SE', np.inf, 'standard errors'),
+            ('Probability_SE', True, 'standard errors'),
             ('Average_N_Events', -0.1, 'Average_N_Events'),
         )
         for column, value, message in cases:
-            with self.subTest(column=column):
-                table = route_table([make_route_row()])
-                table.loc[0, column] = value
+            with self.subTest(column=column, value=value):
+                row = make_route_row()
+                row[column] = value
+                table = route_table([row])
                 with self.assertRaisesRegex(ValueError, message):
                     posteriortablegen._validate_route_table(table, 'sample')
 

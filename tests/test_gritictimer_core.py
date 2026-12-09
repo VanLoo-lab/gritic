@@ -44,21 +44,33 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
             'density',
             'inference_method',
             'smc_precision',
+            'population_log_evidence',
+            'archive_population_sizes',
         ):
             self.assertIsNone(getattr(route, attribute), attribute)
         self.assertTrue(np.isnan(route.run_time))
+        self.assertTrue(np.isnan(route.probability_se))
+        self.assertTrue(np.isnan(route.penalized_probability_se))
 
         route.log_evidence = 5
         route.node_timing = np.ones((1, 1))
         route.run_time = 1
         route.inference_method = 'Waste_Free_SMC'
         route.smc_precision = {'met': True}
+        route.population_log_evidence = np.zeros(4)
+        route.archive_population_sizes = np.array([1, 1, 1, 1])
+        route.probability_se = 0.01
+        route.penalized_probability_se = 0.02
         route.reset_fit()
         self.assertIsNone(route.log_evidence)
         self.assertIsNone(route.node_timing)
         self.assertIsNone(route.inference_method)
         self.assertIsNone(route.smc_precision)
+        self.assertIsNone(route.population_log_evidence)
+        self.assertIsNone(route.archive_population_sizes)
         self.assertTrue(np.isnan(route.run_time))
+        self.assertTrue(np.isnan(route.probability_se))
+        self.assertTrue(np.isnan(route.penalized_probability_se))
 
     def test_average_events_and_node_timing_before_and_after_fit(self):
         route = next(iter(
@@ -134,6 +146,8 @@ class RouteClassifierOutputTest(unittest.TestCase):
         table = classifier.get_route_table()
         self.assertEqual(table['Route'].tolist(), [route.short_id])
         self.assertEqual(table['Probability'].tolist(), [1.0])
+        self.assertEqual(table['Probability_SE'].tolist(), [0.0])
+        self.assertEqual(table['Penalized_Probability_SE'].tolist(), [0.0])
         self.assertEqual(table['Average_N_Events'].tolist(), [1.5])
         self.assertTrue(np.isnan(table.loc[0, 'Average_Pre_WGD_Losses']))
         self.assertTrue(np.isnan(table.loc[0, 'Average_Post_WGD_Losses']))
@@ -419,6 +433,136 @@ class TimerHelperTest(unittest.TestCase):
             'WGD_Status': True,
             'Best_Overlap_Timing': None,
         })
+
+
+class RouteProbabilityJackknifeSETest(unittest.TestCase):
+    @staticmethod
+    def _manual_jackknife_se(loo_matrix):
+        pops = loo_matrix.shape[0]
+        centered = loo_matrix - loo_matrix.mean(axis=0, keepdims=True)
+        return np.sqrt(((pops - 1) / pops) * np.sum(centered * centered, axis=0))
+
+    def test_joint_jackknife_propagates_evidence_and_uneven_population_events(self):
+        classifier = gritictimer.RouteClassifier(3, 1, True, 'Default')
+        route_ids = sorted(classifier.routes)
+        self.assertEqual(len(route_ids), 3)
+
+        # Simulate P=5 populations with uneven hypergeometric archive block sizes summing to 10.
+        sizes = np.array([3, 1, 2, 2, 2], dtype=np.intp)
+        pop_logz = [
+            np.log([1.0, 1.4, 0.9, 1.1, 1.2]),
+            np.log([0.6, 0.5, 0.8, 0.7, 0.6]),
+            np.log([0.2, 0.3, 0.2, 0.1, 0.2]),
+        ]
+        event_draws = [
+            np.array([2, 2, 3, 2, 3, 3, 2, 2, 3, 2], dtype=float),
+            np.array([3, 3, 3, 4, 3, 4, 3, 3, 4, 3], dtype=float),
+            np.array([2, 2, 2, 2, 2, 2, 2, 2, 2, 2], dtype=float),
+        ]
+        for rid, lz, ev in zip(route_ids, pop_logz, event_draws, strict=True):
+            route = classifier.routes[rid]
+            route.population_log_evidence = lz
+            route.log_evidence = float(gritictimer.logsumexp(lz) - np.log(len(lz)))
+            route.archive_population_sizes = sizes
+            route.n_events_store = {'N_Events': ev, 'Pre_WGD_Losses': ev * 0, 'Post_WGD_Losses': ev * 0}
+            route.inference_method = 'Waste_Free_SMC'
+            route.run_time = 0.1
+            route.density = 1.0
+
+        classifier._finalize_fit()
+        table = gritictimer.posteriortablegen.add_penalized_probability(
+            classifier.get_route_table().assign(Sample_ID='S', Segment_ID='seg1')
+        ).set_index('Route')
+
+        # Manual LOO verification across all 5 population deletions.
+        pops = 5
+        deletions = ~np.eye(pops, dtype=bool)
+        loo_logz = np.column_stack([
+            gritictimer.logsumexp(np.where(deletions, lz, -np.inf), axis=1) - np.log(pops - 1)
+            for lz in pop_logz
+        ])
+        loo_probs = gritictimer.softmax(loo_logz, axis=1)
+        expected_prob_se = self._manual_jackknife_se(loo_probs)
+
+        starts = np.cumsum(sizes) - sizes
+        ends = np.cumsum(sizes)
+        loo_events = np.column_stack([
+            np.array([(ev.sum() - ev[s:e].sum()) / (len(ev) - (e - s)) for s, e in zip(starts, ends)])
+            for ev in event_draws
+        ])
+        coeff = gritictimer.posteriortablegen.NON_PARSIMONY_PENALTY_COEFFICIENT
+        loo_pen_probs = gritictimer.softmax(loo_logz - coeff * loo_events, axis=1)
+        expected_pen_se = self._manual_jackknife_se(loo_pen_probs)
+
+        for idx, rid in enumerate(route_ids):
+            short_id = classifier.routes[rid].short_id
+            self.assertAlmostEqual(table.loc[short_id, 'Probability_SE'], expected_prob_se[idx], places=14)
+            self.assertAlmostEqual(
+                table.loc[short_id, 'Penalized_Probability_SE'], expected_pen_se[idx], places=14
+            )
+
+    def test_unphased_mirror_halves_combined_fit_se_and_fixed_no_gain_tracks_competitor_se(self):
+        classifier = gritictimer.RouteClassifier(4, 4, False, 'No_WGD')
+        asym_source = next(
+            r for r in classifier.routes.values()
+            if r.mirror_route_id != r.route_id and r.route_id < r.mirror_route_id
+        )
+        asym_mirror = classifier.routes[asym_source.mirror_route_id]
+        sym_route = next(r for r in classifier.routes.values() if r.mirror_route_id == r.route_id)
+
+        # Restrict to one asymmetric mirror pair (SMC) plus one symmetric fixed route (Fixed_No_Gain)
+        # plus one Zero_Support route to exercise all regimes simultaneously.
+        zero_route = next(
+            r for r in classifier.routes.values()
+            if r.route_id not in {asym_source.route_id, asym_mirror.route_id, sym_route.route_id}
+        )
+        classifier.routes = {
+            r.route_id: r for r in (asym_source, asym_mirror, sym_route, zero_route)
+        }
+
+        pop_lz = np.log([1.0, 1.5, 0.8, 1.2])
+        asym_source.population_log_evidence = pop_lz
+        asym_source.log_evidence = float(gritictimer.logsumexp(pop_lz) - np.log(4))
+        asym_source.archive_population_sizes = np.array([2, 2, 2, 2], dtype=np.intp)
+        asym_source.n_events_store = {
+            'N_Events': np.full(8, 4.0),
+            'Pre_WGD_Losses': np.full(8, np.nan),
+            'Post_WGD_Losses': np.full(8, np.nan),
+        }
+        asym_source.gain_interval_se = {n: 0.004 for n in asym_source.route_tree.timeable_nodes}
+        asym_source.node_timing = np.full((len(asym_source.route_tree.non_phased_node_order), 8), 0.5)
+        asym_source.wgd_timing_store = np.full(8, np.nan)
+        asym_source.mult_store = np.ones((8, 12))
+        asym_source.density = 1.0
+        asym_source.inference_method = 'Waste_Free_SMC'
+        asym_mirror._reuse_fitted_unphased_mirror(asym_source, 0)
+
+        # Fixed_No_Gain competitor: deterministic log_evidence (population_log_evidence is None),
+        # yet its normalized posterior probability fluctuates as asym_source's evidence varies!
+        sym_route.log_evidence = 0.0
+        sym_route.n_events_store = {
+            'N_Events': np.full(8, 4.0),
+            'Pre_WGD_Losses': np.full(8, np.nan),
+            'Post_WGD_Losses': np.full(8, np.nan),
+        }
+        sym_route.inference_method = 'Fixed_No_Gain'
+
+        zero_route.log_evidence = -np.inf
+        zero_route.inference_method = 'Zero_Support'
+
+        classifier._finalize_fit()
+
+        self.assertEqual(zero_route.probability_se, 0.0)
+        self.assertEqual(zero_route.penalized_probability_se, 0.0)
+        self.assertGreater(sym_route.probability_se, 0.0)
+        # Since P_source + P_mirror + P_sym == 1 and P_source == P_mirror in every deletion,
+        # SE(P_source) == SE(P_mirror) == 0.5 * SE(P_sym)!
+        self.assertAlmostEqual(asym_source.probability_se, asym_mirror.probability_se, places=15)
+        self.assertAlmostEqual(asym_source.probability_se, 0.5 * sym_route.probability_se, places=15)
+        self.assertAlmostEqual(
+            asym_source.penalized_probability_se, 0.5 * sym_route.penalized_probability_se, places=15
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

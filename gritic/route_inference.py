@@ -105,6 +105,7 @@ class RoutePool:
         self.logz = []
         self.populations = []
         self._archive = None
+        self._archive_sizes = None
         self.seconds = 0.
 
     def record_population(self, logz, gains, wgd, shares, seconds):
@@ -112,6 +113,7 @@ class RoutePool:
         self.populations.append((gains, wgd, shares))
         self.gain_count = gains.shape[1]
         self._archive = None
+        self._archive_sizes = None
         self.seconds += seconds
 
     def add_population(self, ancestors, *, rng=None):
@@ -131,6 +133,7 @@ class RoutePool:
         if self._archive is None:
             sizes = [len(draws[0]) for draws in self.populations]
             rows = select_population_rows(sizes, self.archive_size, self.rng)
+            self._archive_sizes = np.array([len(idx) for idx in rows], dtype=np.intp)
             self._archive = tuple(np.concatenate([array[idx] for array, idx in zip(arrays, rows, strict=True)])
                                   for arrays in zip(*self.populations, strict=True))
         return self._archive
@@ -263,6 +266,10 @@ def _finalize_pools(pools, diagnostics, diagnostic_seconds):
         # Each independent run estimates the same evidence irrespective of its chain lengths.
         logz = logsumexp(pool.logz) - np.log(len(pool.logz))
         draws = pool.archive()
+        route = getattr(pool.problem, 'route', None)
+        if route is not None:
+            route.population_log_evidence = np.array(pool.logz, dtype=float)
+            route.archive_population_sizes = pool._archive_sizes.copy()
         seconds = pool.seconds + diagnostic_seconds / len(pools) + (time.perf_counter() - start)
         results[key] = (logz, *draws, pool.gain_interval_se, seconds)
     return results, diagnostics
