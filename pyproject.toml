@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "gritic"
 import-names = ["gritic"]
-version = "0.4.5"
+version = "0.4.6"
 description = "A module to time complex copy number gains in cancer genomes"
 readme = "README.md"
 requires-python = ">=3.13"
