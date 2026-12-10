@@ -116,7 +116,7 @@ All SNVs for the sample, with either `Mutation_ID` or `Position` required alongs
 
 Supplying `--drop-unrecognized-phasing` drops mutations with unrecognized phasing and reports the number dropped and the unrecognized values.
 
-Input mutation columns named `Segment_Start`, `Segment_End`, `Major_CN`, or `Minor_CN` are ignored because GRITIC always annotates those values from the copy-number table.
+Input mutation columns named `Segment_Start`, `Segment_End`, `Major_CN`, or `Minor_CN` are ignored because GRITIC always annotates those values from the copy-number table. Do not use GRITIC's internal reserved mutation columns (`Count_Group_ID`, `Phase_Group_ID`, `Likelihood_Context_ID`, `GRITIC_Mutation_ID`, `Segment_Mutation_Index`) or columns prefixed with `Log_Prob_` or `Alt_Count_Correction_` as input column names.
 
 GRITIC selects the segment-assignment mode from the columns present in the two tables:
 
@@ -372,7 +372,7 @@ Standard deviations describe the spread of the posterior draws, using the popula
 
 This table contains one row for each supported route of each timed segment, keyed by `(Sample_ID, Segment_ID, Route)`. Routes with no independently timeable gains are retained here. The `Zero_Support` entry in the segment diagnostics lists routes excluded by the detection model.
 
-`Timing_Representation` is `Route_Particles` for ordinary gained routes and `Uniform_No_Gain` when every extant copy spans the `[0,1]` interval. The table stores ordinary `Probability` and post-hoc `Penalized_Probability`, their delete-one-population jackknife Monte Carlo standard errors (`Probability_SE` and `Penalized_Probability_SE`, which are `0.0` for non-SMC/single-route segments and blank when penalized route probabilities cannot be normalized), average event and loss counts, runtime (`Time`), and segment and WGD metadata. `Density` is 1 for the analytic uniform no-gain fit and empty for other fits. For sampled routes, use the segment's `analysis.route_inference` entry to assess route probability and timing precision. [Posterior sampling](#posterior-sampling)
+`Timing_Representation` is `Route_Particles` for ordinary gained routes and `Uniform_No_Gain` when every extant copy spans the `[0,1]` interval. The table stores ordinary `Probability` and post-hoc `Penalized_Probability`, their delete-one-population jackknife Monte Carlo standard errors (`Probability_SE` and `Penalized_Probability_SE`, which are `0.0` for non-SMC/single-route segments and for `Penalized_Probability_SE` under fixed pooled-WGD conditioning, and blank when penalized route probabilities cannot be normalized), average event and loss counts, runtime (`Time`), and segment and WGD metadata. `Density` is 1 for the analytic uniform no-gain fit and empty for other fits. For sampled routes, use the segment's `analysis.route_inference` entry to assess route probability and timing precision. [Posterior sampling](#posterior-sampling)
 
 `Route` is the nine-character identifier of the complete allele route in GRITIC's bundled catalogue. The catalogue preserves ordered Major/Minor allele identity, parent–child edges, WGD labels, and the node identifiers used by gain timing tables and archives. GRITIC loads the precomputed topologies once per copy-number state and shares their structural data between segments. [Route catalogue](tools/README.md)
 

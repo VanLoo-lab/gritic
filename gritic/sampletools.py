@@ -23,7 +23,34 @@ DEFAULT_COVERAGE_VAF_QUANTILE = 0.9
 DEFAULT_MIN_SUBCLONE_CCF = 0.01
 DEFAULT_MAX_SUBCLONE_CCF = 0.9
 DEFAULT_MIN_SUBCLONE_FRACTION = 0.1
-DISK_CACHE = os.environ.get('GRITIC_NUMBA_CACHE') != '0'
+import warnings
+
+
+def _resolve_disk_cache():
+    """Return whether Numba disk caching can write to a cache locator."""
+    if os.environ.get('GRITIC_NUMBA_CACHE') == '0':
+        return False
+    from numba.core.caching import FunctionCache
+
+    def _probe():
+        return None
+
+    try:
+        FunctionCache(_probe)
+    except RuntimeError as exc:
+        if 'no locator available' not in str(exc):
+            raise
+        warnings.warn(
+            'Numba disk cache disabled because neither the package directory '
+            "nor Numba's user cache directory is writable.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return False
+    return True
+
+
+DISK_CACHE = _resolve_disk_cache()
 from gritic.route_smc_numba import MULT_NEGATIVE_TOLERANCE
 
 PHASE_GROUP_ORDER = {

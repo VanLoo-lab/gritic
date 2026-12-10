@@ -79,11 +79,12 @@ class GriticPrecisionIOTest(unittest.TestCase):
             self.assertEqual([r.status for r in loaded], ['met', 'unmet'])
             self.assertEqual([r.populations for r in loaded], [8, 8])
             self.assertEqual([r.draws for r in loaded], [4096, 4096])
-            self.assertAlmostEqual(loaded[0].route_probability, 0.1)
-            self.assertAlmostEqual(loaded[0].penalized_route_probability, 0.4)
-            self.assertAlmostEqual(loaded[0].route_higher_probability_mass, 0.8)
-            self.assertAlmostEqual(loaded[0].penalized_route_higher_probability_mass, 0.0)
-            self.assertEqual(loaded[0].interval_se_target, 0.008)
+            for row in loaded:
+                self.assertAlmostEqual(row.route_probability, 0.1)
+                self.assertAlmostEqual(row.penalized_route_probability, 0.4)
+                self.assertAlmostEqual(row.route_higher_probability_mass, 0.8)
+                self.assertAlmostEqual(row.penalized_route_higher_probability_mass, 0.0)
+                self.assertEqual(row.interval_se_target, 0.008)
 
             gz_path = path.with_name(path.name + '.gz')
             gz_path.write_bytes(gzip.compress(path.read_bytes()))

@@ -258,6 +258,71 @@ class NumbaDiskCacheTest(unittest.TestCase):
                 for field in ("logz", "gains", "shares", "ll_parallel", "pooled_ll"):
                     self.assertEqual(payload[field], results[0][field], msg=field)
 
+    def test_read_only_package_and_user_cache_disables_disk_cache_with_warning(self):
+        import shutil
+        import stat
+        import gritic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_parent = root / "pkg"
+            pkg_dir = pkg_parent / "gritic"
+            shutil.copytree(
+                Path(gritic.__file__).resolve().parent,
+                pkg_dir,
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+            ro_home = root / "ro_home"
+            ro_home.mkdir()
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(ro_home),
+                "XDG_CACHE_HOME": str(ro_home / "xdg"),
+                "MPLCONFIGDIR": os.environ.get("MPLCONFIGDIR", "/tmp/mpl"),
+                "PYTHONPATH": str(pkg_parent),
+                "OMP_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+            }
+            pkg_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+            ro_home.chmod(stat.S_IRUSR | stat.S_IXUSR)
+            try:
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        "-W",
+                        "always",
+                        "-c",
+                        (
+                            "import json, warnings\n"
+                            "warnings.simplefilter('always')\n"
+                            "with warnings.catch_warnings(record=True) as caught:\n"
+                            "    import gritic.sampletools as st\n"
+                            "print(json.dumps({"
+                            "'disk_cache': st.DISK_CACHE, "
+                            "'warnings': [{'cat': w.category.__name__, 'msg': str(w.message)} for w in caught]"
+                            "}))\n"
+                        ),
+                    ],
+                    cwd=ro_home,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+            finally:
+                pkg_dir.chmod(stat.S_IRWXU)
+                ro_home.chmod(stat.S_IRWXU)
+
+            payload = json.loads(completed.stdout)
+            self.assertFalse(payload["disk_cache"])
+            self.assertTrue(
+                any(
+                    w["cat"] == "RuntimeWarning" and "Numba disk cache disabled" in w["msg"]
+                    for w in payload["warnings"]
+                ),
+                msg=payload["warnings"],
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
