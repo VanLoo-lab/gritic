@@ -572,12 +572,7 @@ class RouteClassifier:
             return ( float(pop_sums.sum()) - pop_sums ) / remaining
         if events.size == 1 or np.all(events == events[0]):
             return np.full(populations, float(events[0]), dtype=float)
-        if events.size >= populations:
-            blocks = np.array_split(events, populations)
-            sizes = np.array([len(block) for block in blocks], dtype=np.intp)
-            pop_sums = np.array([block.sum() for block in blocks], dtype=float)
-            return (float(pop_sums.sum()) - pop_sums) / (events.size - sizes)
-        return np.full(populations, float(events.mean()), dtype=float)
+        raise ValueError('Non-constant route N_Events requires archive_population_sizes')
 
     def _finalize_fit(self):
         route_ids = sorted(self.routes)
@@ -2335,8 +2330,6 @@ def _prepare_group_output_tables(sample, mutation_table):
             'Total_CN',
             'Gain_Type',
         }
-        or column.startswith('Log_Prob_')
-        or column.startswith('Alt_Count_Correction_')
     ]
     mutation_table = mutation_table.drop(columns=repeated_columns)
     mutation_columns = mutation_table.columns.tolist()

@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pandas as pd
 from scipy.stats import binom, poisson
@@ -22,6 +24,7 @@ DEFAULT_MIN_SUBCLONE_CCF = 0.01
 DEFAULT_MAX_SUBCLONE_CCF = 0.9
 DEFAULT_MIN_SUBCLONE_FRACTION = 0.1
 MULT_NEGATIVE_TOLERANCE = 1e-12
+DISK_CACHE = os.environ.get('GRITIC_NUMBA_CACHE') != '0'
 
 PHASE_GROUP_ORDER = {
     'non_phased': 0,
@@ -102,10 +105,7 @@ def build_sample_group_tables(mutation_table):
     if mutation_table.empty:
         raise ValueError('Cannot group an empty mutation table')
 
-    mutation_table = mutation_table.drop(
-        columns=['Count_Group_ID', 'Phase_Group_ID'],
-        errors='ignore',
-    ).copy()
+    mutation_table = mutation_table.copy()
     if 'Phasing' not in mutation_table.columns:
         mutation_table['Phasing'] = np.nan
 
@@ -413,7 +413,7 @@ def get_major_cn_mode(sample):
         )
     return get_major_cn_mode_from_cn_table(cn_table, _validated=True)
 
-@njit(parallel=True, cache=False)
+@njit(parallel=True, cache=DISK_CACHE)
 def log_likelihood_numba_parallel(mult_array, mult_states, group_weights):
     log_likelihood_store = np.zeros(mult_states.shape[0])
     for i in prange(mult_states.shape[0]):

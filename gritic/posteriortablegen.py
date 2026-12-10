@@ -99,6 +99,7 @@ def add_penalized_probability(route_table):
     required_columns = ROUTE_KEY_COLUMNS + [
         'Average_N_Events',
         'Probability',
+        'Penalized_Probability_SE',
     ]
     _require_columns(route_table, required_columns, 'route table')
     _validate_route_rows(route_table)
@@ -143,11 +144,10 @@ def add_penalized_probability(route_table):
                 segment_indexes,
                 'Penalized_Probability',
             ] = np.nan
-            if 'Penalized_Probability_SE' in penalized_table.columns:
-                penalized_table.loc[
-                    segment_indexes,
-                    'Penalized_Probability_SE',
-                ] = np.nan
+            penalized_table.loc[
+                segment_indexes,
+                'Penalized_Probability_SE',
+            ] = np.nan
             continue
 
         with np.errstate(divide='ignore', over='ignore'):
@@ -161,11 +161,10 @@ def add_penalized_probability(route_table):
                 segment_indexes,
                 'Penalized_Probability',
             ] = np.nan
-            if 'Penalized_Probability_SE' in penalized_table.columns:
-                penalized_table.loc[
-                    segment_indexes,
-                    'Penalized_Probability_SE',
-                ] = np.nan
+            penalized_table.loc[
+                segment_indexes,
+                'Penalized_Probability_SE',
+            ] = np.nan
             continue
 
         log_weights -= np.max(log_weights[finite_weights])
@@ -176,11 +175,10 @@ def add_penalized_probability(route_table):
                 segment_indexes,
                 'Penalized_Probability',
             ] = np.nan
-            if 'Penalized_Probability_SE' in penalized_table.columns:
-                penalized_table.loc[
-                    segment_indexes,
-                    'Penalized_Probability_SE',
-                ] = np.nan
+            penalized_table.loc[
+                segment_indexes,
+                'Penalized_Probability_SE',
+            ] = np.nan
             continue
         penalized_table.loc[
             segment_indexes,
@@ -362,31 +360,35 @@ def _validate_gain_timing_table(gain_timing_table, route_table, sample_id):
             f'table: {_format_keys(unexpected_routes)}'
         )
 
-    if 'Inference_Route' in route_table.columns:
-        route_inference = dict(
-            zip(
-                route_table[ROUTE_KEY_COLUMNS].itertuples(index=False, name=None),
-                route_table['Inference_Route'],
-                strict=True,
-            )
+    _require_columns(
+        route_table,
+        [*ROUTE_KEY_COLUMNS, 'Inference_Route'],
+        'route table',
+    )
+    route_inference = dict(
+        zip(
+            route_table[ROUTE_KEY_COLUMNS].itertuples(index=False, name=None),
+            route_table['Inference_Route'],
+            strict=True,
         )
-        mismatched = sorted({
-            key
-            for key, inference_route in zip(
-                gain_timing_table[GAIN_TIMING_KEY_COLUMNS[:3]].itertuples(
-                    index=False,
-                    name=None,
-                ),
-                gain_timing_table['Inference_Route'],
-                strict=True,
-            )
-            if route_inference[key] != inference_route
-        }, key=str)
-        if mismatched:
-            raise ValueError(
-                'The gain timing table Inference_Route disagrees with the route '
-                f'table for: {_format_keys(mismatched)}'
-            )
+    )
+    mismatched = sorted({
+        key
+        for key, inference_route in zip(
+            gain_timing_table[GAIN_TIMING_KEY_COLUMNS[:3]].itertuples(
+                index=False,
+                name=None,
+            ),
+            gain_timing_table['Inference_Route'],
+            strict=True,
+        )
+        if route_inference[key] != inference_route
+    }, key=str)
+    if mismatched:
+        raise ValueError(
+            'The gain timing table Inference_Route disagrees with the route '
+            f'table for: {_format_keys(mismatched)}'
+        )
 
     uniform_segment_keys = set(
         route_table.loc[

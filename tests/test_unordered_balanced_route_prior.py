@@ -125,6 +125,7 @@ class UnorderedBalancedRoutePriorTest(unittest.TestCase):
                 classifier.route_probabilities[route_id]
                 for route_id in route_ids
             ],
+            'Penalized_Probability_SE': [0.01] * len(route_ids),
             'Average_N_Events': [2.0] * len(route_ids),
         })
 

@@ -139,6 +139,7 @@ class PenalizedProbabilityOverflowTest(unittest.TestCase):
             'Segment_ID': ['segment', 'segment'],
             'Route': ['route-a', 'route-b'],
             'Probability': [0.5, 0.5],
+            'Penalized_Probability_SE': [0.01, 0.01],
             'Average_N_Events': [maximum_finite, maximum_finite],
         })
         self.assertTrue(np.isfinite(route_table['Average_N_Events']).all())

@@ -69,6 +69,10 @@ Activate your existing virtual environment and install from this repository chec
 python -m pip install .
 ```
 
+### Numba compilation and disk cache
+
+The first run in a fresh environment compiles GRITIC's Numba SMC and likelihood kernels (~24 s) and caches the compiled code on disk for subsequent runs. Set `NUMBA_CACHE_DIR` to redirect the cache to an isolated directory (for example, per-job node-local scratch on a cluster), or set `GRITIC_NUMBA_CACHE=0` to disable on-disk caching.
+
 ## Quick start
 
 Run this example from the repository root. It writes directly to `examples/output/TEST_ID`, which must not already exist, even if empty. To reuse it, supply `--overwrite`.

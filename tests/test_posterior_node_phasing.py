@@ -18,6 +18,7 @@ class PosteriorNodePhasingValidationTest(unittest.TestCase):
             'Sample_ID': ['sample'],
             'Segment_ID': ['segment'],
             'Route': ['route'],
+            'Inference_Route': ['route'],
             TIMING_REPRESENTATION_COLUMN: [
                 ROUTE_PARTICLES_REPRESENTATION
             ],
