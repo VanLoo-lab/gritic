@@ -23,8 +23,8 @@ DEFAULT_COVERAGE_VAF_QUANTILE = 0.9
 DEFAULT_MIN_SUBCLONE_CCF = 0.01
 DEFAULT_MAX_SUBCLONE_CCF = 0.9
 DEFAULT_MIN_SUBCLONE_FRACTION = 0.1
-MULT_NEGATIVE_TOLERANCE = 1e-12
 DISK_CACHE = os.environ.get('GRITIC_NUMBA_CACHE') != '0'
+from gritic.route_smc_numba import MULT_NEGATIVE_TOLERANCE
 
 PHASE_GROUP_ORDER = {
     'non_phased': 0,
@@ -105,7 +105,10 @@ def build_sample_group_tables(mutation_table):
     if mutation_table.empty:
         raise ValueError('Cannot group an empty mutation table')
 
-    mutation_table = mutation_table.copy()
+    mutation_table = mutation_table.drop(
+        columns=['Count_Group_ID', 'Phase_Group_ID'],
+        errors='ignore',
+    ).copy()
     if 'Phasing' not in mutation_table.columns:
         mutation_table['Phasing'] = np.nan
 

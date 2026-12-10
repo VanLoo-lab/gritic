@@ -101,6 +101,22 @@ class InputSchemaValidationTest(DataloaderFixtures, unittest.TestCase):
                 mutation_columns,
             )
 
+        for reserved in (
+            'Count_Group_ID',
+            'Phase_Group_ID',
+            'Likelihood_Context_ID',
+            'GRITIC_Mutation_ID',
+            'Segment_Mutation_Index',
+            'Log_Prob_Mult_1',
+            'Alt_Count_Correction_1',
+        ):
+            with self.subTest(reserved=reserved):
+                with self.assertRaisesRegex(ValueError, 'reserved GRITIC output column'):
+                    dataloader.validate_input_table_headers(
+                        copy_columns,
+                        [*dataloader.MUTATION_REQUIRED_COLUMNS, 'Position', reserved],
+                    )
+
     def test_mutation_identity_prefers_mutation_id_and_rejects_missing_values(self):
         table = pd.DataFrame({
             'Mutation_ID': ['named', 'second'],

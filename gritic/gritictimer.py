@@ -2322,6 +2322,7 @@ def _prepare_group_output_tables(sample, mutation_table):
         for column in mutation_table.columns
         if column in {
             'Count_Group_ID',
+            'Likelihood_Context_ID',
             'Tumor_Ref_Count',
             'Tumor_Alt_Count',
             'Phasing',
@@ -2329,7 +2330,7 @@ def _prepare_group_output_tables(sample, mutation_table):
             'Minor_CN',
             'Total_CN',
             'Gain_Type',
-        }
+        } or (isinstance(column, str) and column.startswith(('Log_Prob_', 'Alt_Count_Correction_')))
     ]
     mutation_table = mutation_table.drop(columns=repeated_columns)
     mutation_columns = mutation_table.columns.tolist()

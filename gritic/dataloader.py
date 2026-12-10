@@ -115,6 +115,22 @@ def validate_input_table_headers(copy_number_columns, mutation_columns):
             "and mutation tables"
         )
 
+    reserved_mutation_columns = sorted(
+        column for column in mutation_columns
+        if column in {
+            'Count_Group_ID',
+            'Phase_Group_ID',
+            'Likelihood_Context_ID',
+            'GRITIC_Mutation_ID',
+            'Segment_Mutation_Index',
+        } or (isinstance(column, str) and column.startswith(('Log_Prob_', 'Alt_Count_Correction_')))
+    )
+    if reserved_mutation_columns:
+        raise ValueError(
+            "Mutation table contains reserved GRITIC output column(s): "
+            + ", ".join(reserved_mutation_columns)
+        )
+
     return use_supplied_segment_ids
 
 

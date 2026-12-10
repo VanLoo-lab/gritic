@@ -11,7 +11,8 @@ import numba
 from numba import njit
 import numpy as np
 
-from gritic.sampletools import DISK_CACHE, MULT_NEGATIVE_TOLERANCE
+MULT_NEGATIVE_TOLERANCE = 1e-12
+from gritic.sampletools import DISK_CACHE
 
 
 _CHECKPOINT_0 = 8

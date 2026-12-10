@@ -2,6 +2,7 @@ import networkx as nx
 import numpy as np
 import itertools
 import hashlib
+import warnings
 
 from gritic.tableschemas import NODE_PHASING_LABELS
 from gritic.wgd_order import RouteEventOrder
@@ -109,10 +110,16 @@ def _get_allele_node_sets(tree):
 
 
 def _get_component_hash(component):
-    return nx.weisfeiler_lehman_graph_hash(
-        component,
-        node_attr='WGD_Symbol',
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            'ignore',
+            message=r'The hashes produced for directed graphs changed in version v3\.5.*',
+            category=UserWarning,
+        )
+        return nx.weisfeiler_lehman_graph_hash(
+            component,
+            node_attr='WGD_Symbol',
+        )
 
 
 def get_ordered_component_hashes(tree):

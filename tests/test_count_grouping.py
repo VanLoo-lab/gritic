@@ -356,6 +356,39 @@ class SampleWideCountGroupingTest(unittest.TestCase):
         ].sort_index()
         pd.testing.assert_series_equal(first_map, second_map)
 
+    def test_regrouping_ignores_stale_group_id_columns_and_defines_tolerance_in_kernel_module(self):
+        import subprocess
+        import sys
+        from gritic import route_smc_numba
+
+        mutation_table = make_two_segment_frequency_table()
+        first_mutations, first = build_group_bundle(mutation_table)
+        stale = mutation_table.copy()
+        stale['Count_Group_ID'] = 999
+        stale['Phase_Group_ID'] = 888
+        re_mutations, rebuilt = build_group_bundle(stale)
+        pd.testing.assert_frame_equal(re_mutations, first_mutations)
+        pd.testing.assert_frame_equal(rebuilt['count_group_table'], first['count_group_table'])
+        pd.testing.assert_frame_equal(rebuilt['phase_group_table'], first['phase_group_table'])
+
+        self.assertEqual(
+            route_smc_numba.MULT_NEGATIVE_TOLERANCE,
+            sampletools.MULT_NEGATIVE_TOLERANCE,
+        )
+        for first_mod, second_mod in (
+            ('gritic.route_smc_numba', 'gritic.sampletools'),
+            ('gritic.sampletools', 'gritic.route_smc_numba'),
+        ):
+            out = subprocess.check_output(
+                [
+                    sys.executable,
+                    '-c',
+                    f'import {first_mod} as a, {second_mod} as b; print(a.MULT_NEGATIVE_TOLERANCE, b.MULT_NEGATIVE_TOLERANCE)',
+                ],
+                text=True,
+            ).strip()
+            self.assertEqual(out, '1e-12 1e-12')
+
 
 if __name__ == '__main__':
     unittest.main()
