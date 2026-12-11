@@ -16,8 +16,9 @@ from numbers import Integral, Real
 import os
 from pathlib import Path
 import sys
-import tempfile
 import time
+
+from gritic.tempfiles import make_temp_file
 
 try:
     import resource
@@ -63,18 +64,15 @@ def write_diagnostics(path, report):
     """Atomically publish one JSON file; callers own output collision policy."""
     path = Path(path)
     encoded = json.dumps(_json_values(report), indent=2, allow_nan=False) + '\n'
-    temporary_path = None
+    fd, temporary_path = make_temp_file(
+        dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp', hex_chars=24,
+    )
     try:
-        with tempfile.NamedTemporaryFile(
-            mode='w', encoding='utf-8', dir=path.parent,
-            prefix=f'.{path.name}.', suffix='.tmp', delete=False,
-        ) as handle:
-            temporary_path = Path(handle.name)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(encoded)
         os.replace(temporary_path, path)
     finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+        temporary_path.unlink(missing_ok=True)
     return path
 
 

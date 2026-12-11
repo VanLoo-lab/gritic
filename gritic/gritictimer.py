@@ -1,8 +1,8 @@
 import os
 import json
-import logging
 import secrets
 import stat
+from collections.abc import Sized
 from contextlib import contextmanager, nullcontext
 from numbers import Integral, Real
 
@@ -21,7 +21,7 @@ from gritic.sampletools import (
     Segment,
     get_major_cn_mode,
 )
-from gritic import dataloader, outputtools, precisionio, route_inference, route_smc_numba, tableio, timingio, validation
+from gritic import dataloader, outputtools, precisionio, progress, route_inference, route_smc_numba, tableio, timingio, validation
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
 from gritic.route_smc import UnresolvedRouteFitError
 from gritic.wgd_posterior import fit_pooled_wgd
@@ -57,9 +57,6 @@ from gritic.route_tree import RouteTree
 import gritic.posteriortablegen as posteriortablegen
 
 import pathlib
-
-
-logger = logging.getLogger(__name__)
 
 
 MIN_WGD_MUTATIONS = 10
@@ -2524,6 +2521,8 @@ def time_wgd_major_cn_2(
     segment_ci_store = {}
     segment_width_store = {}
 
+    work = progress.phase(f'Timing WGD candidate segments for {sample.sample_id}', total=len(potential_wgd_segments),
+                          unit='segments', command='gritic')
     jobs_by_pseudo_minor_cn = {}
     segment_rngs = route_smc_numba.spawn_rngs(rng, len(potential_wgd_segments))
     for segment, segment_rng in zip(potential_wgd_segments, segment_rngs, strict=True):
@@ -2555,7 +2554,8 @@ def time_wgd_major_cn_2(
         ))
 
     results_by_segment_id = {}
-    for state_jobs in jobs_by_pseudo_minor_cn.values():
+    for pseudo_minor_cn, state_jobs in jobs_by_pseudo_minor_cn.items():
+        work.detail(f'Model minor copy number {pseudo_minor_cn}')
         fit_route_classifiers(
             [
                 (classifier, mult_probabilities, subclone_table)
@@ -2569,15 +2569,16 @@ def time_wgd_major_cn_2(
             None,
         )
         for segment, classifier, _, _ in state_jobs['records']:
+            progress.detail(f'Timing WGD segment {segment}', command='gritic')
             results_by_segment_id[id(segment)] = _get_wgd_segment_result(
                 segment,
                 classifier,
                 interval_config,
             )
+            work.advance()
 
     wgd_timing_tables = []
     for segment in potential_wgd_segments:
-        logger.info('Timing WGD segment: %s', segment)
         wgd_timing_table, segment_timing = results_by_segment_id[id(segment)]
         wgd_timing_tables.append(wgd_timing_table)
 
@@ -2631,6 +2632,7 @@ def time_wgd_major_cn_2(
     overlapping_segments = [segment for segment in potential_wgd_segments if segment.segment_id in segments_with_max_overlap]
     non_overlapping_segment_ids = [segment.segment_id for segment in potential_wgd_segments if segment.segment_id not in segments_with_max_overlap]
     
+    progress.phase(f'Fitting pooled WGD timing for {sample.sample_id}', command='gritic')
     posterior = get_combined_segment_timing_cn_2(
         overlapping_segments,
         sample.subclone_table,
@@ -3001,6 +3003,9 @@ def process_segments(
     precision_table_path = output_dir/f"{sample_id}{precisionio.GRITIC_PRECISION_SUFFIX}"
     inference_summary = {}
     retained_archive_segments = set()
+    total = (sum(len(group) for group in segments.values())
+             if all(isinstance(group, Sized) for group in segments.values()) else None)
+    work = progress.phase(f'Timing copy-number segments for {sample_id}', total=total, unit='segments', command='gritic')
 
     with (
         _open_segment_table(route_table_path, ROUTE_TABLE_COLUMNS) as route_output,
@@ -3012,6 +3017,7 @@ def process_segments(
             if not state_segments:
                 continue
 
+            work.detail(f'Copy-number state {cn_state}')
             segment_rngs = route_smc_numba.spawn_rngs(rng, len(state_segments))
             prototype_classifier = RouteClassifier(
                 cn_state[0],
@@ -3042,12 +3048,8 @@ def process_segments(
                 // max(estimated_output_bytes, 1),
             )
             batch_size = min(len(state_segments), batch_size)
-            logger.info(
-                'Sharing route geometry for copy-number state %s across batches '
-                'of at most %d segments',
-                cn_state,
-                batch_size,
-            )
+            progress.detail(f'Copy-number state {cn_state}, up to {batch_size} segments per batch',
+                            command='gritic')
 
             prototype_available = True
             for batch_start in range(0, len(state_segments), batch_size):
@@ -3057,7 +3059,7 @@ def process_segments(
                 batch_rngs = segment_rngs[batch_start:batch_start + batch_size]
                 classifier_jobs = []
                 for segment, segment_rng in zip(segment_batch, batch_rngs, strict=True):
-                    logger.info('Preparing gained segment: %s', segment)
+                    progress.detail(f'Preparing segment {segment}', command='gritic')
                     if prototype_available:
                         classifier = prototype_classifier
                         prototype_classifier = None
@@ -3081,6 +3083,8 @@ def process_segments(
                         getattr(segment, 'subclone_table', None),
                     ))
 
+                work.detail(f'Fitting copy-number state {cn_state}, segments {batch_start + 1}'
+                            f'–{batch_start + len(segment_batch)} of {len(state_segments)}')
                 fit_route_classifiers(
                     classifier_jobs,
                     wgd_timing_distribution,
@@ -3090,7 +3094,8 @@ def process_segments(
                     segment_batch,
                     classifier_jobs,
                 ):
-                    logger.info('Writing gained segment: %s', segment)
+                    work.detail(f'Writing segment {segment.segment_id}')
+                    progress.detail(f'Writing segment {segment.segment_id}', command='gritic')
                     has_subclones = (
                         segment_subclone_table is not None
                         and len(segment_subclone_table.index) > 0
@@ -3114,6 +3119,7 @@ def process_segments(
                         timing_output,
                         precision_output,
                     )
+                    work.advance()
                 del classifier_jobs
                 del classifier
     _remove_unused_segment_archives(timing_dict_dir, retained_archive_segments)
@@ -3255,6 +3261,7 @@ def _run_sample(
     )
 
     if os.path.exists(route_table_path):
+        work = progress.phase(f'Summarizing posterior timing for {sample.sample_id}', total=2, unit='tables', command='gritic')
         for apply_penalty in (False, True):
             sample_posterior_table_summary = posteriortablegen.summarize_posterior_archives(
                 route_table_path,
@@ -3274,6 +3281,7 @@ def _run_sample(
                 sample_posterior_table_summary,
                 posterior_table_summary_path,
             )
+            work.advance()
     return inference_summary, (wgd_posterior.diagnostics if wgd_posterior is not None else None)
 
 
@@ -3375,6 +3383,7 @@ def process_sample(
     # earlier completion report before any of those files can be replaced.
     diagnostics_path.unlink(missing_ok=True)
 
+    progress.phase(f'Writing grouped input tables for {sample.sample_id}', command='gritic')
     (
         sample_mutation_table,
         sample_count_group_table,
@@ -3455,6 +3464,7 @@ def process_sample(
             major_cn_mode,
             rng=rng,
         )
+    progress.phase(f'Finalizing timing outputs for {sample.sample_id}', command='gritic')
     route_table_path = output_dir / f'{sample.sample_id}_route_table.tsv'
     calling_info_path = output_dir / f'{sample.sample_id}_wgd_calling_info.json'
     wgd_candidate_table = output_dir / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv'

@@ -17,7 +17,7 @@ class CliHelpTest(unittest.TestCase):
         ),
         (
             'Output handling',
-            ('--no-diagnostics', '--overwrite'),
+            ('--details', '--no-diagnostics', '--overwrite'),
         ),
         (
             'Genome and input handling',

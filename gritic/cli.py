@@ -1,35 +1,10 @@
 import argparse
 import json
-import logging
-import sys
-from contextlib import contextmanager
+from zipfile import BadZipFile
 
-from gritic import dataloader, gritictimer, distributiontools, sampletools, tableio, validation
+from gritic import dataloader, gritictimer, distributiontools, progress, sampletools, tableio, validation
 from gritic.dataloader import load_subclone_table
 from gritic.outcomes import EXIT_INELIGIBLE, IneligibleSampleError
-
-
-@contextmanager
-def _cli_progress_logging():
-    logger = gritictimer.logger
-    if logger.handlers:
-        yield
-        return
-
-    previous_level = logger.level
-    previous_propagate = logger.propagate
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter('%(message)s'))
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    try:
-        yield
-    finally:
-        logger.removeHandler(handler)
-        handler.close()
-        logger.setLevel(previous_level)
-        logger.propagate = previous_propagate
 
 
 def nonnegative_integer(value):
@@ -92,7 +67,8 @@ def build_parser():
         allow_abbrev=False,
         description=(
             'Time copy-number gains from mutation, copy-number, and optional '
-            'subclone tables. Use - for one table on standard input.'
+            'subclone tables. Use - for one table on standard input. Progress '
+            'and diagnostics go to standard error and the result goes to standard output.'
         ),
     )
     required_arguments = parser.add_argument_group('Required run arguments')
@@ -161,6 +137,10 @@ def build_parser():
             'Directory for this sample. GRITIC writes its output directly '
             'here; use the same --sample-dir for MUTIC and SIGTIC.'
         ),
+    )
+    output_arguments.add_argument(
+        '--details', action='store_true',
+        help='Show individual segment and batch details on standard error.',
     )
     output_arguments.add_argument(
         '--no-diagnostics',
@@ -516,14 +496,21 @@ def main(argv=None):
     interval_config = build_interval_config(args)
 
     try:
-        _run_analysis(args, interval_config)
+        with progress.command('gritic', details=args.details):
+            _run_analysis(args, interval_config)
     except IneligibleSampleError as error:
-        print(json.dumps(error.as_dict(args.sample_id)), file=sys.stderr)
+        progress.diagnostic(json.dumps(error.as_dict(args.sample_id)))
         return EXIT_INELIGIBLE
+    except (OSError, ValueError, FloatingPointError, EOFError, BadZipFile) as error:
+        progress.diagnostic(f'gritic: {progress.summary_text(str(error))}')
+        return 1
+    destination = ' '.join(args.sample_dir.splitlines())
+    print(f'GRITIC wrote results for {args.sample_id} to {destination}')
     return 0
 
 
 def _run_analysis(args, interval_config):
+    progress.phase(f'Reading input tables for {args.sample_id}')
     copy_number_table, mutation_table = dataloader.load_input_tables(
         args.copy_number_table,
         args.mutation_table,
@@ -534,6 +521,7 @@ def _run_analysis(args, interval_config):
         else load_subclone_table(args.subclone_table)
     )
 
+    progress.phase(f'Preparing segments for {args.sample_id}')
     sample = sampletools.Sample(
         mutation_table,
         copy_number_table,
@@ -557,25 +545,24 @@ def _run_analysis(args, interval_config):
         drop_unmatched_chromosomes=args.drop_unmatched_chromosomes,
         drop_unrecognized_phasing=args.drop_unrecognized_phasing,
     )
-    with _cli_progress_logging():
-        gritictimer.process_sample(
-            sample,
-            args.sample_dir,
-            wgd_count=args.wgd_count,
-            interval_config=interval_config,
-            subclone_fraction_prior=args.subclone_fraction_prior,
-            unordered_balanced_route_prior=(
-                args.unordered_balanced_route_prior
-            ),
-            random_seed=args.random_seed,
-            overwrite=args.overwrite,
-            write_diagnostics=args.write_diagnostics,
-            input_paths={
-                'mutation_table': args.mutation_table,
-                'copy_number_table': args.copy_number_table,
-                'subclone_table': args.subclone_table,
-            },
-        )
+    gritictimer.process_sample(
+        sample,
+        args.sample_dir,
+        wgd_count=args.wgd_count,
+        interval_config=interval_config,
+        subclone_fraction_prior=args.subclone_fraction_prior,
+        unordered_balanced_route_prior=(
+            args.unordered_balanced_route_prior
+        ),
+        random_seed=args.random_seed,
+        overwrite=args.overwrite,
+        write_diagnostics=args.write_diagnostics,
+        input_paths={
+            'mutation_table': args.mutation_table,
+            'copy_number_table': args.copy_number_table,
+            'subclone_table': args.subclone_table,
+        },
+    )
 
 
 if __name__ == '__main__':

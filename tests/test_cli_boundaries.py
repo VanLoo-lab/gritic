@@ -1,7 +1,6 @@
 import argparse
 import contextlib
 import io
-import logging
 import tempfile
 import unittest
 from pathlib import Path
@@ -305,61 +304,6 @@ class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
         self.assertEqual(loaded['Subclone_CCF'].tolist(), [0.5, 0.25, 0.1])
 
 
-class CliProgressLoggingTest(unittest.TestCase):
-    def setUp(self):
-        self.logger = gritictimer.logger
-        self.original_handlers = self.logger.handlers[:]
-        self.original_level = self.logger.level
-        self.original_propagate = self.logger.propagate
-        self.logger.handlers.clear()
-
-    def tearDown(self):
-        for handler in self.logger.handlers[:]:
-            self.logger.removeHandler(handler)
-            if handler not in self.original_handlers:
-                handler.close()
-        self.logger.handlers[:] = self.original_handlers
-        self.logger.setLevel(self.original_level)
-        self.logger.propagate = self.original_propagate
-
-    def test_context_installs_plain_progress_handler_then_restores_on_exception(self):
-        self.logger.setLevel(logging.ERROR)
-        self.logger.propagate = True
-        stderr = io.StringIO()
-
-        with contextlib.redirect_stderr(stderr):
-            with self.assertRaisesRegex(RuntimeError, 'stop'):
-                with cli._cli_progress_logging():
-                    self.assertEqual(len(self.logger.handlers), 1)
-                    self.assertEqual(self.logger.level, logging.INFO)
-                    self.assertFalse(self.logger.propagate)
-                    self.logger.info('working')
-                    raise RuntimeError('stop')
-
-        self.assertEqual(stderr.getvalue(), 'working\n')
-        self.assertEqual(self.logger.handlers, [])
-        self.assertEqual(self.logger.level, logging.ERROR)
-        self.assertTrue(self.logger.propagate)
-
-    def test_existing_handler_is_respected_without_state_changes(self):
-        output = io.StringIO()
-        existing_handler = logging.StreamHandler(output)
-        self.logger.addHandler(existing_handler)
-        self.logger.setLevel(logging.WARNING)
-        self.logger.propagate = True
-
-        with cli._cli_progress_logging():
-            self.assertEqual(self.logger.handlers, [existing_handler])
-            self.assertEqual(self.logger.level, logging.WARNING)
-            self.assertTrue(self.logger.propagate)
-            self.logger.warning('existing')
-
-        self.assertEqual(output.getvalue(), 'existing\n')
-        self.assertEqual(self.logger.handlers, [existing_handler])
-        self.assertEqual(self.logger.level, logging.WARNING)
-        self.assertTrue(self.logger.propagate)
-
-
 class CliMainTest(CliArgumentFixture, unittest.TestCase):
     def test_diagnostics_can_be_disabled(self):
         with (
@@ -497,14 +441,15 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
         'load_input_tables',
         side_effect=ValueError('invalid input'),
     )
-    def test_input_failure_propagates_without_constructing_or_processing_sample(
+    def test_input_failure_is_reported_without_constructing_or_processing_sample(
         self,
         _load_input_tables,
         make_sample,
         process_sample,
     ):
-        with self.assertRaisesRegex(ValueError, 'invalid input'):
-            cli.main(self.required_arguments())
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(cli.main(self.required_arguments()), 1)
+        self.assertIn('gritic: invalid input', stderr.getvalue())
 
         make_sample.assert_not_called()
         process_sample.assert_not_called()

@@ -11,7 +11,8 @@ from pathlib import Path
 import shutil
 import stat
 import sys
-from tempfile import TemporaryDirectory
+
+from gritic.tempfiles import temporary_directory
 
 
 def _descriptor(path):
@@ -227,8 +228,8 @@ def seekable_input_path(path, *, filename=None):
     name = filename or ('stdin' if stream or is_stdin(path) else Path(path).name)
     if Path(name).name != name or name in ('.', '..'):
         raise ValueError('Expected a filename without directory components')
-    with TemporaryDirectory() as directory:
-        captured = Path(directory) / name
+    with temporary_directory() as directory:
+        captured = directory / name
         with (nullcontext(path) if stream else open_table_input(path)) as source:
             if isinstance(source.read(0), str):
                 with captured.open('w', encoding='utf-8', newline='') as destination:

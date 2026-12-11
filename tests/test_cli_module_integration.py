@@ -46,6 +46,8 @@ class CliModuleIntegrationTest(unittest.TestCase):
                     dest = root / (streamed or 'files')
                     flags = ['--purity', '0.8', '--sample-id', 'S', '--sample-dir', str(dest),
                              '--wgd-count', '0', '--random-seed', '17', '--keep-adjacent-segments']
+                    if streamed == '--mutation-table':
+                        flags.append('--details')
                     for flag, path in paths.items():
                         flags.extend((flag, '-' if flag == streamed else str(path)))
                     payload = paths[streamed].read_bytes() if streamed else b''
@@ -54,6 +56,11 @@ class CliModuleIntegrationTest(unittest.TestCase):
                     run = subprocess.run([sys.executable, '-m', 'gritic.cli', *flags], input=payload,
                                          capture_output=True, timeout=120)
                     self.assertEqual(run.returncode, 0, run.stderr.decode())
+                    self.assertEqual(run.stdout.decode().splitlines(), [f'GRITIC wrote results for S to {dest}'])
+                    progress = run.stderr.decode()
+                    self.assertIn('[gritic] Timing copy-number segments for S', progress)
+                    self.assertIn('[gritic] Finalizing timing outputs for S', progress)
+                    self.assertEqual('[gritic] Preparing segment ' in progress, '--details' in flags)
                     products = [(dest / f'S_{name}.tsv').read_bytes() for name in
                                 ('mutation_table', 'gain_timing_table', 'subclone_table')]
                     if expected is None:

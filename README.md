@@ -91,6 +91,10 @@ gritic \
 
 Use `gritic --help` for command-line help or see [run options](#run-options). For programmatic use, see [Python API](#python-api).
 
+GRITIC announces analysis phases on standard error. During long phases it reports elapsed time about every 15 seconds, with completed work and estimated time remaining when available. Add `--details` to see individual segments and batch sizes. Warnings are visible in either mode. On success, one line on standard output gives the sample ID and output directory. `--help` also writes to standard output.
+
+The command returns 0 on success, 1 for input, filesystem or numerical failures, and 2 for invalid command-line arguments. For a biologically ineligible sample it returns 3 and writes the structured `gritic-outcome` JSON object as the final line of standard error. Python API calls emit progress when wrapped in `with gritic.progress.command("gritic"):` after importing `gritic.progress`.
+
 ## Input tables
 
 Supply tab-separated copy-number and mutation tables, plus an optional subclone table. Inputs from any caller are accepted if they follow these schemas; see [`examples/`](examples/).

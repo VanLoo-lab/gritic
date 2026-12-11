@@ -47,22 +47,31 @@ def test_real_cli_returns_reserved_status_for_biological_exclusion(tmp_path):
 
 def test_cli_invalid_input_is_not_reclassified_as_biological_exclusion(tmp_path, capsys):
     args = arguments(tmp_path, alt_count=-1)
-    with pytest.raises(ValueError) as error:
-        cli.main(args)
-    assert not isinstance(error.value, IneligibleSampleError)
-    assert 'gritic-outcome' not in capsys.readouterr().err
+    assert cli.main(args) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert 'gritic:' in captured.err and 'gritic-outcome' not in captured.err
     assert not (tmp_path / 'output').exists()
 
 
-def test_cli_operational_and_numerical_errors_propagate(tmp_path, monkeypatch, capsys):
+def test_cli_reports_operational_and_numerical_errors(tmp_path, monkeypatch, capsys):
     args = arguments(tmp_path)
     for error in (OSError('storage unavailable'), ValueError('nonfinite timing posterior')):
         def fail(*args):
             raise error
         monkeypatch.setattr(cli, '_run_analysis', fail)
-        with pytest.raises(type(error), match=str(error)):
-            cli.main(args)
-    assert 'gritic-outcome' not in capsys.readouterr().err
+        assert cli.main(args) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ''
+        assert captured.err.splitlines()[-1] == f'gritic: {error}'
+        assert 'gritic-outcome' not in captured.err
+
+    def bug(*args):
+        raise RuntimeError('unexpected programming error')
+
+    monkeypatch.setattr(cli, '_run_analysis', bug)
+    with pytest.raises(RuntimeError, match='unexpected programming error'):
+        cli.main(args)
 
 
 def test_unsupported_modal_copy_number_is_structured_before_output_creation(tmp_path, monkeypatch):

@@ -4,7 +4,6 @@ import hashlib
 import hmac
 import json
 import os
-import tempfile
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
+from gritic.tempfiles import make_temp_file
 from gritic.validation import TIMING_MANIFEST_SUFFIX, validate_integer, validate_proportion, validate_segment_id
 
 
@@ -218,13 +218,13 @@ def _linearize_hierarchy(value, tables):
 
 def _temporary_path(target_path):
     target_path = Path(target_path)
-    descriptor, temporary_name = tempfile.mkstemp(
+    descriptor, temporary_path = make_temp_file(
         dir=target_path.parent,
         prefix='.gritic-',
         suffix='.tmp',
     )
     os.close(descriptor)
-    return Path(temporary_name)
+    return temporary_path
 
 
 def _validate_wgd_draws(values):
