@@ -56,13 +56,33 @@ class Phase:
         self.current_item = ""
         self.started = monotonic()
         self.last_completion = self.started
+        self.paused_total = 0.0
+        self.paused_at_completion = 0.0
+        self.paused_since = None
+
+    def _paused_duration(self, now):
+        paused = self.paused_total
+        if self.paused_since is not None:
+            paused += max(0.0, now - self.paused_since)
+        return paused
+
+    def pause(self, now):
+        if self.paused_since is None:
+            self.paused_since = now
+
+    def resume(self, now):
+        if self.paused_since is not None:
+            self.paused_total += max(0.0, now - self.paused_since)
+            self.paused_since = None
 
     def advance(self, count=1):
         if self.reporter is not None:
             with self.reporter.changed:
                 self.completed += count
                 if count:
-                    self.last_completion = monotonic()
+                    now = monotonic()
+                    self.last_completion = now
+                    self.paused_at_completion = self._paused_duration(now)
                 self.current_item = ""
 
     def detail(self, text):
@@ -89,13 +109,16 @@ class Phase:
         count = self.count(update)
         facts = [count] if count else []
         if update:
-            elapsed = monotonic() - self.started
+            now = monotonic()
+            elapsed = max(0.0, now - self.started)
             facts.append(f"{elapsed:.0f}s elapsed")
             if not ending and self.total is not None and 0 < self.completed < self.total:
-                completed_time = self.last_completion - self.started
+                active_elapsed = max(0.0, elapsed - self._paused_duration(now))
+                completed_time = max(0.0, (self.last_completion - self.started) - self.paused_at_completion)
                 mean_duration = completed_time / self.completed
                 pending = self.total - self.completed
-                remaining = pending * mean_duration - min(mean_duration, elapsed - completed_time)
+                since_last = max(0.0, active_elapsed - completed_time)
+                remaining = max(0.0, pending * mean_duration - min(mean_duration, since_last))
                 facts.append(format_remaining(remaining))
             if self.current_item and not ending:
                 facts.append(summary_text(str(self.current_item)))
@@ -147,6 +170,8 @@ class _Reporter:
             parent = self.current
             deadline = self.next_update if parent is not None else None
             child = self.enter(label, total, unit, nested=True)
+            if parent is not None:
+                parent.pause(child.started)
         try:
             yield child
         finally:
@@ -155,6 +180,7 @@ class _Reporter:
                 self.current = parent
                 if parent is not None:
                     now = monotonic()
+                    parent.resume(now)
                     self.next_update = deadline if deadline is not None and deadline > now else now + self.interval
                 else:
                     self.next_update = None

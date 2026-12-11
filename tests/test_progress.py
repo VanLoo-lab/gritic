@@ -107,3 +107,86 @@ def test_nested_phase_restores_parent_and_clamps_expired_deadline(monkeypatch, c
         "[advance]   Failing",
         "[advance] Outer (1/2 jobs, 36s elapsed)",
     ]
+
+
+def test_nested_phases_before_first_completion_excluded_from_outer_eta(monkeypatch, capsys):
+    now = 0.0
+    monkeypatch.setattr(progress, "monotonic", lambda: now)
+    monkeypatch.setattr(progress, "_INTERVAL", 15.0)
+    with progress.command("status"):
+        outer = progress.phase("Inspecting mutic jobs", total=4, unit="jobs")
+        with progress.nested_phase("Reading recorded job attempts", total=1, unit="jobs"):
+            now = 30.0
+        with progress.nested_phase("Checking which jobs need prerequisites", total=1, unit="jobs"):
+            now = 90.0
+        now = 105.0
+        outer.advance()
+        with outer.reporter.changed:
+            outer.reporter.write(update=True)
+    lines = capsys.readouterr().err.splitlines()
+    assert "[status] Inspecting mutic jobs (1/4 jobs, 105s elapsed, 45s remaining)" in lines
+
+
+def test_nested_phase_between_completions_excluded_from_outer_eta(monkeypatch, capsys):
+    now = 0.0
+    monkeypatch.setattr(progress, "monotonic", lambda: now)
+    monkeypatch.setattr(progress, "_INTERVAL", 15.0)
+    with progress.command("status"):
+        outer = progress.phase("Inspecting mutic jobs", total=4, unit="jobs")
+        now = 10.0
+        outer.advance()
+        now = 12.0
+        with progress.nested_phase("Lookup", total=1, unit="items"):
+            now = 112.0
+        now = 115.0
+        with outer.reporter.changed:
+            outer.reporter.write(update=True)
+        now = 120.0
+        outer.advance()
+        with outer.reporter.changed:
+            outer.reporter.write(update=True)
+    lines = capsys.readouterr().err.splitlines()
+    assert "[status] Inspecting mutic jobs (1/4 jobs, 115s elapsed, 25s remaining)" in lines
+    assert "[status] Inspecting mutic jobs (2/4 jobs, 120s elapsed, 20s remaining)" in lines
+
+
+def test_multilevel_nested_phases_exclude_child_duration_independently(monkeypatch, capsys):
+    now = 0.0
+    monkeypatch.setattr(progress, "monotonic", lambda: now)
+    monkeypatch.setattr(progress, "_INTERVAL", 15.0)
+    with progress.command("status"):
+        outer = progress.phase("Outer", total=2, unit="jobs")
+        now = 10.0
+        with progress.nested_phase("Middle", total=2, unit="steps") as middle:
+            now = 15.0
+            with progress.nested_phase("Inner", total=1, unit="items"):
+                now = 35.0
+            now = 40.0
+            middle.advance()
+            with middle.reporter.changed:
+                middle.reporter.write(update=True)
+        now = 50.0
+        outer.advance()
+        with outer.reporter.changed:
+            outer.reporter.write(update=True)
+    lines = capsys.readouterr().err.splitlines()
+    assert "[status]   Middle (1/2 steps, 30s elapsed, 10s remaining)" in lines
+    assert "[status] Outer (1/2 jobs, 50s elapsed, 20s remaining)" in lines
+
+
+def test_failed_nested_phase_resumes_outer_pause_accounting(monkeypatch, capsys):
+    now = 0.0
+    monkeypatch.setattr(progress, "monotonic", lambda: now)
+    monkeypatch.setattr(progress, "_INTERVAL", 15.0)
+    with progress.command("status"):
+        outer = progress.phase("Outer", total=4, unit="jobs")
+        with pytest.raises(RuntimeError, match="boom"):
+            with progress.nested_phase("Failing"):
+                now = 50.0
+                raise RuntimeError("boom")
+        now = 60.0
+        outer.advance()
+        with outer.reporter.changed:
+            outer.reporter.write(update=True)
+    lines = capsys.readouterr().err.splitlines()
+    assert "[status] Outer (1/4 jobs, 60s elapsed, 30s remaining)" in lines
