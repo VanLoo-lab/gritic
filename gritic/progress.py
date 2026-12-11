@@ -140,6 +140,26 @@ class _Reporter:
         depth = self.current.depth + 1 if nested and self.current else 0
         return self.start(Phase(self, label, total, unit, depth), nested=nested)
 
+    @contextmanager
+    def nested(self, label, total=None, unit=None):
+        """Temporarily replace the active phase, then restore the outer phase and update deadline."""
+        with self.changed:
+            parent = self.current
+            deadline = self.next_update if parent is not None else None
+            child = self.enter(label, total, unit, nested=True)
+        try:
+            yield child
+        finally:
+            with self.changed:
+                self.summarize()
+                self.current = parent
+                if parent is not None:
+                    now = monotonic()
+                    self.next_update = deadline if deadline is not None and deadline > now else now + self.interval
+                else:
+                    self.next_update = None
+                self.changed.notify()
+
     def summarize(self):
         # Record the last count and duration of long phases, including a
         # partially processed phase if the command returns early.
@@ -200,6 +220,17 @@ def phase(label, *, total=None, unit=None, command=None):
     """Start a phase and return its counter. A new phase closes the previous one."""
     reporter = reporter_for(command)
     return reporter.enter(label, total, unit) if reporter else silent_phase
+
+
+@contextmanager
+def nested_phase(label, *, total=None, unit=None, enabled=True, command=None):
+    """Show a temporary nested phase, then resume the outer counter and heartbeat."""
+    reporter = reporter_for(command)
+    if not enabled or reporter is None:
+        yield silent_phase
+        return
+    with reporter.nested(label, total, unit) as child:
+        yield child
 
 
 def detail(message, *, command=None):

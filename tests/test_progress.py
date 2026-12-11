@@ -80,3 +80,30 @@ def test_details_are_opt_in_and_scoped_to_the_tool(capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "[mutic] First segment with extra context\n"
+
+
+def test_nested_phase_restores_parent_and_clamps_expired_deadline(monkeypatch, capsys):
+    now = 0.0
+    monkeypatch.setattr(progress, "monotonic", lambda: now)
+    monkeypatch.setattr(progress, "_INTERVAL", 10.0)
+    with progress.command("advance"):
+        outer = progress.phase("Outer", total=2, unit="jobs")
+        outer.advance()
+        now = 25.0
+        with progress.nested_phase("Inner", total=1, unit="items") as inner:
+            inner.advance()
+            now = 36.0
+        assert outer.reporter.current is outer
+        assert outer.reporter.next_update == pytest.approx(46.0)
+        with pytest.raises(RuntimeError, match="boom"):
+            with progress.nested_phase("Failing"):
+                raise RuntimeError("boom")
+        assert outer.reporter.current is outer
+    lines = capsys.readouterr().err.splitlines()
+    assert lines == [
+        "[advance] Outer (2 jobs)",
+        "[advance]   Inner (1 item)",
+        "[advance]   Inner (1/1 item, 11s elapsed)",
+        "[advance]   Failing",
+        "[advance] Outer (1/2 jobs, 36s elapsed)",
+    ]
