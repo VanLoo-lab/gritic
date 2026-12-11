@@ -3012,16 +3012,17 @@ def process_segments(
         _open_segment_table(timing_table_path, GAIN_TIMING_TABLE_COLUMNS) as timing_output,
         _open_segment_table(precision_table_path, precisionio.GRITIC_PRECISION_COLUMNS) as precision_output,
     ):
-        for cn_state, state_segments in segments.items():
+        for (major_cn, minor_cn), state_segments in segments.items():
             state_segments = list(state_segments)
             if not state_segments:
                 continue
 
-            work.detail(f'Copy-number state {cn_state}')
+            cn_state_label = f'({major_cn}, {minor_cn})'
+            work.detail(f'Copy-number state {cn_state_label}')
             segment_rngs = route_smc_numba.spawn_rngs(rng, len(state_segments))
             prototype_classifier = RouteClassifier(
-                cn_state[0],
-                cn_state[1],
+                major_cn,
+                minor_cn,
                 wgd_status,
                 'Default',
                 subclone_fraction_prior=subclone_fraction_prior,
@@ -3048,7 +3049,7 @@ def process_segments(
                 // max(estimated_output_bytes, 1),
             )
             batch_size = min(len(state_segments), batch_size)
-            progress.detail(f'Copy-number state {cn_state}, up to {batch_size} segments per batch',
+            progress.detail(f'Copy-number state {cn_state_label}, up to {batch_size} segments per batch',
                             command='gritic')
 
             prototype_available = True
@@ -3066,8 +3067,8 @@ def process_segments(
                         prototype_available = False
                     else:
                         classifier = RouteClassifier(
-                            cn_state[0],
-                            cn_state[1],
+                            major_cn,
+                            minor_cn,
                             wgd_status,
                             'Default',
                             subclone_fraction_prior=subclone_fraction_prior,
@@ -3083,7 +3084,7 @@ def process_segments(
                         getattr(segment, 'subclone_table', None),
                     ))
 
-                work.detail(f'Fitting copy-number state {cn_state}, segments {batch_start + 1}'
+                work.detail(f'Fitting copy-number state {cn_state_label}, segments {batch_start + 1}'
                             f'–{batch_start + len(segment_batch)} of {len(state_segments)}')
                 fit_route_classifiers(
                     classifier_jobs,

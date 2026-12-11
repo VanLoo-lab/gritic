@@ -857,9 +857,9 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
         ) as fit_classifiers, mock.patch.object(
             gritictimer,
             '_write_segment_results',
-        ) as write_results:
+        ) as write_results, mock.patch.object(gritictimer, 'progress') as progress:
             gritictimer.process_segments(
-                {(3, 1): segments},
+                {(np.int64(5), np.int64(4)): segments},
                 np.array([0.4, 0.6]),
                 Path(directory),
                 Path('timing'),
@@ -867,6 +867,11 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
                 True,
                 {'WGD_Timing': 0.5},
             )
+
+        self.assertIn('Copy-number state (5, 4), up to 1', progress.detail.call_args_list[0].args[0])
+        phase_detail = progress.phase.return_value.detail
+        phase_detail.assert_any_call('Copy-number state (5, 4)')
+        phase_detail.assert_any_call('Fitting copy-number state (5, 4), segments 1–1 of 3')
 
         # Each batch uses the same three open handles. All close at the end of the run.
         route_output, timing_output, precision_output = write_results.call_args.args[-3:]
