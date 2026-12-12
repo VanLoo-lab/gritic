@@ -48,7 +48,7 @@
           <circle cx="127.5" cy="289.5" r="44.5" fill="none" stroke="#0b182c" stroke-width="3.4"/>
         </g>
         <text class="title" x="208" y="289.5" fill="#071428" font-size="39" font-weight="700" letter-spacing="0.2">GRITIC</text>
-        <text class="subtitle" x="208" y="313.5" fill="#151c26" font-size="16" font-weight="400">Timing independent and WGD gains</text>
+        <text class="subtitle" x="208" y="313.5" fill="#151c26" font-size="15.5" font-weight="400">Timing gains and whole-genome doubling</text>
       </g>
   </g>
 </svg>

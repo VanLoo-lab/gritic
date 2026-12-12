@@ -1,4 +1,4 @@
-<img src="docs/figures/gritic-logo.png" alt="GRITIC — Timing independent and WGD gains" width="490">
+<img src="docs/figures/gritic-logo.png" alt="GRITIC — Timing gains and whole-genome doubling" width="490">
 
 # GRITIC
 
