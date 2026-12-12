@@ -454,6 +454,19 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
         make_sample.assert_not_called()
         process_sample.assert_not_called()
 
+    def test_details_flag_preserves_full_error_and_traceback(self):
+        long_msg = 'X' * 650
+        with mock.patch.object(cli.dataloader, 'load_input_tables', side_effect=ValueError(long_msg)):
+            with contextlib.redirect_stderr(io.StringIO()) as plain_err:
+                self.assertEqual(cli.main(self.required_arguments()), 1)
+            self.assertNotIn(long_msg, plain_err.getvalue())
+            self.assertNotIn('Traceback', plain_err.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()) as detail_err:
+                self.assertEqual(cli.main([*self.required_arguments(), '--details']), 1)
+            err_text = detail_err.getvalue()
+            self.assertIn(f'gritic: {long_msg}', err_text)
+            self.assertIn('Traceback', err_text)
+
 
 if __name__ == '__main__':
     unittest.main()

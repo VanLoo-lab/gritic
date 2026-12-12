@@ -16,9 +16,8 @@ def summary_text(text):
     return " ".join(shortened.splitlines())
 
 
-def diagnostic(message):
-    """Keep diagnostics off stdout, including when the host has no stderr."""
-    stream = sys.stderr
+def _write_stream(stream, message):
+    """Write one line to ``stream``, ignoring closed/unavailable descriptors."""
     if stream is not None:
         try:
             stream.write(f"{message}\n")
@@ -26,6 +25,11 @@ def diagnostic(message):
         except (OSError, ValueError):
             # A closed stderr must not prevent returning the command's outcome.
             pass
+
+
+def diagnostic(message):
+    """Keep diagnostics off stdout, including when the host has no stderr."""
+    _write_stream(sys.stderr, message)
 
 
 _INTERVAL = 15.0
@@ -142,12 +146,7 @@ class _Reporter:
         phase = self.current
         facts = phase.facts(update, ending)
         suffix = f" ({', '.join(facts)})" if facts else ""
-        try:
-            self.stream.write(f"[{self.name}] {'  ' * phase.depth}{summary_text(phase.label)}{suffix}\n")
-            self.stream.flush()
-        except (OSError, ValueError):
-            # A closed progress stream must not interrupt a transaction.
-            pass
+        _write_stream(self.stream, f"[{self.name}] {'  ' * phase.depth}{summary_text(phase.label)}{suffix}")
 
     def start(self, phase, *, nested=False):
         with self.changed:
@@ -264,4 +263,4 @@ def detail(message, *, command=None):
     reporter = reporter_for(command)
     if reporter and reporter.details:
         with reporter.changed:
-            diagnostic(f"[{reporter.name}] {' '.join(str(message).splitlines())}")
+            _write_stream(reporter.stream, f"[{reporter.name}] {' '.join(str(message).splitlines())}")

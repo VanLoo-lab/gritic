@@ -1,5 +1,6 @@
 import argparse
 import json
+import traceback
 from zipfile import BadZipFile
 
 from gritic import dataloader, gritictimer, distributiontools, progress, sampletools, tableio, validation
@@ -502,7 +503,11 @@ def main(argv=None):
         progress.diagnostic(json.dumps(error.as_dict(args.sample_id)))
         return EXIT_INELIGIBLE
     except (OSError, ValueError, FloatingPointError, EOFError, BadZipFile) as error:
-        progress.diagnostic(f'gritic: {progress.summary_text(str(error))}')
+        if args.details:
+            progress.diagnostic(traceback.format_exc().rstrip())
+            progress.diagnostic(f'gritic: {error}')
+        else:
+            progress.diagnostic(f'gritic: {progress.summary_text(str(error))}')
         return 1
     destination = ' '.join(args.sample_dir.splitlines())
     print(f'GRITIC wrote results for {args.sample_id} to {destination}')

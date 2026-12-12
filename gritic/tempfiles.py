@@ -42,6 +42,29 @@ def make_temp_directory(*, dir=None, prefix="tmp", hex_chars=32):
         return path
 
 
+def _chmod_no_follow(target: Path, mode: int, *, is_dir: bool) -> None:
+    """Restore owner permissions on ``target`` without following symlinks."""
+    if os.chmod in os.supports_follow_symlinks:
+        target.chmod(mode, follow_symlinks=False)
+        return
+    if target.is_symlink():
+        return
+    if hasattr(os, "O_NOFOLLOW") and callable(getattr(os, "fchmod", None)):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | (getattr(os, "O_DIRECTORY", 0) if is_dir else 0)
+        try:
+            fd = os.open(target, flags)
+        except OSError as error:
+            if target.is_symlink():
+                return
+            raise error
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        return
+    target.chmod(mode)
+
+
 @contextmanager
 def temporary_directory(*, dir=None, prefix="tmp", hex_chars=32):
     """Remove the private directory on exit, including after a failed write."""
@@ -56,15 +79,13 @@ def temporary_directory(*, dir=None, prefix="tmp", hex_chars=32):
         except PermissionError:
             # A staged tree can contain read-only directories or Windows files.
             # Restore owner access top-down without following links out of it.
-            path.chmod(0o700, follow_symlinks=False)
+            _chmod_no_follow(path, 0o700, is_dir=True)
             for parent, directories, files in path.walk():
                 for name in directories:
-                    (parent / name).chmod(0o700, follow_symlinks=False)
+                    _chmod_no_follow(parent / name, 0o700, is_dir=True)
                 if os.name == "nt":
                     for name in files:
-                        child = parent / name
-                        if not child.is_symlink():
-                            child.chmod(0o600, follow_symlinks=False)
+                        _chmod_no_follow(parent / name, 0o600, is_dir=False)
             shutil.rmtree(path)
 
 

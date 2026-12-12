@@ -82,6 +82,18 @@ def test_details_are_opt_in_and_scoped_to_the_tool(capsys):
     assert captured.err == "[mutic] First segment with extra context\n"
 
 
+def test_detail_uses_bound_reporter_stream_across_stderr_redirect(monkeypatch):
+    import io
+    bound = io.StringIO()
+    other = io.StringIO()
+    monkeypatch.setattr(progress.sys, "stderr", bound)
+    with progress.command("gritic", details=True):
+        monkeypatch.setattr(progress.sys, "stderr", other)
+        progress.detail("stays on bound stream", command="gritic")
+    assert bound.getvalue() == "[gritic] stays on bound stream\n"
+    assert other.getvalue() == ""
+
+
 def test_nested_phase_restores_parent_and_clamps_expired_deadline(monkeypatch, capsys):
     now = 0.0
     monkeypatch.setattr(progress, "monotonic", lambda: now)
