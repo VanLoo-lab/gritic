@@ -113,7 +113,7 @@ All SNVs for the sample, with either `Mutation_ID` or `Position` required alongs
 | `Tumor_Ref_Count` | Required | Number of reads supporting the reference allele. |
 | `Tumor_Alt_Count` | Required | Number of reads supporting the alternate allele. |
 | `Mutation_ID` | Required unless `Position` is supplied | Literal text, preserving values such as `000123`, `NA`, and `NULL`. |
-| `Position` | Required unless `Mutation_ID` is supplied | Zero-based genomic position. |
+| `Position` | Required unless `Mutation_ID` is supplied | Non-negative integer genomic position. |
 | `Segment_ID` | Optional | Enables supplied-ID assignment when also present in the copy number table. |
 | `Phasing` | Optional | `major` or `minor`, case-insensitive, ignoring surrounding whitespace. Missing values remain unphased. |
 | `Context` | Optional | Retained annotation; not used in the gain-timing read likelihood. |
@@ -277,6 +277,8 @@ Dictionary IDs are zero-based, consecutive, and deterministic. Count groups sort
 
 ### Output handling
 
+- `--details` Show individual segment and batch details on standard error.
+- `--no-diagnostics` Do not write the run diagnostics JSON (written by default).
 - `--overwrite` Reuse the existing `--sample-dir` directory and its subdirectories. Files with the same names as new outputs are overwritten; all other files are preserved.
 
 ### Genome and input handling
