@@ -59,20 +59,20 @@ class SubcloneFractionPriorTest(unittest.TestCase):
                             *arguments,
                         ])
 
-    def test_validator_rejects_old_modes(self):
+    def test_validator_rejects_invalid_modes(self):
         for mode in gritictimer.SUBCLONE_FRACTION_PRIOR_MODES:
             self.assertEqual(
                 gritictimer.validate_subclone_fraction_prior(mode),
                 mode,
             )
-        for old_mode in ('corrected', 'uncorrected'):
-            with self.subTest(old_mode=old_mode):
+        for invalid_mode in ('invalid-mode', ''):
+            with self.subTest(invalid_mode=invalid_mode):
                 with self.assertRaisesRegex(
                     ValueError,
                     'subclone_fraction_prior must be one of: '
                     'adjusted, supplied',
                 ):
-                    gritictimer.validate_subclone_fraction_prior(old_mode)
+                    gritictimer.validate_subclone_fraction_prior(invalid_mode)
 
     def test_supplied_prior_uses_input_fractions_directly(self):
         clone_fractions = np.array([0.7, 0.2, 0.1])
