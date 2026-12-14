@@ -2,18 +2,7 @@
 
 ## Changes since `d161c38` through 0.5.0
 
-This entry covers the changes from the final iteration of GRITIC in 2025 (package version 0.0.7, `d161c38`) through 0.5.0. When upgrading, regenerate each sample in a fresh directory so its segment boundaries, route identifiers, tables and timing archives all come from the same fit.
-
-### Updating an existing run command
-
-| In scripts written for `d161c38` | With GRITIC 0.5.0 |
-| --- | --- |
-| `python rungritic_cmd.py` | Install the package and run `gritic`. Long options use hyphens, e.g. `--mutation-table` and `--sample-id`. |
-| `--output results --sample_id S` | Use `--sample-dir results/S --sample-id S`. GRITIC writes directly into the named directory. Reusing an existing directory, even an empty one, requires `--overwrite`. This replaces matching outputs and preserves other files. |
-| `--wgd_status T` or `F` | Use `--wgd-count 1` or `0`. Omit the option for automatic whole-genome duplication (WGD) inference. |
-| `--non_parsimony_penalty` | Each fit reports `Probability` and `Penalized_Probability`. Read the corresponding posterior summaries in the files ending in `_summary_penalty_False.tsv` and `_summary_penalty_True.tsv`. |
-| `--plot_trees` and `_tree_plots` | Use `plotic route-tree` on the completed sample directory. [PLOTIC route trees](https://github.com/VanLoo-lab/plotic#evolutionary-route-trees) |
-| `rungritic.py` and `process_sample(..., output_dir=..., wgd_override=...)` | Load tables with `gritic.dataloader`, construct a `sampletools.Sample` and call `gritictimer.process_sample(..., sample_dir=..., wgd_count=...)`. |
+This entry covers the changes from the final iteration of GRITIC in 2025 (package version 0.0.7, `d161c38`) through 0.5.0.
 
 - GRITIC uses `pyproject.toml` for installation, builds with Hatchling and requires Python 3.13 or later. NumPy and pandas now both require 2.3 or later. The NetworkX range is `>=3.5,<3.8`, the versions verified against the route catalogue. Plotting dependencies moved to PLOTIC, and scikit-learn is no longer a dependency. The wheel holds the package and the route catalogue data, and the source distribution adds the tests and the example tables. [Installation](../README.md#installation) · [Package requirements](../pyproject.toml)
 - `--random-seed` accepts an unsigned 64-bit integer and controls all stochastic inference through NumPy's Generator. A given seed reproduces a run exactly. If omitted, GRITIC generates a seed and records it in the run diagnostics. [Quick start](../README.md#quick-start)
