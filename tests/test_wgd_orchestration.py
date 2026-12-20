@@ -212,9 +212,11 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
                 self.assertEqual(pooled['Target_Minor_CN'].item(), minor_cn)
                 self.assertEqual(pooled['Model_Minor_CN'].item(), 0 if minor_cn == 2 else minor_cn)
 
+            wgd_fields = ('WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High')
             route_table = pd.read_csv(
                 output_directory / 'AUTO_WGD_COMPLEX_route_table.tsv',
                 sep='\t',
+                converters=dict.fromkeys(wgd_fields, float),
             )
             self.assertFalse(route_table.empty)
             self.assertEqual(
@@ -247,7 +249,7 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             for field in ('odds_se', 'all_pairs_odds_se', 'leading_pair_probability_se',
                           'max_probability_se', 'timing_se'):
                 self.assertTrue(np.isfinite(precision[field]))
-            for field in ('WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High'):
+            for field in wgd_fields:
                 self.assertTrue(route_table[field].eq(calling_info[field]).all())
 
             gain_table = pd.read_csv(

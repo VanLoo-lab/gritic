@@ -57,7 +57,7 @@ GRITIC estimates the timing and route histories of clonal copy number gains from
 
 ## Installation
 
-GRITIC requires Python 3.13 or newer and uses [SPEC 0](https://scientific-python.org/specs/spec-0000/) as a baseline for scientific package versions. It requires pandas 3.1 or newer to preserve floating-point values when reading TSV files.
+GRITIC requires Python 3.13 or newer and pandas 2.3 or newer. It uses [SPEC 0](https://scientific-python.org/specs/spec-0000/) as a baseline for scientific package versions.
 
 Activate your existing virtual environment and install from this repository checkout:
 

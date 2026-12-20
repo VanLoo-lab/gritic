@@ -536,9 +536,14 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             )
             route_id = gained_routes.iloc[0]['Route']
 
+            # Check the exact numbers written to disk independently of pandas' default parser.
+            gain_fields = [
+                'Timing', 'Timing_Mean', 'Timing_Std', 'Timing_CI_Low', 'Timing_CI_High', 'Interval_SE',
+            ]
             gain_table = pd.read_csv(
                 output_directory / 'GAIN_gain_timing_table.tsv',
                 sep='\t',
+                converters=dict.fromkeys(gain_fields, float),
             )
             self.assertEqual(len(gain_table), 1)
             self.assertEqual(
@@ -549,16 +554,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             self.assertEqual(gain_table.loc[0, 'Segment'], '1-1000-1200')
             self.assertEqual(gain_table.loc[0, 'Route'], route_id)
             self.assertEqual(gain_table.loc[0, 'Node_Phasing'], 'Major')
-            self.assertTrue(
-                gain_table.loc[0, [
-                    'Timing',
-                    'Timing_Mean',
-                    'Timing_Std',
-                    'Timing_CI_Low',
-                    'Timing_CI_High',
-                    'Interval_SE',
-                ]].between(0, 1).all()
-            )
+            self.assertTrue(gain_table.loc[0, gain_fields].between(0, 1).all())
             self.assertLessEqual(
                 gain_table.loc[0, 'Timing_CI_Low'],
                 gain_table.loc[0, 'Timing_CI_High'],

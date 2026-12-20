@@ -53,18 +53,6 @@ class TableStreamTest(unittest.TestCase):
                 pd.testing.assert_frame_equal(pd.concat(chunks), expected)
                 self.assertFalse(source.closed)
 
-    def test_float_columns_round_trip_on_both_sides_of_a_precision_target(self):
-        import math
-        import pandas as pd
-
-        target = .008
-        values = [math.nextafter(target, 0.), target, math.nextafter(target, 1.)]
-        tsv = pd.DataFrame({'Interval_SE': values}).to_csv(sep='\t', index=False)
-        table = tableio.read_csv(io.StringIO(tsv), sep='\t')
-        self.assertEqual(table['Interval_SE'].tolist(), values)
-        with tableio.open_csv_reader(io.StringIO(tsv), sep='\t', chunksize=2) as reader:
-            self.assertEqual(pd.concat(reader)['Interval_SE'].tolist(), values)
-
     def test_reader_closes_owned_input_on_early_exit_and_on_late_blank_line(self):
         payload = b'Count\n' + b'100000\n' * 100_000 + b'\n'
         with patch.object(tableio, 'open_table_input', return_value=io.BytesIO(payload)) as opened:

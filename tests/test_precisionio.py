@@ -94,6 +94,23 @@ class GriticPrecisionIOTest(unittest.TestCase):
             precisionio.write_gritic_precision_table(empty, ())
             self.assertEqual(precisionio.read_gritic_precision_table(empty, sample_id='EMPTY'), [])
 
+    def test_interval_se_and_status_round_trip_at_the_precision_target(self):
+        target = precisionio.TIMING_TARGET
+        errors = [math.nextafter(target, 0.), target, math.nextafter(target, 1.)]
+        route = _fake_route('r1', [0, 1, 2], ['Major'] * 3, errors)
+        rows = precisionio.gritic_precision_rows(
+            sample_id='S1',
+            segment_id='seg1',
+            segment_route_table=pd.DataFrame({'Route': ['r1'], 'Probability': [1.0], 'Penalized_Probability': [1.0]}),
+            output_routes=[(route, 1.0)],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / f'S1{precisionio.GRITIC_PRECISION_SUFFIX}'
+            precisionio.write_gritic_precision_table(path, rows)
+            loaded = precisionio.read_gritic_precision_table(path)
+        self.assertEqual([r.interval_se for r in loaded], errors)
+        self.assertEqual([r.status for r in loaded], ['met', 'met', 'unmet'])
+
     def test_nonfinite_se_and_validation_errors(self):
         route = _fake_route('r1', [0, 1], ['Major', 'Minor'], [float('nan'), float('inf')])
         route_table = pd.DataFrame({'Route': ['r1'], 'Probability': [1.0], 'Penalized_Probability': [1.0]})
