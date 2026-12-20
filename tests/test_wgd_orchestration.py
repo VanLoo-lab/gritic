@@ -199,9 +199,9 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             self.assertTrue(candidate_table['Intersecting'].all())
 
             timing_directory = output_directory / 'AUTO_WGD_COMPLEX_timing_dicts'
-            wgd_grid = timingio.load_wgd_timing_draws(timing_directory)
+            wgd_grid, median = timingio.load_wgd_draws_and_median(timing_directory, calling_info['WGD_Timing'])
             self.assertEqual(len(wgd_grid), 2048)
-            self.assertAlmostEqual(np.median(wgd_grid), calling_info['WGD_Timing'], places=3)
+            self.assertEqual(np.quantile(wgd_grid, 0.5), median)
             self.assertEqual(calling_info['WGD_Timing_CI_Method'], 'equal-tailed')
             self.assertTrue(np.all((0 <= wgd_grid) & (wgd_grid <= 1)))
             for minor_cn in (1, 2):
@@ -247,11 +247,8 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             for field in ('odds_se', 'all_pairs_odds_se', 'leading_pair_probability_se',
                           'max_probability_se', 'timing_se'):
                 self.assertTrue(np.isfinite(precision[field]))
-            self.assertTrue(
-                route_table[
-                    ['WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High']
-                ].apply(np.isfinite).all().all()
-            )
+            for field in ('WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High'):
+                self.assertTrue(route_table[field].eq(calling_info[field]).all())
 
             gain_table = pd.read_csv(
                 output_directory / 'AUTO_WGD_COMPLEX_gain_timing_table.tsv',

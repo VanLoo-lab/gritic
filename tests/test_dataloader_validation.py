@@ -923,6 +923,16 @@ class SubcloneValidationTest(unittest.TestCase):
         self.assertAlmostEqual(result['Subclone_CCF'].iloc[1], 0.425)
         self.assertEqual(table['Cluster'].tolist(), ['low', 'top', 'middle'])
 
+    def test_merged_subclone_uses_the_full_weight_and_weighted_ccf(self):
+        table = pd.DataFrame({
+            'Cluster': ['a', 'b', 'c', 'd'],
+            'Subclone_CCF': [0.9, 0.8, 0.7, 0.6],
+            'Subclone_Fraction': [0.4, 0.1, 0.3, 0.2],
+        })
+        merged = dataloader.filter_excess_subclones(table).iloc[1]
+        self.assertEqual(merged['Subclone_Fraction'], 0.6)
+        self.assertEqual(merged['Subclone_CCF'], 41 / 60)
+
 
 class DataloaderIOAndPloidyTest(DataloaderFixtures, unittest.TestCase):
     def test_header_reader_read_none_replays_the_remaining_table(self):

@@ -28,6 +28,12 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
             [0.5, 0.2, 0.3],
         )
 
+    def test_small_subclone_shares_contribute_to_the_residual(self):
+        # Each small share is half a step at 0.5. Together they change the sum.
+        shares = [0.5, 2**-54, 2**-54]
+        table = pd.DataFrame({'Subclone_Fraction': shares})
+        self.assertEqual(gritictimer.get_sample_clone_fractions(table)[0], 0.5 - 2**-53)
+
     def test_route_initialization_and_reset_clear_all_fit_state(self):
         classifier = gritictimer.RouteClassifier(2, 1, False, 'No_WGD')
         route = next(iter(classifier.routes.values()))
@@ -151,23 +157,20 @@ class RouteClassifierOutputTest(unittest.TestCase):
         self.assertEqual(table['Average_N_Events'].tolist(), [1.5])
         self.assertTrue(np.isnan(table.loc[0, 'Average_Pre_WGD_Losses']))
         self.assertTrue(np.isnan(table.loc[0, 'Average_Post_WGD_Losses']))
-        self.assertEqual(table['Time'].tolist(), [1.235])
+        self.assertEqual(table['Time'].tolist(), [route.run_time])
         self.assertEqual(table['Density'].tolist(), [0.8])
 
     def test_timing_table_reports_phasing_moments_median_and_interval(self):
         classifier, route = self.fitted_classifier()
-        table = classifier.get_timing_table(
-            interval=IntervalSpec(1),
-            rounding_digits=2,
-        )
+        table = classifier.get_timing_table(interval=IntervalSpec(1))
         self.assertEqual(len(table), 1)
         self.assertEqual(table.loc[0, 'Route'], route.short_id)
         self.assertEqual(table.loc[0, 'Inference_Route'], route.short_id)
         self.assertEqual(table.loc[0, 'Node'], 0)
         self.assertEqual(table.loc[0, 'Node_Phasing'], 'Major')
         self.assertEqual(table.loc[0, 'Timing'], 0.4)
-        self.assertEqual(table.loc[0, 'Timing_Mean'], 0.47)
-        self.assertEqual(table.loc[0, 'Timing_Std'], 0.33)
+        self.assertEqual(table.loc[0, 'Timing_Mean'], np.mean([0.1, 0.4, 0.9]))
+        self.assertEqual(table.loc[0, 'Timing_Std'], np.std([0.1, 0.4, 0.9]))
         self.assertEqual(table.loc[0, 'Timing_CI_Low'], 0.1)
         self.assertEqual(table.loc[0, 'Timing_CI_High'], 0.9)
         self.assertEqual(table.loc[0, 'Interval_SE'], 0.0080123456789)
@@ -319,8 +322,8 @@ class TimerHelperTest(unittest.TestCase):
         posterior = WGDPosterior(draws)
         for spec in (IntervalSpec(1), IntervalSpec(.8), IntervalSpec(.8, 'hpd')):
             low, high = gritictimer.get_interval_bounds(draws, spec)
-            observed = gritictimer.get_wgd_info(posterior, interval=spec, rounding_digits=6)
-            np.testing.assert_allclose(list(observed.values()), [np.median(draws), low, high], atol=5e-7)
+            observed = gritictimer.get_wgd_info(posterior, interval=spec)
+            np.testing.assert_array_equal(list(observed.values()), [np.quantile(draws, .5), low, high])
 
     def test_potential_wgd_segments_filter_cn_mutations_and_autosomes(self):
         segments = [

@@ -572,7 +572,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             self.assertEqual(precision_rows[0].route, route_id)
             self.assertEqual(precision_rows[0].node_phasing, 'Major')
             self.assertEqual(precision_rows[0].interval_se_target, gritictimer.precisionio.TIMING_TARGET)
-            self.assertAlmostEqual(precision_rows[0].interval_se, gain_table.loc[0, 'Interval_SE'])
+            self.assertEqual(precision_rows[0].interval_se, gain_table.loc[0, 'Interval_SE'])
 
             for apply_penalty in (False, True):
                 summary = pd.read_csv(
@@ -619,14 +619,13 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                 gritictimer.ROUTE_CONDITIONAL_SAMPLE_COUNT,
             )
             self.assertEqual(route_timing['Timing'].shape, (expected_shape[0], 1))
-            self.assertEqual(
-                gain_table.loc[0, 'Timing_Mean'],
-                np.round(np.mean(route_timing['Timing'][:, 0]), 3),
-            )
-            self.assertEqual(
-                gain_table.loc[0, 'Timing_Std'],
-                np.round(np.std(route_timing['Timing'][:, 0], ddof=0), 3),
-            )
+            draws = route_timing['Timing'][:, 0]
+            low, high = gritictimer.get_interval_bounds(draws, gritictimer.DEFAULT_TIMING_INTERVALS.route_gain)
+            self.assertEqual(gain_table.loc[0, 'Timing'], np.median(draws))
+            self.assertEqual(gain_table.loc[0, 'Timing_Mean'], np.mean(draws))
+            self.assertEqual(gain_table.loc[0, 'Timing_Std'], np.std(draws, ddof=0))
+            self.assertEqual(gain_table.loc[0, 'Timing_CI_Low'], low)
+            self.assertEqual(gain_table.loc[0, 'Timing_CI_High'], high)
             np.testing.assert_array_equal(route_timing['Timing_Node_ID'], [node])
             self.assertEqual(
                 route_timing['WGD_Timing'].shape,

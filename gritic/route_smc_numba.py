@@ -138,13 +138,14 @@ def build_route_target(problem):
         flat_cdfs = []
         for group, probs in zip(problem._groups, problem._within_group, strict=True):
             flat_cuts.append(np.asarray(group, dtype=np.int64))
-            cdf = np.cumsum(np.asarray(probs, dtype=np.float64))
-            cdf[-1] = 1.0
-            flat_cdfs.append(cdf)
+            # The catalogue has at most six cuts per group. Sum each interior
+            # prefix independently and pin the final sampling boundary at one.
+            flat_cdfs.extend(math.fsum(probs[:end]) for end in range(1, len(probs)))
+            flat_cdfs.append(1.0)
             offsets.append(offsets[-1] + len(group))
         within_group_offsets = _ro(offsets, np.int64)
         within_group_cuts = _ro(np.concatenate(flat_cuts), np.int64)
-        within_group_cdfs = _ro(np.concatenate(flat_cdfs), np.float64)
+        within_group_cdfs = _ro(flat_cdfs, np.float64)
     else:
         cut_counts = _EMPTY_1D_I
         group_volumes = _EMPTY_1D_F

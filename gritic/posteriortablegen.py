@@ -1,3 +1,4 @@
+import math
 import warnings
 from collections.abc import Mapping
 from numbers import Integral
@@ -137,7 +138,7 @@ def add_penalized_probability(route_table):
         valid_segment = (
             np.isfinite(probabilities).all()
             and np.isfinite(average_events).all()
-            and probabilities.sum() > 0
+            and probabilities.any()
         )
         if not valid_segment:
             penalized_table.loc[
@@ -169,7 +170,7 @@ def add_penalized_probability(route_table):
 
         log_weights -= np.max(log_weights[finite_weights])
         weights = np.exp(log_weights)
-        normalizer = weights.sum()
+        normalizer = math.fsum(weights)
         if not np.isfinite(normalizer) or normalizer <= 0:
             penalized_table.loc[
                 segment_indexes,
@@ -677,21 +678,15 @@ def _validate_segment_timing_dict(
         )
 
 
-def _normalized_route_probabilities(
-    segment_route_table,
-    probability_column='Probability',
-):
-    probabilities = segment_route_table[probability_column].to_numpy(
-        dtype=float,
-    )
-    normalizer = probabilities.sum()
-    if (
-        not np.isfinite(probabilities).all()
-        or not np.isfinite(normalizer)
-        or normalizer <= 0
-    ):
+def _route_probability_mass(probabilities):
+    """Return the positive normalization constant, or None for unusable weights."""
+    if not np.isfinite(probabilities).all() or np.any(probabilities < 0):
         return None
-    return probabilities / normalizer
+    try:
+        normalizer = math.fsum(probabilities)
+    except OverflowError:
+        return None
+    return normalizer if normalizer > 0 else None
 
 
 def produce_timing_segment_tables(
@@ -707,11 +702,8 @@ def produce_timing_segment_tables(
     """Draw routes once per posterior sample and timings jointly per route."""
     if rng is None:
         rng = np.random.default_rng()
-    probabilities = _normalized_route_probabilities(
-        segment_route_table,
-        probability_column,
-    )
-    if probabilities is None:
+    table_probabilities = segment_route_table[probability_column].to_numpy(dtype=float)
+    if _route_probability_mass(table_probabilities) is None:
         return None, None
     _validate_segment_timing_dict(
         segment_route_table,
@@ -729,13 +721,8 @@ def produce_timing_segment_tables(
         timing_dict[route][archive_probability_key][0]
         for route in segment_route_table['Route']
     ], dtype=np.float64)
-    archive_probability_sum = archive_probabilities.sum()
-    if (
-        not np.all(np.isfinite(archive_probabilities))
-        or np.any(archive_probabilities < 0)
-        or not np.isfinite(archive_probability_sum)
-        or archive_probability_sum <= 0
-    ):
+    archive_probability_sum = _route_probability_mass(archive_probabilities)
+    if archive_probability_sum is None:
         raise ValueError(
             f'Timing archive {archive_probability_key} values must contain '
             'finite nonnegative mass'

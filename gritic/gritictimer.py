@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import secrets
 import stat
 from collections.abc import Sized
@@ -20,6 +21,7 @@ from gritic.sampletools import (
     MultProbabilityStore,
     Segment,
     get_major_cn_mode,
+    get_sample_clone_fractions,
 )
 from gritic import dataloader, outputtools, precisionio, progress, route_inference, route_smc_numba, tableio, timingio, validation
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
@@ -104,18 +106,11 @@ def validate_subclone_fraction_prior(subclone_fraction_prior):
     return subclone_fraction_prior
 
 
-def get_sample_clone_fractions(subclone_table):
-    if subclone_table is None:
-        return np.array([1.0])
-
-    subclone_fractions = np.asarray(
-        subclone_table['Subclone_Fraction'],
-        dtype=float,
-    )
-    return np.concatenate((
-        [1.0 - np.sum(subclone_fractions)],
-        subclone_fractions,
-    ))
+def _sums_to_one(values):
+    try:
+        return np.isclose(math.fsum(values), 1.0)
+    except OverflowError:
+        return False
 
 
 def get_clone_share_prior_alpha(
@@ -134,7 +129,7 @@ def get_clone_share_prior_alpha(
     if (
         not np.isfinite(clone_fractions).all()
         or (clone_fractions < 0).any()
-        or not np.isclose(np.sum(clone_fractions), 1.0)
+        or not _sums_to_one(clone_fractions)
     ):
         raise ValueError(
             'sample_clone_fractions must contain finite non-negative values '
@@ -759,16 +754,12 @@ class RouteClassifier:
             route_table_data['Average_Post_WGD_Losses'].append(
                 route.get_average_events('Post_WGD_Losses')
             )
-            route_table_data['Time'].append(np.round(route.run_time, 3))
+            route_table_data['Time'].append(route.run_time)
             route_table_data['Density'].append(route.density)
 
         return pd.DataFrame(route_table_data)
 
-    def get_timing_table(
-        self,
-        interval=DEFAULT_TIMING_INTERVALS.route_gain,
-        rounding_digits=3,
-    ):
+    def get_timing_table(self, interval=DEFAULT_TIMING_INTERVALS.route_gain):
         timing_table_data = {
             'Route': [],
             'Inference_Route': [],
@@ -797,21 +788,11 @@ class RouteClassifier:
                 timing_table_data['Node_Phasing'].append(
                     route.route_tree.node_attributes[node]['Phasing']
                 )
-                timing_table_data['Timing'].append(
-                    np.round(np.median(node_timing), rounding_digits)
-                )
-                timing_table_data['Timing_Mean'].append(
-                    np.round(np.mean(node_timing), rounding_digits)
-                )
-                timing_table_data['Timing_Std'].append(
-                    np.round(np.std(node_timing, ddof=0), rounding_digits)
-                )
-                timing_table_data['Timing_CI_Low'].append(
-                    np.round(timing_ci_low, rounding_digits)
-                )
-                timing_table_data['Timing_CI_High'].append(
-                    np.round(timing_ci_high, rounding_digits)
-                )
+                timing_table_data['Timing'].append(np.median(node_timing))
+                timing_table_data['Timing_Mean'].append(np.mean(node_timing))
+                timing_table_data['Timing_Std'].append(np.std(node_timing, ddof=0))
+                timing_table_data['Timing_CI_Low'].append(timing_ci_low)
+                timing_table_data['Timing_CI_High'].append(timing_ci_high)
                 timing_table_data['Interval_SE'].append(route.gain_interval_se[node])
 
         timing_table = pd.DataFrame(timing_table_data)
@@ -873,8 +854,7 @@ class RouteClassifier:
                     f'{label} values must be finite and nonnegative'
                 )
             probabilities[route_id] = float(probability)
-        total_probability = sum(probabilities.values())
-        if not np.isclose(total_probability, 1.0):
+        if not _sums_to_one(probabilities.values()):
             raise ValueError(f'{label} values must sum to one')
         return probabilities
 
@@ -2371,26 +2351,14 @@ def _open_segment_table(path, columns):
         yield output
 
 
-def get_wgd_info(
-    wgd_posterior,
-    interval=DEFAULT_TIMING_INTERVALS.sample_wgd,
-    rounding_digits=timingio.WGD_REPORT_DECIMALS,
-):
+def get_wgd_info(wgd_posterior, interval=DEFAULT_TIMING_INTERVALS.sample_wgd):
     if wgd_posterior is None:
         wgd_timing = np.nan
         wgd_timing_ci_high = np.nan
         wgd_timing_ci_low = np.nan
     else:
-        wgd_timing = np.round(wgd_posterior.quantile(0.5), rounding_digits)
+        wgd_timing = wgd_posterior.quantile(0.5)
         wgd_timing_ci_low, wgd_timing_ci_high = wgd_posterior.interval(interval)
-        wgd_timing_ci_low = np.round(
-            wgd_timing_ci_low,
-            rounding_digits,
-        )
-        wgd_timing_ci_high = np.round(
-            wgd_timing_ci_high,
-            rounding_digits,
-        )
     return {
         'WGD_Timing': wgd_timing,
         'WGD_Timing_CI_Low': wgd_timing_ci_low,

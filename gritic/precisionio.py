@@ -119,13 +119,13 @@ def higher_probability_masses(route_probabilities):
     checked = {}
     for route_id, value in route_probabilities.items():
         checked[route_id] = _unit_probability(value, 'Route probability')
-    total = sum(checked.values())
+    total = math.fsum(checked.values())
     if total <= 0.0:
         return {route_id: 0.0 for route_id in checked}
     masses = {}
     values = list(checked.values())
     for route_id, probability in checked.items():
-        higher = sum(other for other in values if other > probability) / total
+        higher = math.fsum(other for other in values if other > probability) / total
         masses[route_id] = min(1.0, max(0.0, float(higher)))
     return masses
 

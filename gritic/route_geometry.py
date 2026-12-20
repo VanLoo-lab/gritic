@@ -1,5 +1,6 @@
 """Conditional uniform gain timings and multiplicity likelihoods for one route."""
 
+import math
 from functools import cached_property, lru_cache
 
 import numpy as np
@@ -100,7 +101,7 @@ class RouteProblem:
             self._cut_counts = np.unique(k)
             self._groups = [np.flatnonzero(k == count) for count in self._cut_counts]
             volumes = 1. / np.prod(self._subtree_sizes, axis=1, dtype=float)
-            self._group_volumes = np.array([volumes[group].sum() for group in self._groups])
+            self._group_volumes = np.array([math.fsum(volumes[group]) for group in self._groups])
             self._within_group = [volumes[group] / total for group, total
                                   in zip(self._groups, self._group_volumes)]
 
@@ -185,7 +186,7 @@ class RouteProblem:
         on a lower-dimensional slice sampled by the joint timing refresh.
         """
         if len(self._cuts) == 1:
-            log_volume = -np.log(self._subtree_sizes[0]).sum()
+            log_volume = -math.fsum(np.log(self._subtree_sizes[0]))
             if not self._wgd_nodes.size:
                 return np.full(self.wgd_values.shape, log_volume)
             counts, log_volumes = [self._cuts[0].sum()], [log_volume]

@@ -1,4 +1,5 @@
 import io
+import math
 import warnings
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -736,7 +737,7 @@ def validate_subclone_values(subclone_table, *, clip_subclone_ccf=False):
     for column, numeric_values in parsed_columns.items():
         subclone_table[column] = numeric_values
 
-    total_subclone_fraction = subclone_table['Subclone_Fraction'].sum()
+    total_subclone_fraction = math.fsum(subclone_table['Subclone_Fraction'])
     if total_subclone_fraction > 1:
         if total_subclone_fraction - 1 > 1e-12:
             raise ValueError(
@@ -1455,7 +1456,7 @@ def _calculate_nrpcc_from_validated(cn_table, mutation_table, purity, sex):
         lambda chromosome: get_normal_total_copy_number(chromosome, sex)
     )
     normal_ploidy = float(np.average(normal_copy_number, weights=cn_width))
-    sample_ploidy = purity * tumor_ploidy + normal_ploidy * (1 - purity)
+    sample_ploidy = math.sumprod((purity, 1 - purity), (tumor_ploidy, normal_ploidy))
     coverage = float(
         (mutation_table['Tumor_Ref_Count'] + mutation_table['Tumor_Alt_Count']).mean()
     )
@@ -1740,7 +1741,8 @@ def get_valid_subclones(
         & (subclone_table['Subclone_CCF'] <= max_ccf)
     )
     subclone_table = subclone_table[retained_ccf].copy()
-    subclone_fraction_norm = subclone_table['Subclone_Fraction']/subclone_table['Subclone_Fraction'].sum()
+    fractions = subclone_table['Subclone_Fraction']
+    subclone_fraction_norm = fractions / math.fsum(fractions)
     subclone_table = subclone_table[subclone_fraction_norm > min_fraction]
     return subclone_table.reset_index(drop=True).copy()
 def filter_excess_subclones(subclone_table):
@@ -1756,8 +1758,9 @@ def filter_excess_subclones(subclone_table):
     
     other_clones = subclone_table.iloc[1:]
     
-    combined_clone_ccf = np.average(other_clones['Subclone_CCF'],weights=other_clones['Subclone_Fraction'])
-    combined_clone_fraction = np.sum(other_clones['Subclone_Fraction'])
+    fractions = other_clones['Subclone_Fraction']
+    combined_clone_fraction = math.fsum(fractions)
+    combined_clone_ccf = math.sumprod(other_clones['Subclone_CCF'], fractions) / combined_clone_fraction
     
     combined_clone_table =pd.DataFrame({'Subclone_CCF':combined_clone_ccf,'Subclone_Fraction':combined_clone_fraction,'Cluster':other_clones['Cluster'].iloc[0]},index=[other_clones.index[0]])
     new_subclone_table = pd.concat([top_clone,combined_clone_table])

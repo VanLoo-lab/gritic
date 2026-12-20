@@ -1,3 +1,4 @@
+import math
 import os
 
 import numpy as np
@@ -927,6 +928,14 @@ class Sample:
         table['Chromosome'] = pd.Categorical(table['Chromosome'],categories=self.chromosome_order)
         return table.sort_values(by=['Chromosome','Segment_Start']).reset_index(drop=True)
 
+
+def get_sample_clone_fractions(subclone_table):
+    if subclone_table is None:
+        return np.array([1.0])
+    fractions = np.asarray(subclone_table['Subclone_Fraction'], dtype=float)
+    return np.concatenate(([1.0 - math.fsum(fractions)], fractions))
+
+
 class Segment:
     
     def __init__(
@@ -1018,13 +1027,7 @@ class Segment:
         return len(self.subclone_table.index)
     
     def get_sample_clone_fractions(self):
-        if self.subclone_table is None:
-            return np.array([1])
-        subclone_fractions = self.subclone_table['Subclone_Fraction'].to_numpy()
-        total_subclone_fraction = np.sum(subclone_fractions)
-        clone_fraction =  1 - total_subclone_fraction
-        sample_clone_fractions = np.insert(subclone_fractions,0,clone_fraction)
-        return sample_clone_fractions
+        return get_sample_clone_fractions(self.subclone_table)
     
     def get_unique_attribute_from_table(self,attribute):
         if len(self.mutation_table[attribute].unique()) >1:

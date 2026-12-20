@@ -48,6 +48,16 @@ class TimingArchiveTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, path.name):
                     timingio.load_wgd_calling_info(path)
 
+    def test_wgd_median_matches_even_draw_quantile_at_full_precision(self):
+        # Quantile interpolation and the mean of these values differ by one binary64 step.
+        draws = np.array([.004, .999])
+        timingio.write_wgd_timing_draws(self.directory, draws)
+        expected = float(np.quantile(draws, .5))
+        _, median = timingio.load_wgd_draws_and_median(self.directory, expected)
+        self.assertEqual(median, expected)
+        with self.assertRaisesRegex(ValueError, 'pooled WGD median'):
+            timingio.load_wgd_draws_and_median(self.directory, np.nextafter(expected, 0.))
+
     def test_wgd_draws_round_trip_and_invalid_overwrite(self):
         times = np.array([.7, np.nextafter(.2, 1.), .2, 1., 0.])
         timingio.write_wgd_timing_draws(self.directory, times)

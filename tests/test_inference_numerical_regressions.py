@@ -24,6 +24,7 @@ class CloneSharePriorValidationTest(unittest.TestCase):
             (np.array([np.inf, 0.0]), 'finite non-negative'),
             (np.array([1.1, -0.1]), 'finite non-negative'),
             (np.array([0.4, 0.4]), 'sum to 1'),
+            (np.array([1e308, 1e308]), 'sum to 1'),
         )
         for fractions, message in cases:
             with self.subTest(fractions=fractions):

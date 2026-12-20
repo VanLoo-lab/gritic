@@ -57,7 +57,7 @@ GRITIC estimates the timing and route histories of clonal copy number gains from
 
 ## Installation
 
-GRITIC requires Python 3.13 or newer and follows [SPEC 0](https://scientific-python.org/specs/spec-0000/) for minimum Python and core scientific package versions.
+GRITIC requires Python 3.13 or newer and uses [SPEC 0](https://scientific-python.org/specs/spec-0000/) as a baseline for scientific package versions. It requires pandas 3.1 or newer to preserve floating-point values when reading TSV files.
 
 Activate your existing virtual environment and install from this repository checkout:
 
@@ -327,6 +327,8 @@ Intervals default to `equal-tailed`, with equal posterior probability in each ta
 
 ## Outputs
 
+GRITIC writes floating-point values to TSV and JSON with enough digits to recover the original values. Use the posterior intervals and Monte Carlo errors to judge uncertainty. Round values for display after analysis.
+
 Append each suffix below to `SAMPLE_ID`. We recommend only considering gained segments with 10 or more SNVs. `process_sample` writes the processed mutation, grouping, context, likelihood, and subclone tables before timing inference. Presence in a processed-input table does not imply that a segment received a timing fit; see [timing eligibility](#timing-eligibility).
 
 | File or directory suffix | Contents |
@@ -386,7 +388,7 @@ This table contains one row for each supported route of each timed segment, keye
 
 This table contains one row per independently timeable gain node per route and is keyed by four identifier columns: (`Sample`, `Segment`, `Route`, `Node`). `Inference_Route` identifies the ordered route that supplied the fit, matching `_route_table.tsv`; when two balanced unphased mirror orientations reuse a single fit, both name the same `Inference_Route`.
 
-For each gain, `Timing` is the median, `Timing_Mean` is the mean, `Timing_Std` is the posterior standard deviation (`ddof=0`), and `Timing_CI_Low` and `Timing_CI_High` give the configured route-gain interval. These timing summaries are conditional on the route and rounded to three decimal places.
+For each gain, `Timing` is the median, `Timing_Mean` is the mean, `Timing_Std` is the posterior standard deviation (`ddof=0`), and `Timing_CI_Low` and `Timing_CI_High` give the configured route-gain interval. These timing summaries are conditional on the route.
 
 `Interval_SE` gives the larger of the two Monte Carlo standard errors for that gain’s lower and upper tail probabilities. GRITIC fixes the cutoffs at the empirical 2.5th and 97.5th percentiles of all completed population endpoints for that gain and route. It then leaves out each population in turn and recalculates the fraction of draws in each tail. GRITIC saves the result at full precision, in probability units, and leaves it blank when fewer than two populations have draws to compare. The per-gain reference tolerance is 0.008. Changing the displayed interval width or method affects the reported timing bounds. The precision check always uses the same two tail probabilities.
 
@@ -405,6 +407,8 @@ Columns are `Sample_ID`, `Segment`, `Route`, `Node`, `Node_Phasing`, `Route_Prob
 The JSON contains `WGD_Status`, `Major_CN_Mode`, `Overlap_Proportion`, `Best_Overlap_Timing`, `WGD_Timing`, `WGD_Timing_CI_Low`, and `WGD_Timing_CI_High`. Missing numeric values are `null`. A positive call also records `WGD_Timing_CI_Width` and `WGD_Timing_CI_Method`, so consumers can reproduce the interval from the saved draws.
 
 Use `gritic.timingio.load_wgd_calling_info(path)` to read and validate either call. It returns the JSON fields as a dictionary. A negative call has null timing and interval bounds, including when GRITIC evaluated candidate timings before rejecting the call.
+
+For a positive call, `gritic.timingio.load_wgd_draws_and_median(directory, reported_median)` checks that `WGD_Timing` matches `numpy.quantile(draws, 0.5)` exactly. Pass the sample's timing archive directory and the median from the JSON report.
 
 See [WGD timing estimation](#wgd-timing-estimation) for eligibility, the overlap decision, and the final timing estimate.
 

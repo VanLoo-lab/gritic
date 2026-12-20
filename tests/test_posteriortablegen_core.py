@@ -750,17 +750,12 @@ class PosteriorSegmentGenerationTest(unittest.TestCase):
         }
 
     def test_probability_normalization(self):
-        table = pd.DataFrame({'Probability': [2.0, 1.0]})
-        np.testing.assert_allclose(
-            posteriortablegen._normalized_route_probabilities(table),
-            [2 / 3, 1 / 3],
-        )
-        for values in ([0.0, 0.0], [np.nan, 1.0], [np.inf, 1.0]):
+        self.assertEqual(posteriortablegen._route_probability_mass(np.array([2., 1.])), 3.)
+        weights = np.array([1., 2**-53, 2**-53])
+        self.assertEqual(posteriortablegen._route_probability_mass(weights), 1. + 2**-52)
+        for values in ([0., 0.], [-1., 2.], [np.nan, 1.], [np.inf, 1.], [1e308, 1e308]):
             with self.subTest(values=values):
-                table = pd.DataFrame({'Probability': values})
-                self.assertIsNone(
-                    posteriortablegen._normalized_route_probabilities(table)
-                )
+                self.assertIsNone(posteriortablegen._route_probability_mass(np.array(values)))
 
     def test_draws_route_once_and_uses_one_joint_timing_index(self):
         rng = mock.Mock(spec=np.random.Generator)

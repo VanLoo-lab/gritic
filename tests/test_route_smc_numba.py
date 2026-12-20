@@ -133,6 +133,18 @@ def _make_wgd_sample_with_complex_segments(seed=7):
 
 
 class RouteSMCNumbaTest(unittest.TestCase):
+    def test_cut_group_volume_and_cumulative_probabilities(self):
+        classifier = gritictimer.RouteClassifier(5, 5, True, 'Default')
+        route = next(r for r in classifier.routes.values() if r.short_id == 'd096f8f23')
+        problem = RouteProblem(route, _make_mult_store(5, 5), [1.], EmpiricalWGD([.2, .5]))
+        target = route_smc_numba.build_route_target(problem)
+
+        # The four cut volumes in this group are (1, 12, 6, 12) / 48.
+        # Sequential addition moves the third sampling boundary by one ulp.
+        self.assertEqual(target.group_volumes[2], 31 / 48)
+        end = target.within_group_offsets[3]
+        np.testing.assert_array_equal(target.within_group_cdfs[end-2:end], [19 / 31, 1.])
+
     def test_rounded_final_resampling_position_stays_on_positive_support(self):
         # These Philox words give the kernel the identity shuffle for two
         # parents, followed by the largest float below 1 for the grid offset.
