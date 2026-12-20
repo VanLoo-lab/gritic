@@ -1,8 +1,8 @@
 # GRITIC release notes
 
-## Changes since `d161c38` through 0.4.17
+## Changes since `d161c38` through 0.4.18
 
-This entry covers the changes from the final iteration of GRITIC in 2025 (package version 0.0.7, `d161c38`) through 0.4.17.
+This entry covers the changes from the final iteration of GRITIC in 2025 (package version 0.0.7, `d161c38`) through 0.4.18.
 
 - GRITIC uses `pyproject.toml` for installation, builds with Hatchling and requires Python 3.13 or later, NumPy 2.3 or later and pandas 2.3 or later. The NetworkX range is `>=3.5,<3.8`, the versions verified against the route catalogue. Plotting dependencies moved to PLOTIC, and scikit-learn is no longer a dependency. The wheel holds the package and the route catalogue data, and the source distribution adds the tests and the example tables. [Installation](../README.md#installation) · [Package requirements](../pyproject.toml)
 - `--random-seed` accepts an unsigned 64-bit integer and controls all stochastic inference through NumPy's Generator. A fixed seed supports reproducible inference with the same inputs and software environment. If omitted, GRITIC generates a seed and records it in the run diagnostics. [Quick start](../README.md#quick-start)
