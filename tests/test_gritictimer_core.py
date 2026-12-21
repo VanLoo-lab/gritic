@@ -35,11 +35,16 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
         table = pd.DataFrame({'Subclone_Fraction': shares})
         self.assertEqual(gritictimer.get_sample_clone_fractions(table)[0], 0.5 - 2**-53)
 
+    def test_small_positive_clonal_residual_is_preserved(self):
+        # pandas 2.3 can round the float just below one to one when reading a TSV.
+        table = pd.DataFrame({'Subclone_Fraction': [1 - 2**-53]})
+        self.assertEqual(gritictimer.get_sample_clone_fractions(table)[0], 2**-53)
+
     def test_clonal_residual_after_selection_merging_and_rescaling(self):
         for shares, expected in (
             ([.11, .19, .56, .14], 0.0),
             ([.17, .83000000000002], 0.0),
-            ([1 - 2**-53], 2**-53),
+            ([1 - 2**-12], 2**-12),  # Short, exact decimal representation in the TSV.
             ([.75, .0625], .25),  # The second cluster falls below the selection threshold.
         ):
             with self.subTest(shares=shares):
