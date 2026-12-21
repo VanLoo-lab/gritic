@@ -16,9 +16,9 @@ Append each suffix below to `SAMPLE_ID`. We recommend only considering gained se
 | [`_route_table.tsv`](#_route_tabletsv) | Route probabilities and segment metadata. |
 | [`_gain_timing_table.tsv`](#_gain_timing_tabletsv) | Gain-node timing conditional on each route. |
 | [`_gritic_precision.tsv`](#_gritic_precisiontsv) | Mandatory per-gain SMC precision, targets, route probabilities, and status for independently fitted routes. |
-| [`_wgd_calling_info.json`](#_wgd_calling_infojson) | Sample WGD call, timing and interval settings. |
+| [`_wgd_calling_info.json`](#_wgd_calling_infojson) | Sample WGD call, timing, read model, priors and filtering thresholds. |
 | `_timing_dicts/WGD_timing_draws.tsv` | Equal-weight SMC draws of the shared tumour WGD time for WGD-positive runs. |
-| [`_gritic_diagnostics.json`](#_gritic_diagnosticsjson) | Run settings, software, analysis summaries and execution measurements. |
+| [`_gritic_diagnostics.json`](#_gritic_diagnosticsjson) | Run settings, seed, software, analysis summaries and execution measurements. Omitted with `--no-diagnostics`. |
 | [`_gain_timing_table_wgd_segments.tsv`](#_gain_timing_table_wgd_segmentstsv) | Preliminary segment timings, written only when WGD candidates were evaluated. |
 | [`_mutation_table.tsv`](#_mutation_tabletsv) | Processed mutations and downstream identifiers. |
 | [`_count_group_table.tsv`](#_count_group_tabletsv) | Distinct read-count pairs. |
@@ -183,7 +183,7 @@ The exported mutation TSV retains coordinates and `Context`, but omits repeated 
 
 #### `_subclone_table.tsv`
 
-The columns are `Cluster`, `Subclone_CCF` in input order. The first peak corresponds to `Log_Prob_Subclone_0`. A clonal-only fit writes the header alone. Fitted `Clone_Share` and `Mult` values describe mutation shares before read filtering.
+The columns are `Cluster`, `Subclone_CCF` in input order. The first peak corresponds to `Log_Prob_Subclone_0`. A clonal-only fit writes the header alone. Fitted `Clone_Share` and `Mult` values in the [archives](#timing-archives) describe mutation shares before read filtering. The CCF is the fraction of cancer cells carrying a peak. Its value can differ from the fraction of mutations assigned to the peak.
 
 ## Downstream formats
 
@@ -207,7 +207,7 @@ Each final segment with retained mutations mapped to one observation context, wi
 
 ### `_count_group_likelihood_table.tsv`
 
-One likelihood vector per `(Likelihood_Context_ID, Count_Group_ID)` pair used by at least one segment. The fixed leading columns are `Sample_ID`, `Likelihood_Context_ID`, and `Count_Group_ID`, followed by `Log_Prob_Mult_1`, `Log_Prob_Mult_2`, and so on through the largest sample-wide major copy number, then `Log_Prob_Subclone_0`, `Log_Prob_Subclone_1`, and so on. Multiplicity columns above the row context's `Major_CN` are blank. Applicable entries are nonpositive. Negative infinity denotes an impossible state, and the exponentials of the applicable entries sum to one per row.
+One likelihood vector per `(Likelihood_Context_ID, Count_Group_ID)` pair used by at least one segment. The fixed leading columns are `Sample_ID`, `Likelihood_Context_ID`, and `Count_Group_ID`, followed by `Log_Prob_Mult_1`, `Log_Prob_Mult_2`, and so on through the largest sample-wide major copy number, then `Log_Prob_Subclone_0`, `Log_Prob_Subclone_1`, and so on. Multiplicity columns above the row context's `Major_CN` are blank. Applicable entries are nonpositive. Negative infinity denotes an impossible state, and the exponentials of the applicable entries sum to one per row. These are normalized **read likelihoods**. To obtain assignment probabilities, MUTIC weights them by the compatible state shares in each fitted draw, then normalizes within that draw. Do not apply a second detection correction. See the [conditional likelihood](advanced.md#detection-correction-and-mutation-share-priors).
 
 ### `_segment_group_table.tsv`
 

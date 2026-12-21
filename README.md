@@ -4,15 +4,17 @@
 
 GRITIC estimates **when clonal copy-number gains occurred** and which sequences of gains and losses could explain a tumour's current genome. It takes single-sample bulk whole-genome sequencing data, supports complex allele-specific copy numbers and models up to one whole-genome duplication (WGD). The method is described in [Baker et al. (2024), *The History of Chromosomal Instability in Genome-Doubled Tumors*](https://aacrjournals.org/cancerdiscovery/article/14/10/1810/748591/The-History-of-Chromosomal-Instability-in-Genome).
 
-[Installation](#installation) · [Quick start](#quick-start) · [Input tables](#input-tables) · [Run options](#run-options) · [Outputs](#outputs) · [Troubleshooting](#troubleshooting)
+[Installation](#installation) · [Quick start](#quick-start) · [Your own sample](#run-your-own-sample) · [Input tables](#input-tables) · [Run options](#run-options) · [Outputs](#outputs) · [Troubleshooting](#troubleshooting)
 
-For a cohort with PURPLE inputs, [gritic-pipeline](https://github.com/VanLoo-lab/gritic-pipeline) can prepare these tables and run the analysis for you.
+You need somatic SNV read counts, allele-specific copy-number segments and a purity estimate. Supply subclone peaks if available. For a cohort with PURPLE inputs, [gritic-pipeline](https://github.com/VanLoo-lab/gritic-pipeline) can prepare these tables and run the analysis for you.
 
 ## Installation
 
-Use Python 3.13 or newer. In your active environment, run the following from the GRITIC checkout containing [`pyproject.toml`](pyproject.toml) and [`examples/`](examples/).
+Use Python 3.13 or newer in an active virtual environment. The `release/v0.5.0` branch currently contains 0.4.21 and the [example data](examples/). If you already have this checkout, start with the install command.
 
 ```bash
+git clone --branch release/v0.5.0 https://github.com/VanLoo-lab/gritic.git
+cd gritic
 python -m pip install .
 gritic --help
 ```
@@ -35,9 +37,23 @@ gritic \
     --random-seed 20260828
 ```
 
-The example assumes one WGD. **Omit `--wgd-count` to infer WGD** for your own sample. Supply the cellular purity as a fraction greater than 0 and at most 1. Keeping the seed and input files lets you repeat the analysis in the same software environment.
+This example assumes one WGD and estimates its timing. Clonal mutation time runs from 0 at the start of the lineage to 1 at the most recent common ancestor of the sampled tumour cells. It measures relative mutation accumulation. Converting to years would require assumptions about mutation rates.
 
-Start by opening `examples/output/TEST_ID/TEST_ID_wgd_calling_info.json` and `TEST_ID_posterior_timing_table_summary_penalty_False.tsv` in that directory. In the example, WGD falls around 0.40 on the clonal mutation-time scale. The first independent gain on segment `13-0-21112593` has a median around 0.79, with a 95% interval of roughly 0.54–0.95. The data place this gain after WGD but leave substantial uncertainty about its exact time.
+Open these two files in `examples/output/TEST_ID/`. With the supplied seed, expect approximately the following results.
+
+- `TEST_ID_wgd_calling_info.json` gives a WGD median of **0.40** with a 90% credible interval of **0.38–0.41**.
+- In `TEST_ID_posterior_timing_table_summary_penalty_False.tsv`, find `Segment_ID` `13-0-21112593` and `Gain_Index` 1. The first independent gain has a median of **0.80** and a 95% interval of **0.57–0.95**. The data place this gain after WGD but leave substantial uncertainty about its exact time.
+
+## Run your own sample
+
+Replace the paths, identifier and cellular purity (a fraction greater than 0 and at most 1). This command infers WGD and assumes all mutations are clonal. Add `--subclone-table peaks.tsv` if subclones are present. Keep the inputs, seed and software versions to reproduce the fit.
+
+```bash
+gritic --mutation-table snvs.tsv --copy-number-table segments.tsv \
+    --purity 0.72 --sample-id T01 --sample-dir results/T01 --random-seed 42
+```
+
+When working with a new caller, check the coordinate convention and match the [read filters](docs/advanced.md#run-options) to the data. GRITIC accounts for the configured alternate-read cutoff at each observed depth.
 
 ## Input tables
 
@@ -47,7 +63,7 @@ Use tab-separated text with a header, optionally compressed as `.tsv.gz`. Column
 | --- | --- | --- |
 | Somatic single-nucleotide variants (SNVs) | `Chromosome`, `Tumor_Ref_Count`, `Tumor_Alt_Count` and usually `Position` | [SNVs](examples/snv_table_example.tsv) |
 | Allele-specific copy number | `Chromosome`, `Segment_Start`, `Segment_End`, `Major_CN`, `Minor_CN` | [Segments](examples/cn_table_example.tsv) |
-| Subclones, optional | `Cluster`, `Subclone_CCF` | [Subclones](examples/subclone_table_example.tsv) |
+| Subclones, optional | Exactly `Cluster`, `Subclone_CCF` in that order | [Subclones](examples/subclone_table_example.tsv) |
 
 ### Mutation table
 
@@ -83,13 +99,11 @@ For ordinary timing, major copy numbers 1–5 allow any minor count up to the ma
 | Review individual segments | `--details` adds progress and error details on standard error. On success, standard output identifies the sample and directory. |
 | Rerun a sample | Prefer a fresh `--sample-dir`. `--overwrite` reuses a directory and can leave unrelated files from earlier runs. Regenerate downstream results after changing the fit. |
 
-Gain time, WGD time, total subclonal mutation share and the split among peaks each default to a uniform prior. Choose `jeffreys` independently for any of the [four prior options](docs/advanced.md#timing-and-share-priors). Individual segment fits always use the sample’s empirical WGD time distribution.
+Gain time, WGD time, total subclonal mutation share and the split among peaks each default to a uniform prior. Choose `jeffreys` independently for any of the [four prior options](docs/advanced.md#timing-and-share-priors). For WGD-positive samples, individual segment fits use the sample’s empirical WGD time distribution.
 
 See [all run options](docs/advanced.md#run-options) for read thresholds, intervals and input validation.
 
 ## Outputs
-
-Clonal mutation time runs from 0 at the start of the lineage to 1 at the most recent common ancestor of the sampled tumour cells. It measures relative mutation accumulation. Converting this scale to years would require additional assumptions about mutation rates.
 
 For each file below, replace `SAMPLE_ID` with your `--sample-id`.
 
@@ -119,4 +133,4 @@ Keep the **whole directory**, including the timing archives and grouped tables. 
 - [Advanced usage and methods](docs/advanced.md) covers filtering order, route priors, WGD inference and posterior sampling.
 - [Output reference](docs/outputs.md) explains tables, diagnostics and timing archives.
 - [Python and development](docs/development.md) covers programmatic runs, archive access and tests. The [route catalogue](tools/README.md) describes tree lookup and regeneration.
-- [Release notes](docs/release-notes.md) and [licence](LICENSE)
+- [Release notes and migration from the 2025 workflow](docs/release-notes.md) · [Licence](LICENSE)

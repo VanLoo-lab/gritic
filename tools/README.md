@@ -14,6 +14,8 @@ See [GRITIC outputs](../docs/outputs.md#_route_tabletsv) for the route table and
 
 ## Read a route
 
+To inspect a fitted route, take `Major_CN`, `Minor_CN`, `WGD_Status` and `Route` from the same row of the [route table](../docs/outputs.md#_route_tabletsv). Pass the status as a Python boolean. The example selects the first catalogue route for a `3+1` segment in a WGD-positive sample. Catalogue order is independent of posterior probability.
+
 ```python
 from gritic.route_catalogue import get_route, get_routes
 
