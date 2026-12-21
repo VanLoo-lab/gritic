@@ -144,7 +144,7 @@ numbers are represented as JSON strings `"NaN"`, `"Infinity"` and `"-Infinity"`.
 
 ### `_gain_timing_table_wgd_segments.tsv`
 
-This table is produced while evaluating WGD timing. It gives the preliminary non-WGD node posterior for every eligible major-copy-number-two segment, including `Timing_Mean` and `Timing_Std` with the same definitions as the gain timing table. Displayed `Timing_CI_Low` and `Timing_CI_High` use the route-gain interval. `Intersecting`, `Best_Overlap_Timing`, and `Overlap_Proportion` use the separate, unrounded internal WGD-overlap intervals. Displayed bounds therefore need not determine `Intersecting`. See [timing intervals](advanced.md#timing-intervals) for the settings.
+This table is produced while evaluating WGD timing. It gives the preliminary non-WGD node posterior for every eligible major-copy-number-two segment, including `Timing_Mean` and `Timing_Std` with the same definitions as the gain timing table. `Timing_CI_Low` and `Timing_CI_High` use the route-gain interval. `Intersecting`, `Best_Overlap_Timing`, and `Overlap_Proportion` use the WGD-overlap interval. Both intervals retain full precision. When their settings differ, the reported route-gain bounds alone cannot determine `Intersecting`. See [timing intervals](advanced.md#timing-intervals) for the settings.
 
 ### Processed inputs and downstream tables
 

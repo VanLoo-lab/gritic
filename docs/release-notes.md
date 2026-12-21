@@ -1,5 +1,9 @@
 # GRITIC release notes
 
+## 0.4.19
+
+Valid subclone fractions can round just above one after merging or rescaling. GRITIC now assigns zero clonal mass in that case so both fraction priors can run. Positive clonal shares and input validation are unchanged.
+
 ## Changes since `d161c38` through 0.4.18
 
 This entry covers the changes from the final iteration of GRITIC in 2025 (package version 0.0.7, `d161c38`) through 0.4.18.

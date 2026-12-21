@@ -933,7 +933,12 @@ def get_sample_clone_fractions(subclone_table):
     if subclone_table is None:
         return np.array([1.0])
     fractions = np.asarray(subclone_table['Subclone_Fraction'], dtype=float)
-    return np.concatenate(([1.0 - math.fsum(fractions)], fractions))
+    clonal = 1.0 - math.fsum(fractions)
+    # Near one, the input sum, rescaling, merged share and final sum each
+    # contribute at most half an ulp. Leave positive residuals untouched.
+    if -2 * math.ulp(1.0) <= clonal < 0:
+        clonal = 0.0
+    return np.concatenate(([clonal], fractions))
 
 
 class Segment:

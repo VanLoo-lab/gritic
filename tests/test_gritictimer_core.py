@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -11,7 +12,7 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 
-from gritic import gritictimer
+from gritic import dataloader, gritictimer
 from gritic.distributiontools import IntervalSpec
 from gritic.wgd_posterior import WGDPosterior
 
@@ -33,6 +34,32 @@ class CloneFractionAndRouteBasicsTest(unittest.TestCase):
         shares = [0.5, 2**-54, 2**-54]
         table = pd.DataFrame({'Subclone_Fraction': shares})
         self.assertEqual(gritictimer.get_sample_clone_fractions(table)[0], 0.5 - 2**-53)
+
+    def test_clonal_residual_after_selection_merging_and_rescaling(self):
+        for shares, expected in (
+            ([.11, .19, .56, .14], 0.0),
+            ([.17, .83000000000002], 0.0),
+            ([1 - 2**-53], 2**-53),
+            ([.75, .0625], .25),  # The second cluster falls below the selection threshold.
+        ):
+            with self.subTest(shares=shares):
+                rows = ''.join(f'{i}\t{ccf}\t{share}\n' for i, (ccf, share) in
+                               enumerate(zip((.8, .6, .4, .2), shares), 1))
+                table = dataloader.load_subclone_table(StringIO(
+                    'Cluster\tSubclone_CCF\tSubclone_Fraction\n' + rows
+                ))
+                selected = dataloader.get_valid_subclones(dataloader.validate_subclone_values(table))
+                fractions = gritictimer.get_sample_clone_fractions(dataloader.filter_excess_subclones(selected))
+                self.assertEqual(fractions[0], expected)
+                for mode in ('supplied', 'adjusted'):
+                    alpha = gritictimer.get_clone_share_prior_alpha(fractions, np.ones_like(fractions), mode)
+                    self.assertTrue(np.isfinite(alpha).all())
+
+    def test_material_excess_still_fails_prior_validation(self):
+        table = pd.DataFrame({'Subclone_Fraction': [.5, .5000000000001]})
+        fractions = gritictimer.get_sample_clone_fractions(table)
+        with self.assertRaisesRegex(ValueError, 'non-negative'):
+            gritictimer.get_clone_share_prior_alpha(fractions, subclone_fraction_prior='supplied')
 
     def test_route_initialization_and_reset_clear_all_fit_state(self):
         classifier = gritictimer.RouteClassifier(2, 1, False, 'No_WGD')
