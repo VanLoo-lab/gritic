@@ -20,7 +20,7 @@ class TimingArchiveTest(unittest.TestCase):
 
     def test_wgd_calling_info_validates_the_call_specific_schema(self):
         path = self.directory / 'S_wgd_calling_info.json'
-        negative = dict(WGD_Status=False, Major_CN_Mode=2, Overlap_Proportion=.4,
+        negative = dict(**timingio.model_settings(3, 10, 4), WGD_Status=False, Major_CN_Mode=2, Overlap_Proportion=.4,
                         Best_Overlap_Timing=.3, WGD_Timing=None,
                         WGD_Timing_CI_Low=None, WGD_Timing_CI_High=None)
         # A narrow shortest interval need not include the median.
@@ -32,6 +32,9 @@ class TimingArchiveTest(unittest.TestCase):
             self.assertEqual(timingio.load_wgd_calling_info(path), info)
 
         for invalid in (
+            {k: v for k, v in negative.items() if k != 'Read_Likelihood'},
+            dict(negative, Share_Prior='supplied'),
+            dict(negative, Min_Depth=-1),
             {k: v for k, v in positive.items() if k != 'WGD_Timing_CI_Method'},
             {k: v for k, v in positive.items() if k != 'WGD_Timing_CI_Width'},
             dict(positive, WGD_Timing_CI_Method='other'),

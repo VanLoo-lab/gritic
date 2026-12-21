@@ -151,7 +151,7 @@ class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
             (['--sample-sex', 'XO'], "invalid choice: 'XO'"),
             (['--wgd-count', '2'], "invalid choice: '2'"),
             (['--route-gain-interval-method', 'central'], "invalid choice: 'central'"),
-            (['--subclone-fraction-prior', 'uniform'], "invalid choice: 'uniform'"),
+            (['--subclone-fraction-prior', 'uniform'], 'unrecognized arguments'),
         )
         for extra_arguments, message in cases:
             with self.subTest(extra_arguments=extra_arguments):
@@ -203,22 +203,8 @@ class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
             sampletools.DEFAULT_MIN_NRPCC,
         )
         self.assertEqual(args.min_nrpcc, 5.0)
-        self.assertEqual(
-            args.coverage_vaf_quantile,
-            sampletools.DEFAULT_COVERAGE_VAF_QUANTILE,
-        )
         self.assertIsNone(args.subclone_table)
-        self.assertFalse(args.clip_subclone_ccf)
-        self.assertEqual(args.min_subclone_ccf, sampletools.DEFAULT_MIN_SUBCLONE_CCF)
-        self.assertEqual(args.max_subclone_ccf, sampletools.DEFAULT_MAX_SUBCLONE_CCF)
-        self.assertEqual(
-            args.min_subclone_fraction,
-            sampletools.DEFAULT_MIN_SUBCLONE_FRACTION,
-        )
-        self.assertEqual(
-            args.subclone_fraction_prior,
-            gritictimer.DEFAULT_SUBCLONE_FRACTION_PRIOR,
-        )
+        self.assertIsNone(args.site_depth_histogram)
         self.assertIsNone(args.wgd_count)
         self.assertIsNone(args.random_seed)
         self.assertFalse(args.overwrite)
@@ -293,12 +279,11 @@ class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
         table = pd.DataFrame({
             'Cluster': ['001', 'NA', 'NULL'],
             'Subclone_CCF': [0.5, 0.25, 0.1],
-            'Subclone_Fraction': [0.2, 0.1, 0.05],
         })
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'subclones.tsv'
             table.to_csv(path, sep='\t', index=False)
-            loaded = cli.load_subclone_table(path)
+            loaded = cli.dataloader.validate_subclone_values(cli.load_subclone_table(path))
 
         self.assertEqual(loaded['Cluster'].tolist(), ['001', 'NA', 'NULL'])
         self.assertEqual(loaded['Subclone_CCF'].tolist(), [0.5, 0.25, 0.1])
@@ -314,22 +299,15 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
             cli.main([*self.required_arguments(), '--no-diagnostics'])
         self.assertFalse(process_sample.call_args.kwargs['write_diagnostics'])
 
-    def test_cross_argument_subclone_bounds_fail_before_input_loading(self):
-        stderr = io.StringIO()
-        with mock.patch.object(cli.dataloader, 'load_input_tables') as loader:
-            with contextlib.redirect_stderr(stderr):
-                with self.assertRaisesRegex(SystemExit, '^2$'):
-                    cli.main([
-                        *self.required_arguments(),
-                        '--min-subclone-ccf', '0.8',
-                        '--max-subclone-ccf', '0.7',
-                    ])
-
-        self.assertIn(
-            '--min-subclone-ccf must be less than or equal to --max-subclone-ccf',
-            stderr.getvalue(),
-        )
-        loader.assert_not_called()
+    def test_retired_options_fail_before_input_loading(self):
+        for option in ('--min-subclone-ccf', '--max-subclone-ccf', '--clip-subclone-ccf',
+                       '--min-subclone-fraction', '--coverage-vaf-quantile'):
+            with self.subTest(option=option), mock.patch.object(cli.dataloader, 'load_input_tables') as loader:
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), self.assertRaisesRegex(SystemExit, '^2$'):
+                    cli.main([*self.required_arguments(), option])
+                self.assertIn('unrecognized arguments', stderr.getvalue())
+                loader.assert_not_called()
 
     @mock.patch.object(cli.gritictimer, 'process_sample')
     @mock.patch.object(cli.sampletools, 'Sample')
@@ -363,13 +341,8 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
             '--min-mutation-alt-count', '4',
             '--min-mutation-coverage', '11',
             '--min-nrpcc', '6.5',
-            '--coverage-vaf-quantile', '0.8',
+            '--site-depth-histogram', 'depths.tsv',
             '--subclone-table', 'subclones.tsv',
-            '--clip-subclone-ccf',
-            '--min-subclone-ccf', '0.2',
-            '--max-subclone-ccf', '0.7',
-            '--min-subclone-fraction', '0.15',
-            '--subclone-fraction-prior', 'supplied',
             '--wgd-count', '1',
             '--random-seed', '18446744073709551615',
             '--unordered-balanced-route-prior',
@@ -402,11 +375,6 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
             min_mutation_alt_count=4,
             min_mutation_coverage=11,
             min_nrpcc=6.5,
-            coverage_vaf_quantile=0.8,
-            min_subclone_ccf=0.2,
-            max_subclone_ccf=0.7,
-            min_subclone_fraction=0.15,
-            clip_subclone_ccf=True,
             autosome_count=12,
             drop_unmatched_snvs=True,
             drop_unmatched_chromosomes=True,
@@ -422,7 +390,7 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
                 sample_wgd=distributiontools.IntervalSpec(0.84, 'hpd'),
                 posterior_summary=distributiontools.IntervalSpec(0.85, 'equal-tailed'),
             ),
-            subclone_fraction_prior='supplied',
+            site_depth_histogram='depths.tsv',
             unordered_balanced_route_prior=True,
             random_seed=2**64 - 1,
             overwrite=True,

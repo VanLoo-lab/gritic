@@ -28,6 +28,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
     def lightweight_sample(sample_id):
         return SimpleNamespace(
             sample_id=sample_id,
+            min_mutation_alt_count=3, min_mutation_coverage=10, min_mutation_count=4,
             sex=None,
             segments=[],
             get_mutation_table=lambda: pd.DataFrame({

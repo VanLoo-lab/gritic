@@ -38,18 +38,13 @@ class CliHelpTest(unittest.TestCase):
                 '--min-mutation-alt-count',
                 '--min-mutation-coverage',
                 '--min-nrpcc',
-                '--coverage-vaf-quantile',
+                '--site-depth-histogram',
             ),
         ),
         (
             'Subclone handling',
             (
                 '--subclone-table',
-                '--clip-subclone-ccf',
-                '--min-subclone-ccf',
-                '--max-subclone-ccf',
-                '--min-subclone-fraction',
-                '--subclone-fraction-prior',
             ),
         ),
         (

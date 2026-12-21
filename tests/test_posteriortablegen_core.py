@@ -136,7 +136,6 @@ def make_route_row(
         'Minor_CN': 1,
         'Total_CN': 3,
         'N_Mutations': 12,
-        'Mutation_Rate': 0.01,
         'Probability': probability,
         'Probability_SE': probability_se,
         'Penalized_Probability': penalized_probability,
@@ -863,7 +862,7 @@ class SamplePosteriorArchiveIntegrationTest(unittest.TestCase):
         from gritic.gritictimer import RouteClassifier
 
         classifier = RouteClassifier(2, 1, True, 'Only_WGD', rng=np.random.default_rng(1))
-        likelihood = mock.Mock(use_major=False, use_minor=False)
+        likelihood = mock.Mock(use_major=False, use_minor=False, n_subclones=0)
         likelihood.evaluate_likelihood_array.side_effect = lambda rows: np.zeros(len(rows))
         classifier.fit_routes(likelihood, None, [.4])
         wgd_route, = classifier.routes.values()

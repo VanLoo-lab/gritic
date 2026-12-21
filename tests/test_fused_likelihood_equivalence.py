@@ -1,166 +1,95 @@
-import unittest
-
+"""Conditional count probabilities independently checked against enumeration."""
 import numpy as np
+import pytest
+from scipy.special import logsumexp
+from scipy.stats import binom
 
-from gritic import sampletools
-
-
-def reference_log_likelihood(mult_array, mult_states, group_weights):
-    likelihoods = np.zeros(mult_states.shape[0])
-    for state_index in range(mult_states.shape[0]):
-        mult_state = np.clip(mult_states[state_index], 0.0, 1.0)
-        mutation_likelihoods = np.multiply(mult_state, mult_array)
-        mutation_likelihoods = np.sum(mutation_likelihoods, axis=1)
-        likelihoods[state_index] = np.sum(
-            group_weights * np.log(mutation_likelihoods + 2.2e-300)
-        )
-    return likelihoods
+from gritic import route_smc_numba as kernel
+from gritic.sampletools import PhaseData, log_binomial_tails
 
 
-def reference_array_likelihood(
-    full_states,
-    probability_array,
-    reads_correction_array,
-    group_weights,
-):
-    corrected_states = np.multiply(full_states, reads_correction_array)
-    corrected_states = corrected_states / np.sum(
-        corrected_states,
-        axis=1,
-        keepdims=True,
-    )
-    return reference_log_likelihood(
-        probability_array,
-        corrected_states,
-        group_weights,
-    )
+def _compiled(phase, states):
+    # A block with only clonal multiplicities is enough to exercise the two
+    # weighted reductions for arbitrary physical mixtures.
+    width = states.shape[1]
+    target = kernel._pack_phase(phase, width)
+    buffer = np.empty(width)
+    return np.array([kernel._phase_log_likelihood(
+        state, 0, width, np.ones(1), 1, target, buffer,
+    ) for state in states])
 
 
-class FusedLikelihoodEquivalenceTest(unittest.TestCase):
-    def test_fused_kernel_matches_allocation_based_reference(self):
-        rng = np.random.default_rng(2197)
-        probability_array = rng.dirichlet(np.ones(7), size=83)
-        group_weights = rng.integers(1, 20, size=83, dtype=np.int64)
-        full_states = rng.normal(0.4, 0.7, size=(127, 7))
-        full_states[0] = [-np.inf, -0.0, 0.0, 0.5, 1.0, 1.5, np.inf]
+@pytest.mark.parametrize("depth,k", [(7, 0), (7, 3), (7, 7)])
+def test_conditional_pmf_has_unit_mass_and_matches_truncated_emissions(depth, k):
+    p = np.array([0., .04, .35, 1.])
+    states = np.array([[.15, .6, .2, .05], [.2, .01, .79, 0.]])
+    counts = np.arange(k, depth + 1)
+    emissions = binom.pmf(counts[:, None], depth, p)
+    passing = emissions.sum(axis=0)
+    supported = passing > 0
+    detected = states[:, supported] * passing[supported]
+    detected /= detected.sum(axis=1, keepdims=True)
+    expected = detected @ (emissions[:, supported] / passing[supported]).T
 
-        expected = reference_log_likelihood(
-            probability_array,
-            full_states,
-            group_weights,
-        )
-        actual = sampletools.log_likelihood_numba_parallel(
-            probability_array,
-            full_states,
-            group_weights,
-        )
-
-        np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-13)
-
-    def test_read_correction_and_group_weights_match_reference(self):
-        probability_array = np.array([
-            [0.65, 0.20, 0.10, 0.05],
-            [0.10, 0.20, 0.30, 0.40 + 5e-9],
-            [0.30, 0.20, 0.10, 0.40],
-        ])
-        full_states = np.array([
-            [0.30, 0.25, 0.20, 0.25],
-            [0.35, 0.00, 0.40, 0.25],
-            [0.00, 0.25, 0.50, 0.25],
-        ])
-        reads_correction_array = np.array([0.25, 0.75, 0.50, 1.00])
-        group_weights = np.array([4, 7, 11], dtype=np.int64)
-
-        expected = reference_array_likelihood(
-            full_states,
-            probability_array,
-            reads_correction_array,
-            group_weights,
-        )
-        actual = sampletools.evaluate_likelihood_array_numba(
-            full_states,
-            probability_array,
-            reads_correction_array,
-            group_weights,
-        )
-
-        np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-13)
-
-    def test_mult_probability_store_preserves_phase_specific_inputs(self):
-        non_phased_array = np.array([
-            [0.70, 0.15, 0.10, 0.05],
-            [0.10, 0.20, 0.30, 0.40],
-        ])
-        major_array = np.array([
-            [0.50, 0.20, 0.10, 0.20],
-            [0.15, 0.35, 0.25, 0.25],
-        ])
-        minor_array = np.array([
-            [0.60, 0.25, 0.15],
-            [0.20, 0.30, 0.50],
-        ])
-        reads_correction_store = {
-            'Non_Phased': np.array([0.30, 0.50, 0.70, 0.90]),
-            'Major': np.array([0.20, 0.45, 0.80, 0.65]),
-            'Minor': np.array([0.35, 0.75, 0.60]),
-            'All': np.array([0.30, 0.50, 0.70, 0.90]),
-        }
-        weight_store = {
-            'Non_Phased': np.array([2, 3], dtype=np.int64),
-            'Major': np.array([5, 7], dtype=np.int64),
-            'Minor': np.array([11, 13], dtype=np.int64),
-            'All': np.array([2, 3], dtype=np.int64),
-        }
-        store = sampletools.MultProbabilityStore(
-            {
-                'Non_Phased': non_phased_array,
-                'Major': major_array,
-                'Minor': minor_array,
-                'All': non_phased_array,
-            },
-            reads_correction_store,
-            weight_store,
-            major_cn=3,
-            minor_cn=2,
-            n_subclones=1,
-        )
-        full_states = np.array([
-            [0.15, 0.25, 0.60, 0.40, 0.35, 0.25, 0.80, 0.20, 0.45],
-            [0.40, 0.00, 0.25, 0.20, 0.20, 0.25, 0.30, 0.35, 0.35],
-        ])
-
-        expected = reference_array_likelihood(
-            full_states[:, [0, 1, 2, 8]],
-            non_phased_array,
-            reads_correction_store['Non_Phased'],
-            weight_store['Non_Phased'],
-        )
-        expected += reference_array_likelihood(
-            full_states[:, [3, 4, 5, 8]],
-            major_array,
-            reads_correction_store['Major'],
-            weight_store['Major'],
-        )
-        expected += reference_array_likelihood(
-            full_states[:, [6, 7, 8]],
-            minor_array,
-            reads_correction_store['Minor'],
-            weight_store['Minor'],
-        )
-
-        actual = store.evaluate_likelihood_array(full_states)
-
-        np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-13)
-
-    def test_malformed_probability_row_is_never_silently_discarded(self):
-        full_states = np.array([[0.4, 0.6], [0.8, 0.2]])
-        probability_array = np.array([[0.2, 0.8], [0.1, 0.2]])
-
-        with self.assertRaisesRegex(ValueError, 'grouped read likelihood must sum to one'):
-            sampletools.evaluate_likelihood_array_numba(
-                full_states, probability_array, np.ones(2), np.array([3, 5])
-            )
+    log_tails = log_binomial_tails([depth], p, k)
+    probabilities = []
+    for count in counts:
+        raw = binom.logpmf(count, depth, p)
+        row_constant = logsumexp(raw)
+        phase = PhaseData((raw - row_constant)[None, :], [1], log_tails, [1])
+        actual = _compiled(phase, states)
+        np.testing.assert_allclose(actual, phase.log_likelihood(states), atol=1e-13)
+        probabilities.append(np.exp(actual + row_constant))
+    np.testing.assert_allclose(np.array(probabilities).T, expected, atol=1e-14)
+    np.testing.assert_allclose(np.sum(probabilities, axis=0), 1., atol=1e-14)
 
 
-if __name__ == '__main__':
-    unittest.main()
+@pytest.mark.parametrize('width', [1, 2, 3, 4, 7, 40])
+def test_grouped_conditional_score_matches_per_read_evaluation(width):
+    rng = np.random.default_rng(2197)
+    p = np.linspace(.025, .65, width)
+    weights = np.array([4, 7, 11, 3])
+    depths = np.array([10, 10, 37, 37])
+    alt = np.array([3, 7, 4, 15])
+    rows = binom.logpmf(alt[:, None], depths[:, None], p)
+    constants = logsumexp(rows, axis=1)
+    phase = PhaseData(rows - constants[:, None], weights, log_binomial_tails([10, 37], p, 3), [11, 14])
+    states = rng.dirichlet(np.full(width, .5), size=127)
+    states[:width] = np.eye(width)
+
+    # Reference expands repeated observations, retaining the absolute binomial
+    # evidence and using each observed depth in its own denominator.
+    raw = np.exp(np.repeat(rows, weights, axis=0))
+    tails = binom.sf(2, np.repeat(depths, weights)[:, None], p)
+    expected = np.log((states @ raw.T) / (states @ tails.T)).sum(axis=1)
+    offset = constants @ weights
+    for actual in (_compiled(phase, states), phase.log_likelihood(states)):
+        np.testing.assert_allclose(actual + offset, expected, rtol=1e-13, atol=1e-12)
+
+
+def test_underflow_does_not_create_or_destroy_support():
+    # k=n leaves one observable outcome. Its conditional probability is
+    # exactly 1 even for a state with survival below the float64 range.
+    p = np.array([0., 1.e-120, 2.e-120, 1.])
+    log_tails = log_binomial_tails([4], p, 4)
+    np.testing.assert_allclose(log_tails[0, 1:3], 4 * np.log(p[1:3]))
+    raw = binom.logpmf(4, 4, p)
+    phase = PhaseData((raw - logsumexp(raw))[None, :], [1], log_tails, [1])
+    states = np.array([[1., 0., 0., 0.], [0., .7, .3, 0.], [0., .5, .5, 0.]])
+    for actual in (_compiled(phase, states), phase.log_likelihood(states)):
+        np.testing.assert_allclose(actual, [-np.inf, 0., 0.], atol=1e-12)
+
+
+def test_impossible_count_and_impossible_depth_each_exclude_particle():
+    # At p=1 the threshold is certain, but ALT < depth is impossible.
+    states = np.eye(3)
+    phase = PhaseData([[-np.inf, 0., -np.inf]], [2], [[-np.inf, -.7, 0.]], [2])
+    for actual in (_compiled(phase, states), phase.log_likelihood(states)):
+        np.testing.assert_allclose(actual, [-np.inf, 1.4, -np.inf])
+
+
+def test_malformed_inputs_are_not_silently_dropped():
+    with pytest.raises(ValueError, match='grouped read likelihood must sum to one'):
+        PhaseData(np.log([[.1, .2]]), [2], [[0., 0.]], [2])
+    with pytest.raises(ValueError, match='same SNVs'):
+        PhaseData(np.log([[.7, .3]]), [2], [[0., 0.]], [1])

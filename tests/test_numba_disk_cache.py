@@ -7,11 +7,10 @@ import sys
 import tempfile
 import unittest
 
-import numpy as np
 from numba.core.caching import NullCache
 from numba.core.registry import CPUDispatcher
 
-from gritic import route_smc_numba, sampletools
+from gritic import route_smc_numba
 
 
 _SUBPROCESS_PROBE = r"""
@@ -30,27 +29,25 @@ mode = sys.argv[1]
 warnings.simplefilter("always", NumbaWarning)
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always", NumbaWarning)
-    from gritic import route_smc_numba, sampletools
+    from gritic import route_smc_numba
 
-    modules = (sampletools, route_smc_numba)
     kernels = [
-        (mod.__name__, val.py_func.__name__, val)
-        for mod in modules
-        for val in vars(mod).values()
+        (val.py_func.__name__, val)
+        for val in vars(route_smc_numba).values()
         if isinstance(val, CPUDispatcher)
     ]
-    assert len(kernels) == 28, len(kernels)
+    assert kernels
 
     if mode == "disabled":
-        for mod_name, fn_name, kernel in kernels:
-            assert isinstance(kernel._cache, NullCache), f"{mod_name}.{fn_name}"
+        for fn_name, kernel in kernels:
+            assert isinstance(kernel._cache, NullCache), fn_name
     else:
         expected_root = str(Path(os.environ["NUMBA_CACHE_DIR"]).resolve())
-        for mod_name, fn_name, kernel in kernels:
-            assert not isinstance(kernel._cache, NullCache), f"{mod_name}.{fn_name}"
-            assert kernel._cache._enabled, f"{mod_name}.{fn_name}"
+        for fn_name, kernel in kernels:
+            assert not isinstance(kernel._cache, NullCache), fn_name
+            assert kernel._cache._enabled, fn_name
             cache_path = str(Path(kernel._cache.cache_path).resolve())
-            assert cache_path.startswith(expected_root), (mod_name, fn_name, cache_path, expected_root)
+            assert cache_path.startswith(expected_root), (fn_name, cache_path, expected_root)
 
     if mode == "pooled_first":
         route_smc_numba.ensure_pooled_kernels_compiled()
@@ -58,12 +55,6 @@ with warnings.catch_warnings(record=True) as caught:
     else:
         route_smc_numba.ensure_route_kernel_compiled()
         route_smc_numba.ensure_pooled_kernels_compiled()
-
-    ll_parallel = sampletools.log_likelihood_numba_parallel(
-        np.array([[0.2, 0.8], [0.7, 0.3]], dtype=np.float64),
-        np.array([[0.4, 0.6], [0.5, 0.5], [0.9, 0.1]], dtype=np.float64),
-        np.array([3.0, 5.0], dtype=np.float64),
-    )
 
     dummy = route_smc_numba._dummy_route_target()
     status, logz, gains, wgd, shares = route_smc_numba._sample_route_population_numba(
@@ -73,7 +64,7 @@ with warnings.catch_warnings(record=True) as caught:
 
     pooled = route_smc_numba.PooledWGDTarget(
         n_classes=1,
-        alpha=route_smc_numba._ro([1.0], np.float64),
+        alpha=route_smc_numba._ro([0.5], np.float64),
         class_share_offsets=route_smc_numba._ro(np.zeros(3, dtype=np.int64), np.int64),
         class_share_lengths=route_smc_numba._ro(np.ones(3, dtype=np.int64), np.int64),
         target0=dummy,
@@ -86,7 +77,7 @@ with warnings.catch_warnings(record=True) as caught:
         np.array([[1.0], [1.0]], dtype=np.float64),
     )
 
-    signature_counts = {f"{m}.{n}": len(k.signatures) for m, n, k in kernels}
+    signature_counts = {n: len(k.signatures) for n, k in kernels}
     entry_names = (
         "_sample_route_population_numba",
         "_pooled_init_block_numba",
@@ -99,11 +90,11 @@ with warnings.catch_warnings(record=True) as caught:
     hits = sum(
         sum(getattr(route_smc_numba, name).stats.cache_hits.values())
         for name in entry_names
-    ) + sum(sampletools.log_likelihood_numba_parallel.stats.cache_hits.values())
+    )
     misses = sum(
         sum(getattr(route_smc_numba, name).stats.cache_misses.values())
         for name in entry_names
-    ) + sum(sampletools.log_likelihood_numba_parallel.stats.cache_misses.values())
+    )
     numba_warnings = [str(w.message) for w in caught if issubclass(w.category, NumbaWarning)]
 
 print(json.dumps({
@@ -114,7 +105,6 @@ print(json.dumps({
     "logz": float(logz).hex(),
     "gains": gains.tobytes().hex(),
     "shares": shares.tobytes().hex(),
-    "ll_parallel": ll_parallel.tobytes().hex(),
     "pooled_ll": pooled_ll.tobytes().hex(),
 }))
 """
@@ -131,20 +121,12 @@ class NumbaDiskCacheTest(unittest.TestCase):
     def test_every_numba_kernel_uses_the_disk_cache(self):
         if os.environ.get("GRITIC_NUMBA_CACHE") == "0":
             self.skipTest("GRITIC_NUMBA_CACHE=0 disables disk caching in this environment")
-        modules = (sampletools, route_smc_numba)
-        total = 0
-        for module in modules:
-            kernels = [
-                value for value in vars(module).values()
-                if isinstance(value, CPUDispatcher)
-            ]
-            self.assertGreater(len(kernels), 0, msg=module.__name__)
-            total += len(kernels)
-            for kernel in kernels:
-                with self.subTest(module=module.__name__, kernel=kernel.py_func.__name__):
-                    self.assertNotIsInstance(kernel._cache, NullCache)
-                    self.assertTrue(kernel._cache._enabled)
-        self.assertEqual(total, 28)
+        kernels = [k for k in vars(route_smc_numba).values() if isinstance(k, CPUDispatcher)]
+        self.assertTrue(kernels)
+        for kernel in kernels:
+            with self.subTest(kernel=kernel.py_func.__name__):
+                self.assertNotIsInstance(kernel._cache, NullCache)
+                self.assertTrue(kernel._cache._enabled)
 
     def test_every_route_smc_numba_kernel_releases_gil(self):
         kernels = [
@@ -208,11 +190,9 @@ class NumbaDiskCacheTest(unittest.TestCase):
             self.assertEqual(cold_payload["warnings"], [])
             self.assertGreater(cold_payload["misses"], 0)
             for name, count in cold_payload["signature_counts"].items():
-                self.assertLessEqual(count, 1, msg=f"{name} compiled {count} overloads")
-            self.assertEqual(
-                sum(1 for count in cold_payload["signature_counts"].values() if count == 1),
-                26,
-            )
+                kernel = getattr(route_smc_numba, name)
+                expected = 0 if kernel.targetoptions.get("inline") == "always" else 1
+                self.assertEqual(count, expected, msg=f"{name} compiled {count} overloads")
             self.assertGreater(len(_cache_files(cache_dir)), 0)
             self.assertEqual(_cache_files(home_dir), [])
 
@@ -225,9 +205,9 @@ class NumbaDiskCacheTest(unittest.TestCase):
             )
             warm_payload = json.loads(warm.stdout)
             self.assertEqual(warm_payload["warnings"], [])
-            self.assertEqual(warm_payload["hits"], 8)
+            self.assertEqual(warm_payload["hits"], 7)
             self.assertEqual(warm_payload["misses"], 0)
-            for field in ("logz", "gains", "shares", "ll_parallel", "pooled_ll"):
+            for field in ("logz", "gains", "shares", "pooled_ll"):
                 self.assertEqual(warm_payload[field], cold_payload[field], msg=field)
             self.assertEqual(_cache_files(home_dir), [])
 
@@ -255,7 +235,7 @@ class NumbaDiskCacheTest(unittest.TestCase):
 
             for payload in results:
                 self.assertEqual(payload["warnings"], [])
-                for field in ("logz", "gains", "shares", "ll_parallel", "pooled_ll"):
+                for field in ("logz", "gains", "shares", "pooled_ll"):
                     self.assertEqual(payload[field], results[0][field], msg=field)
 
     def test_read_only_package_and_user_cache_disables_disk_cache_with_warning(self):
@@ -296,9 +276,9 @@ class NumbaDiskCacheTest(unittest.TestCase):
                             "import json, warnings\n"
                             "warnings.simplefilter('always')\n"
                             "with warnings.catch_warnings(record=True) as caught:\n"
-                            "    import gritic.sampletools as st\n"
+                            "    import gritic.route_smc_numba as smc\n"
                             "print(json.dumps({"
-                            "'disk_cache': st.DISK_CACHE, "
+                            "'disk_cache': smc.DISK_CACHE, "
                             "'warnings': [{'cat': w.category.__name__, 'msg': str(w.message)} for w in caught]"
                             "}))\n"
                         ),

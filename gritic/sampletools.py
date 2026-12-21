@@ -1,13 +1,10 @@
 import math
-import os
 
 import numpy as np
 import pandas as pd
-from scipy.stats import binom, poisson
+from scipy.stats import binom
+from scipy.special import logsumexp
 
-from numba import njit,prange
-
-import gritic.multiplicityoptimiser as multiplicityoptimiser
 import gritic.dataloader as dataloader
 from gritic import validation
 from gritic.dataloader import (
@@ -18,40 +15,6 @@ from gritic.dataloader import (
     DEFAULT_MIN_MUTATION_COUNT,
     DEFAULT_MIN_NRPCC,
 )
-
-
-DEFAULT_COVERAGE_VAF_QUANTILE = 0.9
-DEFAULT_MIN_SUBCLONE_CCF = 0.01
-DEFAULT_MAX_SUBCLONE_CCF = 0.9
-DEFAULT_MIN_SUBCLONE_FRACTION = 0.1
-import warnings
-
-
-def _resolve_disk_cache():
-    """Return whether Numba disk caching can write to a cache locator."""
-    if os.environ.get('GRITIC_NUMBA_CACHE') == '0':
-        return False
-    from numba.core.caching import FunctionCache
-
-    def _probe():
-        return None
-
-    try:
-        FunctionCache(_probe)
-    except RuntimeError as exc:
-        if 'no locator available' not in str(exc):
-            raise
-        warnings.warn(
-            'Numba disk cache disabled because neither the package directory '
-            "nor Numba's user cache directory is writable.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return False
-    return True
-
-
-DISK_CACHE = _resolve_disk_cache()
 from gritic.route_smc_numba import MULT_NEGATIVE_TOLERANCE
 
 PHASE_GROUP_ORDER = {
@@ -59,58 +22,6 @@ PHASE_GROUP_ORDER = {
     'major': 1,
     'minor': 2,
 }
-
-
-def frequency_weighted_quantile(values, frequencies, quantile):
-    """Return NumPy's linear quantile of an integer-frequency sample.
-
-    This is equivalent to ``np.quantile(np.repeat(values, frequencies), q)``
-    without materializing the expanded sample.  GRITIC uses it for the
-    high-VAF coverage estimate, where count groups carry the number of SNVs
-    represented by each distinct read-count pair.
-    """
-    values = np.asarray(values, dtype=np.float64)
-    frequencies = np.asarray(frequencies, dtype=np.int64)
-    quantile = validation.validate_proportion(quantile, 'quantile')
-    if values.ndim != 1 or frequencies.ndim != 1:
-        raise ValueError('values and frequencies must be one-dimensional')
-    if values.size == 0 or values.size != frequencies.size:
-        raise ValueError(
-            'values and frequencies must have the same non-zero length'
-        )
-    if np.any(frequencies <= 0):
-        raise ValueError('frequencies must contain positive integers')
-
-    order = np.argsort(values, kind='stable')
-    ordered_values = values[order]
-    cumulative_frequencies = np.cumsum(
-        frequencies[order],
-        dtype=np.int64,
-    )
-    expanded_size = int(cumulative_frequencies[-1])
-    position = (expanded_size - 1) * quantile
-    lower_position = int(np.floor(position))
-    upper_position = int(np.ceil(position))
-    interpolation_weight = position - lower_position
-    lower_index = np.searchsorted(
-        cumulative_frequencies,
-        lower_position,
-        side='right',
-    )
-    upper_index = np.searchsorted(
-        cumulative_frequencies,
-        upper_position,
-        side='right',
-    )
-    lower_value = ordered_values[lower_index]
-    upper_value = ordered_values[upper_index]
-
-    # Match NumPy's scalar linear interpolation, including its numerically
-    # stable upper-end expression for weights at or above one half.
-    difference = upper_value - lower_value
-    if interpolation_weight >= 0.5:
-        return upper_value - difference * (1.0 - interpolation_weight)
-    return lower_value + difference * interpolation_weight
 
 
 def get_normal_total_copy_number(chromosome, sex):
@@ -310,6 +221,7 @@ def build_count_group_likelihood_table(
     segment_context_table,
     purity,
     subclone_table,
+    min_alt,
 ):
     """Calculate each observed ``(context, count-group)`` likelihood once."""
     observed_pairs = (
@@ -354,6 +266,7 @@ def build_count_group_likelihood_table(
     )
     count_lookup = count_group_table.set_index('Count_Group_ID')
 
+    detection = {}
     for context in likelihood_context_table.itertuples(index=False):
         context_mask = observed_pairs['Likelihood_Context_ID'].eq(
             context.Likelihood_Context_ID
@@ -389,6 +302,10 @@ def build_count_group_likelihood_table(
                 subclone_table['Subclone_CCF'].to_numpy(dtype=np.float64),
             ))
         state_vafs = np.minimum(1, mult_one_vaf * state_multiplicities)
+        depths = np.unique(ref_counts + alt_counts)
+        detection[context.Likelihood_Context_ID] = (
+            state_vafs, depths, log_binomial_tails(depths, state_vafs, min_alt),
+        )
         context_log_probabilities = _normalised_count_log_likelihoods(
             ref_counts,
             alt_counts,
@@ -412,7 +329,7 @@ def build_count_group_likelihood_table(
     return pd.concat(
         [observed_pairs, log_probability_table],
         axis=1,
-    )
+    ), detection
 
 
 def get_major_cn_mode_from_cn_table(cn_table, *, _validated=False):
@@ -444,29 +361,29 @@ def get_major_cn_mode(sample):
         )
     return get_major_cn_mode_from_cn_table(cn_table, _validated=True)
 
-@njit(parallel=True, cache=DISK_CACHE)
-def log_likelihood_numba_parallel(mult_array, mult_states, group_weights):
-    log_likelihood_store = np.zeros(mult_states.shape[0])
-    for i in prange(mult_states.shape[0]):
-        log_likelihood = 0.0
-        for group_index in range(mult_array.shape[0]):
-            mutation_likelihood = 0.0
-            for multiplicity_index in range(mult_array.shape[1]):
-                state_probability = mult_states[i, multiplicity_index]
-                if state_probability < 0.0:
-                    state_probability = 0.0
-                elif state_probability > 1.0:
-                    state_probability = 1.0
-                mutation_likelihood += (
-                    state_probability
-                    * mult_array[group_index, multiplicity_index]
-                )
-            log_likelihood += (
-                group_weights[group_index]
-                * np.log(mutation_likelihood + 2.2e-300)
-            )
-        log_likelihood_store[i] = log_likelihood
-    return log_likelihood_store
+def log_binomial_tails(depths, state_vafs, min_alt):
+    """Log P(ALT >= min_alt | depth, state), retaining tiny positive tails."""
+    n = np.asarray(depths, dtype=np.int64)
+    p = np.asarray(state_vafs, dtype=float)
+    if min_alt == 0:
+        return np.zeros((n.size, p.size))
+    tails = binom.sf(min_alt - 1, n[:, None], p)
+    with np.errstate(divide='ignore'):
+        result = np.log(tails)
+    # When sf underflows, the right tail is decreasing. Sum it relative
+    # to the first term without allocating an array proportional to depth.
+    tiny = (tails < np.finfo(float).tiny) & (p > 0) & (n[:, None] >= min_alt)
+    for row, col in zip(*np.nonzero(tiny)):
+        depth, vaf = int(n[row]), float(p[col])
+        total = term = 1.0
+        for a in range(min_alt, depth):
+            term *= (depth - a) * vaf / ((a + 1) * (1 - vaf))
+            if total + term == total:
+                break
+            total += term
+        result[row, col] = binom.logpmf(min_alt, depth, vaf) + math.log(total)
+    return result
+
 
 def nonnegative_multiplicity_mass(values, *, out=None):
     """Remove roundoff at zero before normalizing mutation opportunities."""
@@ -475,231 +392,95 @@ def nonnegative_multiplicity_mass(values, *, out=None):
     return np.maximum(values, 0.0, out=out)
 
 
-def evaluate_likelihood_array_numba(
-    full_states,
-    non_phased_array,
-    reads_correction_array,
-    group_weights,
-    tolerance=1e-8,
-):
-    full_states = nonnegative_multiplicity_mass(np.asarray(full_states, dtype=float))
-    full_states = np.multiply(full_states, reads_correction_array, dtype=float)
-    detectable = full_states.sum(axis=1, keepdims=True)
-    # At a WGD endpoint, every occupied state can have zero detection
-    # probability. Such a state cannot produce the observed called mutations.
-    np.divide(full_states, detectable, out=full_states, where=detectable > 0)
+class PhaseData:
+    """Observation rows and depth rows for the same SNVs and admissible states."""
 
-    if not np.allclose(non_phased_array.sum(axis=1), 1., rtol=0., atol=tolerance):
-        raise ValueError('Every grouped read likelihood must sum to one')
-    likelihood_array = log_likelihood_numba_parallel(
-        np.ascontiguousarray(non_phased_array, dtype=np.float64),
-        np.ascontiguousarray(full_states, dtype=np.float64),
-        np.ascontiguousarray(group_weights, dtype=np.int64),
-    )
-    likelihood_array[detectable[:, 0] <= 0] = -np.inf
+    def __init__(self, log_probabilities, weights, log_tails, depth_weights):
+        self.log_probabilities = np.ascontiguousarray(log_probabilities, dtype=float)
+        self.log_tails = np.ascontiguousarray(log_tails, dtype=float)
+        for counts in (weights, depth_weights):
+            if not np.issubdtype(np.asarray(counts).dtype, np.integer):
+                raise ValueError('Read and depth frequencies must be integers')
+        self.weights = np.ascontiguousarray(weights, dtype=np.int64)
+        self.depth_weights = np.ascontiguousarray(depth_weights, dtype=np.int64)
+        for rows, counts in ((self.log_probabilities, self.weights),
+                             (self.log_tails, self.depth_weights)):
+            if (rows.ndim != 2 or rows.shape[1] != self.log_probabilities.shape[1]
+                    or counts.shape != (len(rows),) or not len(rows) or np.any(counts <= 0)):
+                raise ValueError('Expected matching grouped likelihoods and positive counts')
+            if np.isnan(rows).any() or np.any(rows > 0):
+                raise ValueError('Log probabilities must be nonpositive and defined')
+        if self.weights.sum() != self.depth_weights.sum():
+            raise ValueError('Read and depth frequencies must cover the same SNVs')
+        with np.errstate(under='ignore'):
+            self.probabilities = np.exp(self.log_probabilities)
+            self.tails = np.exp(self.log_tails)
+        if not np.allclose(self.probabilities.sum(axis=1), 1., rtol=0, atol=1e-8):
+            raise ValueError('Every grouped read likelihood must sum to one')
 
-    return likelihood_array
+    def log_likelihood(self, states):
+        """Independent log-space score for fixed routes and reference calculations."""
+        with np.errstate(divide='ignore'):
+            log_w = np.log(nonnegative_multiplicity_mass(states))
+        result = np.full(len(states), -np.inf)
+        # Bound temporary storage even when verifying many particles at once.
+        size = max(1, 1_000_000 // self.log_probabilities.size)
+        for start in range(0, len(states), size):
+            sl = slice(start, start + size)
+            w = log_w[sl, None, :]
+            top = logsumexp(w + self.log_probabilities, axis=2) @ self.weights
+            bottom = logsumexp(w + self.log_tails, axis=2) @ self.depth_weights
+            np.subtract(top, bottom, out=result[sl], where=np.isfinite(bottom))
+        return result
+
 
 class MultProbabilityStore:
-    def __init__(
-        self,
-        mult_array_store,
-        reads_correction_store,
-        weight_store,
-        major_cn,
-        minor_cn,
-        n_subclones,
-        *,
-        segment_id=None,
-    ):
-        def probability_array(name):
-            value = mult_array_store[name]
-            if value is None:
-                return None
-            return np.ascontiguousarray(value, dtype=np.float64)
-
-        def integer_weights(name):
-            value = weight_store[name]
-            if value is None:
-                return None
-            return np.ascontiguousarray(value, dtype=np.int64)
-
-        def correction_array(name):
-            value = reads_correction_store[name]
-            if value is None:
-                return None
-            return np.ascontiguousarray(value, dtype=np.float64)
-
-        self.non_phased_array = probability_array('Non_Phased')
-        self.major_array = probability_array('Major')
-        self.minor_array = probability_array('Minor')
-        self.combined_array = probability_array('All')
-
-        self.non_phased_weights = integer_weights('Non_Phased')
-        self.major_weights = integer_weights('Major')
-        self.minor_weights = integer_weights('Minor')
-        self.combined_weights = integer_weights('All')
-
-        
-        self.reads_correction_non_phased_array = correction_array(
-            'Non_Phased'
-        )
-        self.reads_correction_major_array = correction_array('Major')
-        self.reads_correction_minor_array = correction_array('Minor')
-        self.reads_correction_combined_array = correction_array('All')
-
-        self.use_non_phased = self.non_phased_array is not None and self.non_phased_array.shape[0]>0
-        self.use_major = self.major_array is not None and self.major_array.shape[0]>0
-        self.use_minor = self.minor_array is not None and self.minor_array.shape[0]>0
-
-       
-
-        if self.use_non_phased:
-
-            assert self.non_phased_array.shape[1] == self.reads_correction_non_phased_array.size
-            assert self.non_phased_array.shape[0] == self.non_phased_weights.size
-            assert np.all(self.non_phased_weights > 0)
-        if self.use_major:
-
-            assert self.major_array.shape[1] == self.reads_correction_major_array.size
-            assert self.major_array.shape[0] == self.major_weights.size
-            assert np.all(self.major_weights > 0)
-        if self.use_minor:
-
-            assert self.minor_array.shape[1] == self.reads_correction_minor_array.size
-            assert self.minor_array.shape[0] == self.minor_weights.size
-            assert np.all(self.minor_weights > 0)
-
-        if sum([self.use_non_phased,self.use_major,self.use_minor]) == 0:
-            raise ValueError('No arrays provided')
-
-        assert self.combined_array.shape[0] == self.combined_weights.size
-        assert np.all(self.combined_weights > 0)
-        self.n_mutations = int(np.sum(self.combined_weights))
-        
-        self.major_cn = major_cn
-        self.minor_cn = minor_cn
+    def __init__(self, non_phased, major, minor, combined, major_cn, minor_cn, n_subclones,
+                 *, segment_id=None):
+        self.non_phased, self.major, self.minor = non_phased, major, minor
+        if combined is None:
+            raise ValueError('No combined observations')
+        self.combined = combined
+        self.use_non_phased = non_phased is not None
+        self.use_major = major is not None
+        self.use_minor = minor is not None
+        self.major_cn, self.minor_cn = major_cn, minor_cn
         self.n_subclones = n_subclones
         self.segment_id = segment_id
+        if combined.log_probabilities.shape[1] != major_cn + n_subclones:
+            raise ValueError('Combined likelihood columns disagree with copy number and peak count')
+        self.n_mutations = int(combined.weights.sum())
         self._expected_state_columns = 2 * major_cn + minor_cn + n_subclones
-        subclonal_indices = np.arange(
-            2 * major_cn + minor_cn,
-            self._expected_state_columns,
-            dtype=np.intp,
-        )
-        self._non_phased_indices = np.concatenate((
-            np.arange(0, major_cn, dtype=np.intp),
-            subclonal_indices,
-        ))
-        self._major_indices = np.concatenate((
-            np.arange(major_cn, 2 * major_cn, dtype=np.intp),
-            subclonal_indices,
-        ))
-        self._minor_indices = np.concatenate((
-            np.arange(2 * major_cn, 2 * major_cn + minor_cn, dtype=np.intp),
-            subclonal_indices,
-        ))
-    
-    def __str__(self):
-        return str(np.average(
-            self.combined_array,
-            axis=0,
-            weights=self.combined_weights,
-        ))
-    
-    def get_subclonal_correction_array(self,subclone_table):
-        weights = []
-        arrays = []
-        if self.use_non_phased:
-            non_phased_array = np.concatenate([[self.reads_correction_non_phased_array[0]],self.reads_correction_non_phased_array[-(len(subclone_table.index)):]])
-            arrays.append(non_phased_array)
-            weights.append(np.sum(self.non_phased_weights))
-        if self.use_major:
-            major_array = np.concatenate([[self.reads_correction_major_array[0]],self.reads_correction_major_array[-(len(subclone_table.index)):]])
-            arrays.append(major_array)
-            weights.append(np.sum(self.major_weights))
-        if self.use_minor:
-            minor_array = np.concatenate([[self.reads_correction_minor_array[0]],self.reads_correction_minor_array[-(len(subclone_table.index)):]])
-            arrays.append(minor_array)
-            weights.append(np.sum(self.minor_weights))
-        arrays = np.stack(arrays)
-        weights = np.array(weights)
-        weights = weights/np.sum(weights)
-        return np.average(arrays,axis=0,weights=weights)
+        # The final subclone columns are shared by all three phasing blocks.
+        self.blocks = []
+        offset = 0
+        for phase, width in ((non_phased, major_cn), (major, major_cn), (minor, minor_cn)):
+            if phase is not None:
+                if phase.log_probabilities.shape[1] != width + n_subclones:
+                    raise ValueError('Likelihood columns disagree with copy number and peak count')
+                indices = np.r_[offset:offset+width, 2*major_cn+minor_cn:self._expected_state_columns]
+                self.blocks.append((phase, indices))
+            offset += width
+        if sum(int(phase.weights.sum()) for phase, _ in self.blocks) != self.n_mutations:
+            raise ValueError('Phase groups must cover the combined observations exactly once')
 
-    def array_likelihood(self, mult_state, array, group_weights):
-        likelihood = np.multiply(mult_state, array)
-        
-        likelihood = np.sum(likelihood, axis=1)
-        likelihood = np.sum(
-            group_weights * np.log(likelihood + 2.2e-300)
-        )
-        return likelihood
-    def evaluate_likelihood(self,mult_state):
-        mult_state = np.clip(mult_state,0.0,1.0)
-        mult_state = mult_state/np.sum(mult_state)
-        
-        log_likelihood = self.array_likelihood(
-            mult_state,
-            self.combined_array,
-            self.combined_weights,
-        )
-
-        return log_likelihood
-    
     def has_detectable_states(self, possible_clonal_states):
-        """Can each observed phasing group detect any of the possible multiplicities?"""
-        m = self.major_cn
-        blocks = (possible_clonal_states[:m], possible_clonal_states[m:2*m],
-                  possible_clonal_states[2*m:])
-        for name, block in zip(('non_phased', 'major', 'minor'), blocks):
-            if getattr(self, f'use_{name}'):
-                correction = getattr(self, f'reads_correction_{name}_array')
-                if not np.isfinite(correction).all() or np.any(correction < 0):
-                    raise ValueError('Detection corrections must be finite and nonnegative')
-                # Every modeled subclone has positive share inside the Dirichlet simplex.
-                if not (np.any(block & (correction[:len(block)] > 0))
-                        or np.any(correction[len(block):] > 0)):
+        """Every read and depth must be supported on this same prior slice."""
+        possible = np.r_[possible_clonal_states, np.ones(self.n_subclones, dtype=bool)]
+        for phase, indices in self.blocks:
+            for matrix in (phase.log_probabilities, phase.log_tails):
+                if not np.isfinite(matrix[:, possible[indices]]).any(axis=1).all():
                     return False
         return True
 
-    def evaluate_likelihood_array(self,full_states):
-        assert full_states.shape[1] == self._expected_state_columns
-
-        ll = np.zeros(full_states.shape[0])
-        
-        if self.use_non_phased:
-            full_states_non_phased = full_states[:, self._non_phased_indices]
-            ll_non_phased = evaluate_likelihood_array_numba(
-                full_states_non_phased,
-                self.non_phased_array,
-                self.reads_correction_non_phased_array,
-                self.non_phased_weights,
-            )
-            
-            ll += ll_non_phased
-        if self.use_major:
-            full_states_major = full_states[:, self._major_indices]
-            ll_major = evaluate_likelihood_array_numba(
-                full_states_major,
-                self.major_array,
-                self.reads_correction_major_array,
-                self.major_weights,
-            )
-           
-            ll += ll_major
-        if self.use_minor:
-            full_states_minor = full_states[:, self._minor_indices]
-            
-            ll_minor = evaluate_likelihood_array_numba(
-                full_states_minor,
-                self.minor_array,
-                self.reads_correction_minor_array,
-                self.minor_weights,
-            )
-            ll += ll_minor
+    def evaluate_likelihood_array(self, full_states):
+        if full_states.shape[1] != self._expected_state_columns:
+            raise ValueError('Invalid multiplicity state width')
+        ll = np.zeros(len(full_states))
+        for phase, indices in self.blocks:
+            ll += phase.log_likelihood(full_states[:, indices])
         return ll
-    
+
 
 class Sample:
 
@@ -712,21 +493,15 @@ class Sample:
         purity,
         sex=None,
         merge_cn=True,
-        apply_reads_correction=True,
         drop_unmatched_snvs=False,
         drop_unmatched_chromosomes=False,
         min_mutation_alt_count=DEFAULT_MIN_MUTATION_ALT_COUNT,
         min_mutation_coverage=DEFAULT_MIN_MUTATION_COVERAGE,
-        coverage_vaf_quantile=DEFAULT_COVERAGE_VAF_QUANTILE,
-        min_subclone_ccf=DEFAULT_MIN_SUBCLONE_CCF,
-        max_subclone_ccf=DEFAULT_MAX_SUBCLONE_CCF,
-        min_subclone_fraction=DEFAULT_MIN_SUBCLONE_FRACTION,
         autosome_count=DEFAULT_AUTOSOME_COUNT,
         *,
         max_merge_gap=DEFAULT_MAX_MERGE_GAP,
         min_mutation_count=DEFAULT_MIN_MUTATION_COUNT,
         min_nrpcc=DEFAULT_MIN_NRPCC,
-        clip_subclone_ccf=False,
         drop_unrecognized_phasing=False,
     ):
 
@@ -743,7 +518,6 @@ class Sample:
         self.max_merge_gap = validation.validate_integer(
             max_merge_gap, 'max_merge_gap', allow_none=True,
         )
-        self.apply_reads_correction = apply_reads_correction
         self.drop_unmatched_snvs = drop_unmatched_snvs
         self.drop_unmatched_chromosomes = drop_unmatched_chromosomes
         self.drop_unrecognized_phasing = drop_unrecognized_phasing
@@ -763,28 +537,6 @@ class Sample:
             min_nrpcc,
             'min_nrpcc',
         )
-        self.coverage_vaf_quantile = validation.validate_proportion(
-            coverage_vaf_quantile, 'coverage_vaf_quantile',
-        )
-        self.min_subclone_ccf = validation.validate_proportion(
-            min_subclone_ccf, 'min_subclone_ccf', allow_zero=False,
-        )
-        self.max_subclone_ccf = validation.validate_proportion(
-            max_subclone_ccf,
-            'max_subclone_ccf',
-        )
-        if self.min_subclone_ccf > self.max_subclone_ccf:
-            raise ValueError(
-                'min_subclone_ccf must be less than or equal to '
-                'max_subclone_ccf'
-            )
-        self.min_subclone_fraction = validation.validate_proportion(
-            min_subclone_fraction,
-            'min_subclone_fraction',
-        )
-        self.clip_subclone_ccf = validation.validate_boolean(
-            clip_subclone_ccf, 'clip_subclone_ccf',
-        )
         prepared = dataloader.prepare_sample_inputs(
             cn_table,
             mutation_table,
@@ -801,6 +553,7 @@ class Sample:
             purity=self.purity,
             min_nrpcc=self.min_nrpcc,
         )
+        self.rate_sources = prepared.rate_sources
         self.sex = prepared.sex
         self.chromosome_order = [
             *self.autosomes,
@@ -827,7 +580,7 @@ class Sample:
             self.mutation_table,
             self.sex,
         )
-        self.count_group_likelihood_table = (
+        self.count_group_likelihood_table, self._detection = (
             build_count_group_likelihood_table(
                 self.count_group_table,
                 self.phase_group_table,
@@ -836,42 +589,23 @@ class Sample:
                 self.segment_context_table,
                 self.purity,
                 self.subclone_table,
+                self.min_mutation_alt_count,
             )
         )
         self.segments = self.get_segments(_validated=True)
 
-    def format_subclone_table(self,subclone_table):
+    @staticmethod
+    def format_subclone_table(subclone_table):
         if subclone_table is None:
             return None
-        
-        subclone_table = dataloader.validate_subclone_values(
-            subclone_table,
-            clip_subclone_ccf=self.clip_subclone_ccf,
-        )
-        subclone_table = dataloader.get_valid_subclones(
-            subclone_table,
-            min_ccf=self.min_subclone_ccf,
-            max_ccf=self.max_subclone_ccf,
-            min_fraction=self.min_subclone_fraction,
-        )
-        if subclone_table.empty:
-            return None
 
-        
-        subclone_table = dataloader.filter_excess_subclones(subclone_table)
-        n_snvs = np.round(
-            len(self.mutation_table.index)
-            * subclone_table['Subclone_Fraction']
-        ).astype(int)
-        subclone_table['N_SNVs'] = n_snvs
-        return subclone_table.loc[
-            :,
-            dataloader.SUBCLONE_OUTPUT_COLUMNS,
-        ].copy()
-    
+        table = dataloader.validate_subclone_values(subclone_table)
+        return None if table.empty else table
+
     def get_segments(self,min_mutations=0, *, _validated=False):
         segments = []
         sample_group_tables = {
+            'detection': self._detection,
             'count_group_table': self.count_group_table,
             'phase_group_table': self.phase_group_table,
             'segment_group_table': self.segment_group_table,
@@ -888,9 +622,8 @@ class Sample:
                     self.subclone_table,
                     self.purity,
                     self.sex,
-                    apply_reads_correction=self.apply_reads_correction,
                     min_mutation_alt_count=self.min_mutation_alt_count,
-                    coverage_vaf_quantile=self.coverage_vaf_quantile,
+                    min_mutation_coverage=self.min_mutation_coverage,
                     _validated=_validated,
                     _sample_group_tables=sample_group_tables,
                 )
@@ -929,18 +662,6 @@ class Sample:
         return table.sort_values(by=['Chromosome','Segment_Start']).reset_index(drop=True)
 
 
-def get_sample_clone_fractions(subclone_table):
-    if subclone_table is None:
-        return np.array([1.0])
-    fractions = np.asarray(subclone_table['Subclone_Fraction'], dtype=float)
-    clonal = 1.0 - math.fsum(fractions)
-    # Near one, the input sum, rescaling, merged share and final sum each
-    # contribute at most half an ulp. Leave positive residuals untouched.
-    if -2 * math.ulp(1.0) <= clonal < 0:
-        clonal = 0.0
-    return np.concatenate(([clonal], fractions))
-
-
 class Segment:
     
     def __init__(
@@ -949,9 +670,8 @@ class Segment:
         subclone_table,
         purity,
         sex,
-        apply_reads_correction=True,
         min_mutation_alt_count=DEFAULT_MIN_MUTATION_ALT_COUNT,
-        coverage_vaf_quantile=DEFAULT_COVERAGE_VAF_QUANTILE,
+        min_mutation_coverage=DEFAULT_MIN_MUTATION_COVERAGE,
         *,
         _validated=False,
         _sample_group_tables=None,
@@ -981,39 +701,32 @@ class Segment:
             min_mutation_alt_count,
             'min_mutation_alt_count',
         )
-        self.coverage_vaf_quantile = validation.validate_proportion(
-            coverage_vaf_quantile, 'coverage_vaf_quantile',
+        self.min_mutation_coverage = validation.validate_integer(
+            min_mutation_coverage, 'min_mutation_coverage',
         )
-        self.sample_clone_fractions = self.get_sample_clone_fractions()
+        alt = self.mutation_table['Tumor_Alt_Count']
+        depth = alt + self.mutation_table['Tumor_Ref_Count']
+        if (alt < self.min_mutation_alt_count).any() or (depth < self.min_mutation_coverage).any():
+            raise ValueError('Segment contains reads below the ALT or depth threshold')
         self.n_subclones = self.get_n_subclones()
-        self.apply_reads_correction = apply_reads_correction
         self.purity = validation.validate_proportion(
             purity, 'purity', allow_zero=False,
         )
 
         self.segment_id = validation.validate_segment_id(self.get_unique_attribute_from_table('Segment_ID'))
 
-        
-        
         self.major_cn = self.get_unique_attribute_from_table('Major_CN')
         self.minor_cn = self.get_unique_attribute_from_table('Minor_CN')
         self.total_cn = self.major_cn + self.minor_cn
 
-        self.all_possible_clonal_multiplicities = np.arange(self.major_cn)+1
-        self.all_possible_subclonal_multiplicities = self.get_all_possible_subclonal_multiplicities()
-        
         self.chromosome = self.get_unique_attribute_from_table('Chromosome')
         self.start = self.get_unique_attribute_from_table('Segment_Start')
         self.end = self.get_unique_attribute_from_table('Segment_End')
         self.width = int(self.end) - int(self.start)
 
         self.assign_mutation_groups(_sample_group_tables)
-        self.assign_multiplicity_probabilities()
-        
         self.multiplicity_probabilities = self.get_multiplicity_probabilities()
 
-        
-    
     def __str__(self):
         if self.n_mutations ==1:
             mutation_text = 'Mutation'
@@ -1021,18 +734,10 @@ class Segment:
             mutation_text ='Mutations'
         return f"{self.segment_id}- {self.major_cn}+{self.minor_cn} - {self.n_mutations} {mutation_text}"
     
-    def get_all_possible_subclonal_multiplicities(self):
-        if self.n_subclones ==0:
-            return np.zeros(0)
-        return self.subclone_table['Subclone_CCF'].to_numpy()
-    
     def get_n_subclones(self):
         if self.subclone_table is None:
             return 0
         return len(self.subclone_table.index)
-    
-    def get_sample_clone_fractions(self):
-        return get_sample_clone_fractions(self.subclone_table)
     
     def get_unique_attribute_from_table(self,attribute):
         if len(self.mutation_table[attribute].unique()) >1:
@@ -1040,31 +745,6 @@ class Segment:
         return self.mutation_table[attribute].iloc[0]
 
     
-    def get_multiplicity_names(self):
-        sample_peak_names = [f'Mult_{mult}' for mult in self.all_possible_clonal_multiplicities]
-        for i in range(self.n_subclones):
-            sample_peak_names.append(f"Subclone_{i}")
-        return sample_peak_names
-    
-    def get_mutation_rate(self, *, rng=None):
-        mult_proportions = multiplicityoptimiser.unconstrained_mult_optimisation(
-            self.multiplicity_probabilities, self.n_subclones, rng=rng,
-        )
-        if mult_proportions is None:
-            return np.nan
-        multiplicities = np.concatenate([np.arange(1, self.major_cn + 1), np.ones(self.n_subclones)])
-        occupied = mult_proportions > 0
-        detection = self.multiplicity_probabilities.reads_correction_combined_array[occupied]
-        if np.any(detection == 0):
-            return np.inf
-
-        # An inverse detection probability can overflow even when the per-base rate is finite.
-        log_terms = np.log(mult_proportions[occupied]) + np.log(multiplicities[occupied]) - np.log(detection)
-        log_observed_rate = np.log(self.n_mutations / self.width)
-        with np.errstate(under='ignore'):
-            log_correction = np.logaddexp.reduce(log_terms)
-        return np.exp(log_observed_rate + log_correction)
-
     def assign_mutation_groups(self, sample_group_tables=None):
         """Attach this segment to the sample-wide grouping dictionaries."""
         represented_sex_chromosomes = (
@@ -1090,7 +770,7 @@ class Segment:
                 self.mutation_table,
                 self.sex,
             )
-            count_group_likelihood_table = (
+            count_group_likelihood_table, detection = (
                 build_count_group_likelihood_table(
                     count_group_dictionary,
                     phase_group_dictionary,
@@ -1099,9 +779,11 @@ class Segment:
                     segment_context_table,
                     self.purity,
                     self.subclone_table,
+                    self.min_mutation_alt_count,
                 )
             )
         else:
+            detection = sample_group_tables['detection']
             required_tables = {
                 'count_group_table',
                 'phase_group_table',
@@ -1154,6 +836,7 @@ class Segment:
             raise ValueError(
                 f'Likelihood context {self.likelihood_context_id} is missing'
             )
+        self.state_vafs, self._depths, self._log_tails = detection[self.likelihood_context_id]
         self.normal_total_cn = int(context_row.iloc[0]['Normal_Total_CN'])
         if (
             int(context_row.iloc[0]['Major_CN']) != self.major_cn
@@ -1262,193 +945,55 @@ class Segment:
     def get_phase_group_table(self):
         return self.phase_group_table.copy()
 
-    def assign_multiplicity_probabilities(self):
-        """Calculate segment-specific coverage and detection corrections."""
-        mult_one_vaf = self.purity / (
-            self.total_cn * self.purity
-            + self.normal_total_cn * (1 - self.purity)
-        )
-        combined_all_possible_multiplicities = np.concatenate((
-            self.all_possible_clonal_multiplicities,
-            self.all_possible_subclonal_multiplicities,
-        ))
-        ref_counts = self.count_group_table[
-            'Tumor_Ref_Count'
-        ].to_numpy(dtype=np.int64)
-        alt_counts = self.count_group_table[
-            'Tumor_Alt_Count'
-        ].to_numpy(dtype=np.int64)
-        total_counts = ref_counts + alt_counts
-        group_weights = self.count_group_table[
-            'N_Mutations'
-        ].to_numpy(dtype=np.int64)
-        vaf = alt_counts / total_counts
-        vaf_quantile = frequency_weighted_quantile(
-            vaf,
-            group_weights,
-            self.coverage_vaf_quantile,
-        )
-        high_vaf_groups = vaf > vaf_quantile - 0.01
-        highest_vaf_average_coverage = np.average(
-            total_counts[high_vaf_groups],
-            weights=group_weights[high_vaf_groups],
-        )
-
-        if not self.apply_reads_correction:
-            highest_vaf_average_coverage = np.average(
-                total_counts,
-                weights=group_weights,
-            )
-        self.highest_vaf_average_coverage = highest_vaf_average_coverage
-
-        alt_count_correction_factors = []
-        for multiplicity in combined_all_possible_multiplicities:
-            mult_vaf = np.minimum(1, mult_one_vaf * multiplicity)
-            # If total depth is Poisson and alternate reads are a binomial
-            # thinning of that depth, the alternate-read count is Poisson
-            # with mean coverage * VAF. Evaluate the detection probability
-            # exactly instead of drawing pseudo-depths.
-            alt_count_correction_factor = poisson.sf(
-                self.min_mutation_alt_count - 1,
-                highest_vaf_average_coverage * mult_vaf,
-            )
-            alt_count_correction_factors.append(
-                alt_count_correction_factor
-            )
-        self.alt_count_correction_factors = np.array(
-            alt_count_correction_factors
-        )
-        
-        
-    def get_reads_correction_array(self, allele=None):
-        group_weights = self.get_multiplicity_probability_weights(allele)
-        if group_weights is None:
-            return None
-        if allele == 'minor':
-            clonal_correction = self.alt_count_correction_factors[
-                :self.minor_cn
-            ]
+    def _phase_data(self, phase):
+        if phase == 'all':
+            source = self.count_group_table
+            weights = source['N_Mutations'].to_numpy(dtype=np.int64)
         else:
-            clonal_correction = self.alt_count_correction_factors[
-                :self.major_cn
-            ]
-        if self.n_subclones:
-            subclonal_correction = self.alt_count_correction_factors[
-                -self.n_subclones:
-            ]
-            reads_correction = np.concatenate(
-                (clonal_correction, subclonal_correction)
-            )
-        else:
-            reads_correction = clonal_correction.copy()
-        if not self.apply_reads_correction:
-            reads_correction = np.ones_like(reads_correction)
-        
-        
-        return reads_correction
-    
-    def get_multiplicity_probabilities_array(self, allele=None):
-
-        if allele == 'minor':
-            clonal_multiplicities = np.arange(1, self.minor_cn + 1)
-        else:
-            clonal_multiplicities = np.arange(1, self.major_cn + 1)
-        
-        mult_names = [f"Log_Prob_Mult_{mult}" for mult in clonal_multiplicities]
-        
-        mult_names.extend([
-            f"Log_Prob_Subclone_{subclone}"
-            for subclone in range(self.n_subclones)
-        ])
-
-        if allele == 'all':
-            source_table = self.count_group_table
-        else:
-            phase_label = 'non_phased' if allele is None else allele
-            phase_groups = self.phase_group_table.loc[
-                self.phase_group_table['Phasing'].eq(phase_label)
-            ].sort_values('Phase_Group_ID', kind='mergesort')
-            if phase_groups.empty:
+            groups = self.phase_group_table.loc[self.phase_group_table['Phasing'].eq(phase)]
+            if groups.empty:
                 return None
-            count_probabilities = self.count_group_table.set_index(
-                'Count_Group_ID'
-            )
-            source_table = count_probabilities.loc[
-                phase_groups['Count_Group_ID'].to_numpy(dtype=np.int64)
-            ]
-
-        log_likelihoods = source_table[
-            mult_names
-        ].to_numpy(dtype=np.float64)
-        peaks = np.max(log_likelihoods, axis=1, keepdims=True, initial=-np.inf)
-        unsupported = np.flatnonzero(~np.isfinite(peaks[:, 0]))
+            source = self.count_group_table.set_index('Count_Group_ID').loc[groups['Count_Group_ID']]
+            weights = groups['N_Mutations'].to_numpy(dtype=np.int64)
+        width = self.minor_cn if phase == 'minor' else self.major_cn
+        names = [f'Log_Prob_Mult_{m}' for m in range(1, width + 1)]
+        names.extend(f'Log_Prob_Subclone_{j}' for j in range(self.n_subclones))
+        log_evidence = source[names].to_numpy(dtype=float)
+        constants = logsumexp(log_evidence, axis=1)
+        unsupported = np.flatnonzero(~np.isfinite(constants))
         if unsupported.size:
-            row = source_table.iloc[unsupported[0]]
+            row = source.iloc[unsupported[0]]
             raise ValueError(
-                f'Segment {self.segment_id}, phase {allele or "non_phased"}, '
+                f'Segment {self.segment_id}, phase {phase}, '
                 f'Tumor_Ref_Count={int(row.Tumor_Ref_Count)}, '
                 f'Tumor_Alt_Count={int(row.Tumor_Alt_Count)}: '
                 'observation has zero likelihood in every admissible state'
             )
-        weights = np.exp(log_likelihoods - peaks)
-        return weights / weights.sum(axis=1, keepdims=True)
-
-    def get_multiplicity_probability_weights(self, allele=None):
-        if allele == 'all':
-            return self.count_group_table[
-                'N_Mutations'
-            ].to_numpy(dtype=np.int64)
-        phase_label = 'non_phased' if allele is None else allele
-        weights = self.phase_group_table.loc[
-            self.phase_group_table['Phasing'].eq(phase_label),
-            'N_Mutations',
-        ].to_numpy(dtype=np.int64)
-        if weights.size == 0:
-            return None
-        return weights
-    
+        log_evidence = log_evidence - constants[:, None]
+        totals = source['Tumor_Ref_Count'].to_numpy() + source['Tumor_Alt_Count'].to_numpy()
+        depths, group = np.unique(totals, return_inverse=True)
+        depth_counts = np.zeros(depths.size, dtype=np.int64)
+        np.add.at(depth_counts, group, weights)
+        rows = np.searchsorted(self._depths, depths)
+        columns = np.r_[:width, self.major_cn:self.major_cn + self.n_subclones]
+        return PhaseData(log_evidence, weights, self._log_tails[np.ix_(rows, columns)], depth_counts)
 
     def get_multiplicity_probabilities(self):
-        reads_correction_store = {
-            'Non_Phased': self.get_reads_correction_array(),
-            'Major': self.get_reads_correction_array('major'),
-            'Minor': self.get_reads_correction_array('minor'),
-            'All': self.get_reads_correction_array('all'),
-        }
-
-        mult_array_store = {
-            'Non_Phased': self.get_multiplicity_probabilities_array(),
-            'Major': self.get_multiplicity_probabilities_array('major'),
-            'Minor': self.get_multiplicity_probabilities_array('minor'),
-            'All': self.get_multiplicity_probabilities_array('all'),
-        }
-
-        weight_store = {
-            'Non_Phased': self.get_multiplicity_probability_weights(),
-            'Major': self.get_multiplicity_probability_weights('major'),
-            'Minor': self.get_multiplicity_probability_weights('minor'),
-            'All': self.get_multiplicity_probability_weights('all'),
-        }
-        
+        unphased, major, minor = (self._phase_data(phase) for phase in PHASE_GROUP_ORDER)
+        combined = unphased if major is None and minor is None else self._phase_data('all')
         return MultProbabilityStore(
-            mult_array_store,
-            reads_correction_store,
-            weight_store,
-            self.major_cn,
-            self.minor_cn,
-            self.n_subclones,
+            unphased, major, minor, combined, self.major_cn, self.minor_cn, self.n_subclones,
             segment_id=self.segment_id,
         )
-    
-    def get_info_dict(self, *, rng=None):
-        
-        info_dict = {'Segment_ID':self.segment_id,'Chromosome':self.chromosome,'Segment_Start':self.start,'Segment_End':self.end}
-        info_dict['Major_CN'] = self.major_cn
-        info_dict['Minor_CN'] = self.minor_cn
-        info_dict['Total_CN'] = self.total_cn
-        info_dict['N_Mutations']=self.n_mutations
-        info_dict['Mutation_Rate'] = self.get_mutation_rate(rng=rng)
-        return info_dict
-    
-  
-   
+
+    def get_info_dict(self):
+        return {
+            'Segment_ID': self.segment_id,
+            'Chromosome': self.chromosome,
+            'Segment_Start': self.start,
+            'Segment_End': self.end,
+            'Major_CN': self.major_cn,
+            'Minor_CN': self.minor_cn,
+            'Total_CN': self.total_cn,
+            'N_Mutations': self.n_mutations,
+        }

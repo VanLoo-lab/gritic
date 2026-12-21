@@ -290,8 +290,7 @@ class BalancedMirrorReuseTest(unittest.TestCase):
     def test_phased_mirrors_use_oriented_multiplicities_and_aligned_clone_shares(self):
         classifier, first, second = self.get_classifier_and_mirror_pair()
         classifier.routes = {r.route_id:r for r in (first, second)}
-        classifier.subclone_fraction_prior = 'supplied'
-        table = pd.DataFrame({'Subclone_Fraction': [0.2]})
+        table = pd.DataFrame({'Cluster': ['c'], 'Subclone_CCF': [.5]})
 
         # A balanced 4-copy tree has no multiplicity-3 branch on the major allele;
         # a comb does.

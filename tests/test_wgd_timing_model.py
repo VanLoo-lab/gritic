@@ -46,16 +46,16 @@ class WgdTimingModelTest(unittest.TestCase):
         self.assertFalse(wgd_store.use_major)
         self.assertFalse(wgd_store.use_minor)
         np.testing.assert_allclose(
-            wgd_store.non_phased_array,
-            source_store.combined_array,
+            wgd_store.non_phased.probabilities,
+            source_store.combined.probabilities,
         )
         np.testing.assert_allclose(
-            wgd_store.combined_array,
-            source_store.combined_array,
+            wgd_store.combined.probabilities,
+            source_store.combined.probabilities,
         )
         np.testing.assert_allclose(
-            wgd_store.reads_correction_non_phased_array,
-            source_store.reads_correction_combined_array,
+            wgd_store.non_phased.tails,
+            source_store.combined.tails,
         )
 
         self.assertEqual(source_store.major_cn, 2)
@@ -75,15 +75,10 @@ class WgdTimingModelTest(unittest.TestCase):
 
         likelihood = wgd_store.evaluate_likelihood_array(full_states)
 
-        corrected_state = (
-            full_states[:, :2]
-            * wgd_store.reads_correction_non_phased_array
-        )
-        corrected_state /= corrected_state.sum(axis=1, keepdims=True)
-        per_mutation_likelihood = (
-            wgd_store.non_phased_array @ corrected_state[0]
-        )
-        expected = np.log(per_mutation_likelihood + 2.2e-300).sum()
+        phase = wgd_store.non_phased
+        w = full_states[0, :2]
+        expected = (np.log(phase.probabilities @ w) @ phase.weights
+                    - np.log(phase.tails @ w) @ phase.depth_weights)
         np.testing.assert_allclose(likelihood, [expected])
         self.assertTrue(np.isfinite(likelihood).all())
 
@@ -94,10 +89,10 @@ class WgdTimingModelTest(unittest.TestCase):
         )
         _, wgd_store = gritictimer._get_wgd_timing_model(segment)
 
-        self.assertTrue(wgd_store.non_phased_array.flags.c_contiguous)
-        self.assertTrue(wgd_store.combined_array.flags.c_contiguous)
+        self.assertTrue(wgd_store.non_phased.probabilities.flags.c_contiguous)
+        self.assertTrue(wgd_store.combined.probabilities.flags.c_contiguous)
         self.assertTrue(
-            wgd_store.reads_correction_non_phased_array.flags.c_contiguous
+            wgd_store.non_phased.tails.flags.c_contiguous
         )
 
         full_states = np.tile([0.6, 0.4, 0.6, 0.4], (32, 1))

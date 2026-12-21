@@ -12,7 +12,6 @@ class AdditionalDataloaderEdgeTest(unittest.TestCase):
         values = {
             'Cluster': ['one', 'two'],
             'Subclone_CCF': [0.8, 0.4],
-            'Subclone_Fraction': [0.3, 0.2],
         }
         table = pd.DataFrame(values)
         for column, column_values in overrides.items():
@@ -47,13 +46,13 @@ class AdditionalDataloaderEdgeTest(unittest.TestCase):
     def test_subclone_float_conversion_exceptions_become_validation_errors(self):
         cases = (
             ('Subclone_CCF', ['not-a-number', 0.4]),
-            ('Subclone_Fraction', [0.3, object()]),
+            ('Subclone_CCF', [0.3, object()]),
         )
         for column, values in cases:
             with self.subTest(column=column, value_type=type(values[-1])):
                 with self.assertRaisesRegex(
                     ValueError,
-                    f'{column} must contain finite values between 0 and 1',
+                    f'{column} must contain numbers',
                 ):
                     dataloader.validate_subclone_values(
                         self.subclone_table(**{column: values})

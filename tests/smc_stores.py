@@ -1,10 +1,10 @@
 """Real grouped-read likelihoods with closed forms, for testing the compiled sampler."""
 import numpy as np
 
-from gritic.sampletools import MultProbabilityStore
+from gritic.sampletools import MultProbabilityStore, PhaseData
 
 
-def mult_store(rows, weights, major_cn, minor_cn, n_subclones=0, *, correction=None, major_allele=False,
+def mult_store(rows, weights, major_cn, minor_cn, n_subclones=0, *, tails=None, depth_weights=None, major_allele=False,
                segment_id=None):
     """A store whose row g is P(read group g | multiplicity or subclone state).
 
@@ -14,15 +14,15 @@ def mult_store(rows, weights, major_cn, minor_cn, n_subclones=0, *, correction=N
     """
     rows = np.atleast_2d(np.asarray(rows, dtype=float))
     rows = rows / rows.sum(axis=1, keepdims=True)
-    correction = np.ones(rows.shape[1]) if correction is None else np.asarray(correction, dtype=float)
     weights = np.asarray(weights, dtype=np.int64)
-    phase = 'Major' if major_allele else 'Non_Phased'
-
-    def by_phase(value):
-        return {'Non_Phased': None, 'Major': None, 'Minor': None, 'All': value, phase: value}
-
-    return MultProbabilityStore(by_phase(rows), by_phase(correction), by_phase(weights),
-                                major_cn, minor_cn, n_subclones, segment_id=segment_id)
+    if tails is None:
+        tails = np.ones(rows.shape[1])
+    if depth_weights is None:
+        depth_weights = [weights.sum()]
+    with np.errstate(divide='ignore'):
+        phase = PhaseData(np.log(rows), weights, np.log(np.atleast_2d(tails)), depth_weights)
+    return MultProbabilityStore(None if major_allele else phase, phase if major_allele else None,
+                                None, phase, major_cn, minor_cn, n_subclones, segment_id=segment_id)
 
 
 def favouring(column, gain, major_cn, minor_cn, n_subclones=0, *, count=1, major_allele=False):

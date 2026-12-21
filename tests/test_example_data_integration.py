@@ -76,11 +76,8 @@ class ExampleDataIntegrationTest(unittest.TestCase):
 
     def test_every_segment_has_normalized_finite_multiplicity_models(self):
         for segment in self.sample.segments:
-            probabilities = segment.get_multiplicity_probabilities_array(
-                'all'
-            )
-            corrections = segment.get_reads_correction_array('all')
-            weights = segment.get_multiplicity_probability_weights('all')
+            phase = segment.multiplicity_probabilities.combined
+            probabilities, tails, weights = phase.probabilities, phase.tails, phase.weights
 
             self.assertEqual(
                 probabilities.shape[0],
@@ -94,23 +91,17 @@ class ExampleDataIntegrationTest(unittest.TestCase):
             np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
             self.assertTrue(np.isfinite(probabilities).all())
             self.assertTrue((probabilities >= 0).all())
-            self.assertTrue(np.isfinite(corrections).all())
-            self.assertTrue(((corrections >= 0) & (corrections <= 1)).all())
+            self.assertTrue(np.isfinite(tails).all())
+            self.assertTrue(((tails >= 0) & (tails <= 1)).all())
 
     def test_example_subclone_and_wgd_inputs_survive_processing(self):
         subclones = self.sample.get_subclone_table()
 
         self.assertEqual(
             subclones.columns.tolist(),
-            list(dataloader.SUBCLONE_OUTPUT_COLUMNS),
+            list(dataloader.SUBCLONE_COLUMNS),
         )
-        np.testing.assert_array_equal(
-            subclones['N_SNVs'],
-            np.round(
-                len(self.sample.mutation_table)
-                * subclones['Subclone_Fraction']
-            ).astype(int),
-        )
+        np.testing.assert_array_equal(subclones['Subclone_CCF'], [.5])
         self.assertEqual(sampletools.get_major_cn_mode(self.sample), 2)
 
     def test_downsampled_real_data_runs_forced_non_wgd_smoke(self):
@@ -165,7 +156,7 @@ class ExampleDataIntegrationTest(unittest.TestCase):
                 sep='\t',
             )
             self.assertEqual(len(subclone_table), 1)
-            self.assertEqual(subclone_table.loc[0, 'N_SNVs'], 7)
+            self.assertEqual(subclone_table.loc[0, 'Subclone_CCF'], .5)
 
             route_table = pd.read_csv(
                 output_directory / 'EXAMPLE_DOWNSAMPLED_route_table.tsv',

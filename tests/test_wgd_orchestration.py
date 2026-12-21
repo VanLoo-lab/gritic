@@ -296,7 +296,8 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
 class WGDRunDecisionTest(unittest.TestCase):
     @staticmethod
     def run_sample_with_patches(*, major_cn_mode, wgd_count, wgd_result):
-        sample = SimpleNamespace(sample_id='decision-sample')
+        sample = SimpleNamespace(sample_id='decision-sample', min_mutation_alt_count=3,
+                                 min_mutation_coverage=10, min_mutation_count=4)
         patchers = (
             mock.patch.object(
                 gritictimer,
@@ -324,7 +325,6 @@ class WGDRunDecisionTest(unittest.TestCase):
                     0.6,
                     wgd_count,
                     gritictimer.DEFAULT_TIMING_INTERVALS,
-                    gritictimer.DEFAULT_SUBCLONE_FRACTION_PRIOR,
                     gritictimer.DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
                     major_cn_mode,
                     rng=np.random.default_rng(8128),
@@ -699,8 +699,7 @@ class CombinedWGDSegmentTest(unittest.TestCase):
         width,
         *,
         min_mutation_alt_count=3,
-        coverage_vaf_quantile=0.95,
-        apply_reads_correction=True,
+        min_mutation_coverage=10,
     ):
         return SimpleNamespace(
             segment_id=segment_id,
@@ -708,8 +707,7 @@ class CombinedWGDSegmentTest(unittest.TestCase):
             minor_cn=minor_cn,
             width=width,
             min_mutation_alt_count=min_mutation_alt_count,
-            coverage_vaf_quantile=coverage_vaf_quantile,
-            apply_reads_correction=apply_reads_correction,
+            min_mutation_coverage=min_mutation_coverage,
             mutation_table=pd.DataFrame({
                 'Mutation_ID': [f'{segment_id}-mutation'],
                 'Major_CN': [2],
@@ -747,9 +745,7 @@ class CombinedWGDSegmentTest(unittest.TestCase):
             ['minor-1-a-mutation', 'minor-1-b-mutation'],
         )
         for call in time_combined.call_args_list:
-            self.assertIs(call.args[5], True)
-            self.assertEqual(call.args[6], 3)
-            self.assertEqual(call.args[7], 0.95)
+            self.assertEqual(call.args[5:7], (3, 10))
 
     def test_pooling_rejects_inconsistent_segment_preprocessing_metadata(self):
         cases = (
@@ -758,12 +754,8 @@ class CombinedWGDSegmentTest(unittest.TestCase):
                 'one minimum mutation alternate-read count',
             ),
             (
-                {'coverage_vaf_quantile': 0.8},
-                'one coverage VAF quantile',
-            ),
-            (
-                {'apply_reads_correction': False},
-                'one reads-correction setting',
+                {'min_mutation_coverage': 11},
+                'one minimum depth',
             ),
         )
         for changed_metadata, message in cases:

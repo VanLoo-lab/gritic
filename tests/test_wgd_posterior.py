@@ -1,11 +1,10 @@
 from contextlib import nullcontext
-from types import SimpleNamespace
 import warnings
 
 import numpy as np
 import pytest
 
-from gritic import wgd_posterior
+from gritic import route_smc, route_smc_numba, wgd_posterior
 from gritic.distributiontools import IntervalSpec, get_interval_bounds
 from gritic.gritictimer import RouteClassifier
 from gritic.route_geometry import RouteProblem
@@ -13,12 +12,11 @@ from gritic.wgd_posterior import WGDPosterior, _PooledWGD, _factor, _population_
 from tests.smc_stores import mult_store
 
 
-def two_copy_class(counts, alpha=(1.,)):
+def two_copy_class(counts, n_subclones=0):
     """A 2+0 class whose reads are certainly multiplicity one (counts[0]) or two (counts[1])."""
     route, = RouteClassifier(2, 0, False, "No_WGD", rng=np.random.default_rng(1)).routes.values()
-    n_subclones = len(alpha) - 1
     store = mult_store(np.eye(2, 2 + n_subclones), counts, 2, 0, n_subclones)
-    return RouteProblem(route, store, alpha, None)
+    return RouteProblem(route, store, None)
 
 
 def test_joint_smc_recovers_overlap_far_from_both_class_modes():
@@ -89,7 +87,7 @@ def test_pooled_clock_adds_only_the_populations_needed(monkeypatch, checks, corr
     monkeypatch.setattr(wgd_posterior, "_rejuvenate", rejuvenate)
     warning = nullcontext() if met else pytest.warns(RuntimeWarning, match="Pooled WGD SMC precision target unmet")
     with warning:
-        posterior, (shares,) = fit_pooled_wgd([two_copy_class([2, 2], (1., 1.))], np.random.default_rng(7))
+        posterior, (shares,) = fit_pooled_wgd([two_copy_class([2, 2], 1)], np.random.default_rng(7))
 
     assert posterior.diagnostics["precision_draws"] == len(samples) * 512
     assert len(posterior.draws) == len(np.unique(posterior.draws)) == 2048
@@ -105,12 +103,21 @@ def test_pooled_clock_adds_only_the_populations_needed(monkeypatch, checks, corr
 
 
 def test_independent_class_share_priors_with_different_subclone_counts():
-    classes = [SimpleNamespace(alpha=np.array(alpha), n_gains=1) for alpha in ((2., 3., 1.), (1.,), (5., 2.))]
-    pooled = _PooledWGD(classes)
-    shares = list(pooled.class_shares(np.random.default_rng(82).dirichlet(pooled.alpha, 40_000)))
-    for model, block in zip(classes, shares, strict=True):
+    pooled = _PooledWGD([two_copy_class([2, 2], k) for k in (2, 0, 1)])
+    target = route_smc.compiled_target(pooled)
+    rng = np.random.default_rng(82)
+    draws = np.empty((40_000, len(pooled.alpha)))
+    status = route_smc_numba._pooled_init_block_numba(
+        target, np.empty((len(draws), 1)), draws, np.empty(len(draws)), rng,
+    )
+    assert status == route_smc_numba._STATUS_OK
+    shares = list(pooled.class_shares(draws))
+    # The two active blocks get auxiliary mass in proportion to their sizes.
+    np.testing.assert_allclose(draws.sum(axis=1), 1.)
+    assert draws[:, :3].sum(axis=1).mean() == pytest.approx(.6, abs=.005)
+    for block, expected in zip(shares, ([.5, .25, .25], [1.], [.5, .5]), strict=True):
         np.testing.assert_allclose(block.sum(axis=1), 1.)
-        np.testing.assert_allclose(block.mean(axis=0), model.alpha / model.alpha.sum(), atol=.005)
+        np.testing.assert_allclose(block.mean(axis=0), expected, atol=.006)
     assert abs(np.corrcoef(shares[0][:, 0], shares[2][:, 0])[0, 1]) < .03
 
 
@@ -141,7 +148,7 @@ def test_wgd_population_se_is_invariant_to_monotone_rescaling():
 
 @pytest.mark.parametrize("count", [32, 192])
 def test_clock_starts_are_distinct_and_keep_their_class_shares(monkeypatch, count):
-    model = _PooledWGD([two_copy_class([2, 2], (1., 1.))])
+    model = _PooledWGD([two_copy_class([2, 2], 1)])
     times = (np.arange(192) + .5) / 192
     populations = [(0., t[:, None], np.full(len(t), np.nan), np.column_stack((t, 1. - t)))
                    for t in np.split(times, 3)]
@@ -177,3 +184,13 @@ def test_wgd_population_se_counts_each_endpoint_equally_with_unequal_population_
     scale = np.sqrt(.025 * .975 / (.01 * .99))
     expected = np.std(coverages) * np.sqrt(3) * scale
     assert _population_timing_se(times, origins, 4) == pytest.approx(expected)
+
+
+def test_zero_class_mass_has_no_support():
+    model = _PooledWGD([two_copy_class([2, 2], 1)])
+    shares = np.zeros((1, 2))
+    with pytest.raises(ValueError, match="Invalid pooled class mass"):
+        list(model.class_shares(shares))
+    target = route_smc.compiled_target(model)
+    scores = route_smc_numba.eval_pooled_ll_compiled(target, np.array([[.4]]), shares)
+    np.testing.assert_array_equal(scores, [-np.inf])

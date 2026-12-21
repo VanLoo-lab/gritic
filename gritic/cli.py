@@ -276,84 +276,13 @@ def build_parser():
         ),
     )
     mutation_arguments.add_argument(
-        '--coverage-vaf-quantile',
-        type=unit_interval_number,
-        default=sampletools.DEFAULT_COVERAGE_VAF_QUANTILE,
-        metavar='QUANTILE',
-        help=(
-            'Observed-SNV VAF quantile between 0 and 1 used to select '
-            'mutations for the '
-            'mean-coverage estimate in the exact Poisson-thinning detection '
-            'correction (default: 0.9). '
-            'This high-VAF coverage heuristic differs from the publication/'
-            'thesis method, which averages detection power over every SNV\'s '
-            'observed depth in the segment; 0.9 is the unit-interval form of '
-            'the historical code value (the 90th percentile). '
-            'It affects the likelihood correction in both subclone-fraction '
-            'prior modes and the prior adjustment only in adjusted mode.'
-        ),
+        '--site-depth-histogram',
+        help='Optional all-site depth histogram with territory metadata for segment SNV densities.',
     )
     subclone_arguments.add_argument(
         '--subclone-table',
-        default=None,
-        help=(
-            'An optional tab separated file containing Cluster, Subclone_CCF '
-            'and Subclone_Fraction. Subclone_CCF is cellular prevalence; '
-            'Subclone_Fraction is the fraction of called/input SNVs assigned '
-            'to the subclone.'
-        ),
-    )
-    subclone_arguments.add_argument(
-        '--clip-subclone-ccf',
-        action='store_true',
-        help=(
-            'Clip finite Subclone_CCF values outside [0, 1] to the nearest '
-            'boundary before validation and filtering. Non-numeric and '
-            'non-finite values remain errors. Disabled by default.'
-        ),
-    )
-    subclone_arguments.add_argument(
-        '--min-subclone-ccf',
-        type=validation.positive_unit_interval_number,
-        default=sampletools.DEFAULT_MIN_SUBCLONE_CCF,
-        help=(
-            'Minimum Subclone_CCF retained as a subclone, inclusive; it must '
-            'not exceed --max-subclone-ccf (default: 0.01).'
-        ),
-    )
-    subclone_arguments.add_argument(
-        '--max-subclone-ccf',
-        type=unit_interval_number,
-        default=sampletools.DEFAULT_MAX_SUBCLONE_CCF,
-        help=(
-            'Maximum Subclone_CCF retained as a subclone, inclusive; it must '
-            'not be below --min-subclone-ccf (default: 0.9).'
-        ),
-    )
-    subclone_arguments.add_argument(
-        '--min-subclone-fraction',
-        type=unit_interval_number,
-        default=sampletools.DEFAULT_MIN_SUBCLONE_FRACTION,
-        help=(
-            'Minimum normalized share of subclonal mutations required to '
-            'retain a subclone; retention is strictly above this threshold '
-            '(default: 0.1).'
-        ),
-    )
-    subclone_arguments.add_argument(
-        '--subclone-fraction-prior',
-        choices=gritictimer.SUBCLONE_FRACTION_PRIOR_MODES,
-        default=gritictimer.DEFAULT_SUBCLONE_FRACTION_PRIOR,
-        help=(
-            'How supplied Subclone_Fraction values are used to construct the '
-            'prior over clonal and subclonal mutation shares. adjusted '
-            '(default) divides the supplied called-SNV shares by estimated '
-            'detection probabilities separately for each copy-number segment '
-            'and renormalizes them; supplied uses the values directly and '
-            'reproduces the publication/thesis sample-wide prior. This option '
-            'does not modify Subclone_CCF. The likelihood detection correction '
-            'remains active per segment in both modes.'
-        ),
+        help='Optional TSV with exactly Cluster and Subclone_CCF. Supply distinct '
+             'preselected CCFs strictly between 0 and 1 in likelihood-column order.',
     )
 
     inference_arguments.add_argument(
@@ -489,11 +418,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if tableio.have_duplicate_input_streams((args.copy_number_table, args.mutation_table, args.subclone_table)):
         parser.error('Each piped input table requires a distinct stream')
-    if args.min_subclone_ccf > args.max_subclone_ccf:
-        parser.error(
-            '--min-subclone-ccf must be less than or equal to '
-            '--max-subclone-ccf'
-        )
     interval_config = build_interval_config(args)
 
     try:
@@ -540,11 +464,6 @@ def _run_analysis(args, interval_config):
         min_mutation_alt_count=args.min_mutation_alt_count,
         min_mutation_coverage=args.min_mutation_coverage,
         min_nrpcc=args.min_nrpcc,
-        coverage_vaf_quantile=args.coverage_vaf_quantile,
-        min_subclone_ccf=args.min_subclone_ccf,
-        max_subclone_ccf=args.max_subclone_ccf,
-        min_subclone_fraction=args.min_subclone_fraction,
-        clip_subclone_ccf=args.clip_subclone_ccf,
         autosome_count=args.autosome_count,
         drop_unmatched_snvs=args.drop_unmatched_snvs,
         drop_unmatched_chromosomes=args.drop_unmatched_chromosomes,
@@ -555,7 +474,7 @@ def _run_analysis(args, interval_config):
         args.sample_dir,
         wgd_count=args.wgd_count,
         interval_config=interval_config,
-        subclone_fraction_prior=args.subclone_fraction_prior,
+        site_depth_histogram=args.site_depth_histogram,
         unordered_balanced_route_prior=(
             args.unordered_balanced_route_prior
         ),

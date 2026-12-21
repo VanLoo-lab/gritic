@@ -337,6 +337,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                     'WGD_Timing': None,
                     'WGD_Timing_CI_Low': None,
                     'WGD_Timing_CI_High': None,
+                    **timingio.model_settings(3, 10, 4),
                     'Major_CN_Mode': 1,
                     'Overlap_Proportion': None,
                     'WGD_Status': False,
@@ -353,7 +354,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
 
     def test_subclonal_uniform_no_gain_requires_clone_share_archive(self):
         sample = self.make_sample(pd.DataFrame({
-            'Cluster': ['subclone'], 'Subclone_CCF': [.6], 'Subclone_Fraction': [.3],
+            'Cluster': ['subclone'], 'Subclone_CCF': [.6],
         }))
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / sample.sample_id

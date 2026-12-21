@@ -2,11 +2,11 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 
+from tests.smc_stores import mult_store
 from gritic import (
     gritictimer,
     posteriortablegen,
@@ -15,74 +15,12 @@ from gritic import (
 )
 
 
-class CloneSharePriorValidationTest(unittest.TestCase):
-    def test_rejects_invalid_clone_fraction_vectors(self):
-        cases = (
-            (np.array([]), 'non-empty one-dimensional'),
-            (np.array([[0.5, 0.5]]), 'non-empty one-dimensional'),
-            (np.array([np.nan, 0.5]), 'finite non-negative'),
-            (np.array([np.inf, 0.0]), 'finite non-negative'),
-            (np.array([1.1, -0.1]), 'finite non-negative'),
-            (np.array([0.4, 0.4]), 'sum to 1'),
-            (np.array([1e308, 1e308]), 'sum to 1'),
-        )
-        for fractions, message in cases:
-            with self.subTest(fractions=fractions):
-                with self.assertRaisesRegex(ValueError, message):
-                    gritictimer.get_clone_share_prior_alpha(
-                        fractions,
-                        subclone_fraction_prior='supplied',
-                    )
-
-    def test_adjusted_prior_rejects_invalid_correction_arrays(self):
-        fractions = np.array([0.7, 0.2, 0.1])
-        cases = (
-            (None, 'same shape'),
-            (np.ones(2), 'same shape'),
-            (np.ones((1, 3)), 'same shape'),
-            (np.array([1.0, 0.0, 1.0]), 'finite positive'),
-            (np.array([1.0, -0.1, 1.0]), 'finite positive'),
-            (np.array([1.0, np.nan, 1.0]), 'finite positive'),
-            (np.array([1.0, np.inf, 1.0]), 'finite positive'),
-        )
-        for correction, message in cases:
-            with self.subTest(correction=correction):
-                with self.assertRaisesRegex(ValueError, message):
-                    gritictimer.get_clone_share_prior_alpha(
-                        fractions,
-                        correction,
-                        subclone_fraction_prior='adjusted',
-                    )
-
-
 class HighCopyNumberFitTest(unittest.TestCase):
     def test_real_seven_plus_three_classifier_fit_is_finite_and_normalized(self):
         major_cn = 7
         minor_cn = 3
         probabilities = np.full((5, major_cn), 1.0 / major_cn)
-        mult_probabilities = sampletools.MultProbabilityStore(
-            {
-                'Non_Phased': probabilities,
-                'Major': None,
-                'Minor': None,
-                'All': probabilities,
-            },
-            {
-                'Non_Phased': np.ones(major_cn),
-                'Major': None,
-                'Minor': None,
-                'All': np.ones(major_cn),
-            },
-            {
-                'Non_Phased': np.ones(5, dtype=np.int64),
-                'Major': None,
-                'Minor': None,
-                'All': np.ones(5, dtype=np.int64),
-            },
-            major_cn=major_cn,
-            minor_cn=minor_cn,
-            n_subclones=0,
-        )
+        mult_probabilities = mult_store(probabilities, np.ones(5, dtype=int), major_cn, minor_cn)
         classifier = gritictimer.RouteClassifier(
             major_cn,
             minor_cn,

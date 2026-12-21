@@ -103,17 +103,9 @@ When sample sex is not supplied, GRITIC infers it from the copy-number table. Y 
 
 ### Subclone table
 
-The optional subclone table gives the identified subclonal peaks and their assigned mutation fractions for the sample.
+Supply exactly two columns in order, `Cluster` and `Subclone_CCF`. Each row describes one preselected peak. IDs must be nonempty and unique. CCFs must be distinct finite values strictly between zero and one. Resolve exact ties upstream and retain the mapping to the caller IDs. GRITIC preserves row order and distinct nearby peaks. The clonal state at CCF 1 is implicit. An omitted or header-only table gives a clonal-only fit.
 
-Provide the following three columns. Both numeric columns must be finite fractions in [0, 1] and the mutation fractions must sum to at most 1.
-
-- `Cluster` identifies the subclone.
-- `Subclone_CCF` is the cancer cell fraction. It determines the expected variant allele fraction (VAF) of a subclone state.
-- `Subclone_Fraction` is the fraction of input SNVs assigned to the subclone. Mutation shares determine its mixture prior.
-
-Candidates are filtered using the [subclone-handling options](#subclone-handling). If no subclones remain, GRITIC uses its clonal-only model. If more than two remain, GRITIC keeps the highest-CCF subclone and combines the others by summing their fractions and taking their fraction-weighted mean CCF.
-
-Retained `Subclone_Fraction` values keep their input scale. The remaining share is treated as clonal.
+A CCF of 0.3 means that cells carrying that mutation represent 30% of the cancer population. The proportion of mutations belonging to that peak can differ between segments. GRITIC infers those shares from the reads. Keep caller assignment counts and peak selection decisions upstream.
 
 ## Input processing
 
@@ -133,7 +125,7 @@ flowchart TD
     H --> I[Check minor phasing, format rows and assign mutation indices]
     I --> J[Build count groups, phase groups and CN contexts]
     P[Purity and optional processed subclones] --> K
-    J --> K[Multiplicity likelihoods and detection corrections]
+    J --> K[Binomial likelihoods and detection probabilities by depth]
     K --> L[WGD assessment and eligible segment timing]
     W --> L
 ```
@@ -161,7 +153,7 @@ GRITIC validates mutations before read filtering. A malformed row can therefore 
 
 The read filter also warns when the minimum alternate-read count before filtering is greater than 10, because the upstream mutation caller's threshold may differ from GRITIC's detection assumption. The temporary total-read-count column is not retained in the canonical mutation table.
 
-After paired-input preparation, `Sample` validates and filters the optional [subclone table](#subclone-table), reduces excess subclones, and derives `N_SNVs` from the retained mutation count. It then constructs the grouping tables and segment likelihoods. The implementation is in [`dataloader.py`](../gritic/dataloader.py) and [`sampletools.py`](../gritic/sampletools.py).
+After paired-input preparation, `Sample` validates the [subclone table](#subclone-table) and constructs grouped read likelihoods and depth-specific detection probabilities.
 
 ### Grouping retained mutations
 
@@ -212,18 +204,11 @@ Dictionary IDs are zero-based, consecutive, and deterministic. Count groups sort
 - `--min-mutation-alt-count` Minimum `Tumor_Alt_Count` needed to retain a mutation (default 3).
 - `--min-mutation-coverage` Minimum `Tumor_Ref_Count + Tumor_Alt_Count` needed to retain a mutation (default 10).
 - `--min-nrpcc` Minimum number of reads per chromosome copy (NRPCC) required to analyze the sample (default 5). Computed from the validated genome-wide copy-number profile and pre-read-filter mutations. Samples below this threshold exit with code 3 (`nrpcc_below_minimum`). Accepts finite nonnegative numbers. `0` disables this filter.
-- `--coverage-vaf-quantile` Observed-SNV VAF quantile used to select mutations for the mean-coverage estimate in the detection correction (default 0.9). See [detection correction and mutation-share priors](#detection-correction-and-mutation-share-priors).
+- `--site-depth-histogram` Optional [coverage of eligible sites](rates.md) for estimating segment SNV density. Include invariant bases and depths below the read floor.
 
 ### Subclone handling
 
-- `--subclone-table` A path to the [subclone table](#subclone-table) for the sample. If omitted, GRITIC assumes every SNV is clonal, which can bias gain timings earlier.
-- `--clip-subclone-ccf` Clip out-of-range `Subclone_CCF` values before filtering. With the default CCF filters, values clipped to either boundary are subsequently excluded.
-- `--min-subclone-ccf` Minimum `Subclone_CCF` retained as a subclone, inclusive (default 0.01).
-- `--max-subclone-ccf` Maximum `Subclone_CCF` retained as a subclone, inclusive (default 0.9).
-- `--min-subclone-fraction` A subclone's normalized share of the subclonal mutation fractions after CCF filtering must be strictly greater than this threshold (default 0.1).
-- `--subclone-fraction-prior {adjusted,supplied}` Use detection-adjusted mutation fractions or the supplied fractions in the mutation-share prior (default `adjusted`). See [detection correction and mutation-share priors](#detection-correction-and-mutation-share-priors).
-
-The value of `--min-subclone-ccf` must be greater than 0.
+- `--subclone-table` Path to the [preselected peak locations](#subclone-table). Omitting real subclones can bias gain timing.
 
 ### Inference model and WGD calling
 
@@ -268,7 +253,7 @@ GRITIC calculates the modal `Major_CN`, weighted by segment width, across the co
 
 With `--wgd-count 0` GRITIC skips candidate timing. With `--wgd-count 1` it still needs eligible candidates and computes their overlap, but accepts the supplied call even when overlap falls below 60%. Both overrides require the width-weighted autosomal mode to be 1 or 2. A mismatch between mode and the supplied call produces a warning.
 
-For a positive call, only candidates whose internal intervals include `Best_Overlap_Timing` contribute to the pooled fit. GRITIC groups their reads by minor copy number and fits one continuous WGD time shared by all contributing classes (`2+0`, `2+1`, and `2+2`). Each class has its own mutation-share vector with the configured Dirichlet prior. Each particle has a uniform prior on WGD time, and its log likelihood sums the grouped read log likelihoods of the classes at that time.
+For a positive call, only candidates whose internal intervals include `Best_Overlap_Timing` contribute to the pooled fit. GRITIC groups their reads by minor copy number and fits one continuous WGD time shared by all contributing classes (`2+0`, `2+1`, and `2+2`). Each class has its own mutation-share vector with an independent Dirichlet-tree prior. Each particle has a uniform prior on WGD time, and its log likelihood sums the grouped read log likelihoods of the classes at that time.
 
 The pooled WGD fit starts with four independent SMC populations of 512 ancestors. Each chain contributes its last position at the posterior temperature. GRITIC rejuvenates all 512 endpoints per completed population and gives each endpoint equal weight in the precision check. It estimates the Monte Carlo standard error of the empirical tail probability at the pooled 1st, 2.5th, 5th, 50th, 95th, 97.5th and 99th percentiles by leaving out all draws from each source population in turn, scaling each probability $p$ by $\sqrt{0.025 \cdot 0.975 / (p(1-p))}$ so all seven checks enforce the same tail effective sample size. If the largest scaled standard error exceeds 0.008, GRITIC estimates the total number of populations needed as the current count times the squared ratio of that error to 0.008, rounded up. It adds at least one population, keeps all existing populations and rechecks precision, up to a total of 16. If four populations suffice, GRITIC saves all 2,048 rejuvenated endpoints. With more populations, it samples 2,048 uniformly without replacement from the full set for output.
 
@@ -303,30 +288,28 @@ The calculation and phase-specific state selection are implemented in [`sampleto
 
 ### Detection correction and mutation-share priors
 
-Detection correction is enabled by default. Within each segment, GRITIC calculates the `--coverage-vaf-quantile` quantile of retained observed-SNV VAFs (default 0.9), then averages coverage over SNVs with VAF strictly greater than that quantile minus 0.01. Both operations account for the number of mutations represented by each count group.
-
-Let $\overline{D}$ be that mean depth and $A_{\min}$ the configured minimum alternate-read count. Poisson thinning gives the detection probability for state $s$.
+For each observed depth $n$, let $s_i(n)=\Pr[\mathrm{Binomial}(n,p_i)\ge k]$, where $k$ is the inclusive ALT threshold. A proposed route gives pre-filter mutation shares $w_i$ within each phase. The likelihood of a passing ALT count is
 
 $$
-d_s=\Pr\!\left[\operatorname{Poisson}(\overline{D}p_s)\geq A_{\min}\right].
+\Pr(A=a\mid n,A\ge k,w)
+=\frac{\sum_i w_i b_{ai}(n)}{\sum_i w_i s_i(n)}.
 $$
 
-This corrects for the alternate-read threshold. The minimum-total-coverage threshold controls which observations are retained, but it is not an additional condition in this detection probability. The code does not explicitly model the joint selection event.
+The depth cutoff is already satisfied. Within a phase, GRITIC sums the log numerator over read groups and subtracts the log denominator over occupied depths, weighting each by its SNV count. The two sums use the same admissible states. A zero numerator or denominator gives the particle zero support. With $k=0$, the denominator is one. If $n=k$, the only possible passing count has probability one for every supported proposal.
 
-For underlying mixture weights $w_s$ proposed by a route/timing model, GRITIC uses detection-adjusted observation weights $w'_s$. Within each applicable phasing category, the contribution of each grouped observation depends on its count and the adjusted mixture weights.
+The exported likelihoods divide each numerator by a fixed row constant. This leaves posterior weights and relative evidence unchanged for the same observations and admissible states. Restore those constants before comparing absolute likelihoods across different peak lists. For assignment of a particular observed SNV, MUTIC uses $w_i b_{ai}/\sum_j w_j b_{aj}$ within each particle. Conditioning on the reads already establishes that the SNV passed.
+
+For $K>0$ peaks, draw an independent total subclonal mutation share $Q$ and a split $r$ in each segment or pooled WGD class,
 
 $$
-w'_s=\frac{w_s d_s}{\sum_j w_j d_j},\qquad
-\log\mathcal{L}=\sum_g N_g\log\left(\sum_s w'_s L_{gs}\right),
+Q\sim\operatorname{Beta}(1/2,1/2),\quad
+r\sim\operatorname{Dirichlet}_K(1/2,\ldots,1/2),\quad
+\theta=(1-Q,Qr_1,\ldots,Qr_K).
 $$
 
-where $N_g$ is the number of mutations represented by group $g$. This retains the likelihood contribution of every mutation while calculating repeated read evidence once. The Python API can disable read correction with `apply_reads_correction=False`, which uses correction factors of one. The CLI uses the default enabled correction.
+With one peak, its split is one. With no peaks, the clonal mass is one. The same shares govern all phasing groups. Route lengths determine the split of clonal mass across multiplicities within each group. Adding peaks leaves the prior on $Q$ unchanged.
 
-GRITIC fits clonal and subclonal mutation shares using these read likelihoods. The clonal input fraction is one minus the sum of the retained subclonal fractions. The supplied subclone CCFs determine expected VAFs. Mutation fractions inform a weak Dirichlet prior. Individual mutations remain unassigned when fitting begins.
-
-With `--subclone-fraction-prior adjusted`, GRITIC divides the clonal and subclonal input fractions by their estimated detection probabilities separately for each segment, then renormalizes them. The clonal fraction uses the multiplicity-one detection probability. With `supplied`, it uses the fractions directly. Dirichlet parameters are one plus the resulting fractions. Both modes apply the segment-specific detection correction in the likelihood. The coverage quantile affects that likelihood correction in both modes and the prior adjustment only in `adjusted` mode.
-
-The `supplied` prior follows [Baker et al. (2024)][publication], Supplementary Methods §8.3.4, equation 22. The publication's detection correction averages detection power over individual SNV depths (§8.3.5, equation 23). The current implementation uses the mean-coverage approach above.
+This model assumes a stable pre-filter composition across depths within a fitted group and binomial reads. Depth-dependent composition, additional upstream selection and peaks near the clonal VAF can affect inference. Timing requires only retained reads. [Absolute SNV density](rates.md) additionally requires independently measured coverage of eligible sites.
 
 ### Posterior sampling
 

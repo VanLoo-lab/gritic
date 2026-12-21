@@ -49,7 +49,7 @@ with open_csv_reader('examples/snv_table_example.tsv', sep='\t', chunksize=50_00
 
 For [segment merging](advanced.md#segment-merging), `sampletools.Sample` accepts `max_merge_gap` to limit gaps and `merge_cn=False` to keep retained input intervals separate. Both settings still remove zero-copy intervals, check sample NRPCC against `min_nrpcc` (default 5, disabled by `0`), and apply `min_mutation_count` (default 4) to source intervals after read filtering and before merging. Mutations assigned to source intervals below the threshold are removed with them.
 
-`min_subclone_ccf` must be greater than 0.
+Use the [two-column peak table](advanced.md#subclone-table) for preselected CCFs. Pass `site_depth_histogram` to `process_sample` for [optional segment SNV densities](rates.md).
 
 ### Timing intervals and WGD inference
 

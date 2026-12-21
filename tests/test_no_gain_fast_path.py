@@ -5,12 +5,11 @@ import numpy as np
 import pandas as pd
 
 from gritic import gritictimer
-from gritic.sampletools import MultProbabilityStore
 from gritic.tableschemas import (
     TIMING_REPRESENTATION_COLUMN,
     UNIFORM_NO_GAIN_REPRESENTATION,
 )
-from tests.smc_stores import favouring
+from tests.smc_stores import favouring, mult_store
 
 
 def make_multiplicity_probabilities(*, minor_cn, n_subclones):
@@ -19,32 +18,7 @@ def make_multiplicity_probabilities(*, minor_cn, n_subclones):
     if n_subclones == 0:
         probabilities = np.ones((1, 1))
 
-    arrays = {
-        'Non_Phased': probabilities,
-        'Major': None,
-        'Minor': None,
-        'All': probabilities,
-    }
-    corrections = {
-        'Non_Phased': np.ones(probabilities.shape[1]),
-        'Major': None,
-        'Minor': None,
-        'All': np.ones(probabilities.shape[1]),
-    }
-    weights = {
-        'Non_Phased': np.ones(probabilities.shape[0], dtype=np.int64),
-        'Major': None,
-        'Minor': None,
-        'All': np.ones(probabilities.shape[0], dtype=np.int64),
-    }
-    return MultProbabilityStore(
-        arrays,
-        corrections,
-        weights,
-        major_cn=1,
-        minor_cn=minor_cn,
-        n_subclones=n_subclones,
-    )
+    return mult_store(probabilities, [1], 1, minor_cn, n_subclones)
 
 
 class UniformNoGainPredicateTest(unittest.TestCase):
@@ -94,13 +68,7 @@ class UniformNoGainPredicateTest(unittest.TestCase):
 
 class UniformNoGainFitTest(unittest.TestCase):
     def test_wgd_atom_without_detectable_mutations_has_zero_posterior_mass(self):
-        probabilities = np.array([[.5, .5]])
-        corrections = np.array([1., 0.])
-        counts = np.ones(1, dtype=np.int64)
-        def unphased(value):
-            return dict(Non_Phased=value, Major=None, Minor=None, All=value)
-        store = MultProbabilityStore(unphased(probabilities), unphased(corrections),
-                                     unphased(counts), major_cn=2, minor_cn=0, n_subclones=0)
+        store = mult_store([1., 0.], [1], 2, 0, tails=[1., 0.])
         classifier = gritictimer.RouteClassifier(2, 0, True, 'Only_WGD',
                                                  rng=np.random.default_rng(58081))
         # At t=1 every mutation has multiplicity two and cannot be detected.
@@ -108,7 +76,7 @@ class UniformNoGainFitTest(unittest.TestCase):
             classifier.fit_routes(store, None, [.4, 1.])
         route, = classifier.routes.values()
         np.testing.assert_array_equal(route.wgd_timing_store, .4)
-        self.assertAlmostEqual(np.exp(route.log_evidence), .25, delta=.01)
+        self.assertAlmostEqual(np.exp(route.log_evidence), .5, delta=.01)
         with self.assertRaisesRegex(ValueError, 'All routes have zero'):
             classifier.fit_routes(store, None, [1.])
 
@@ -170,22 +138,19 @@ class UniformNoGainFitTest(unittest.TestCase):
             0,
             False,
             'Default',
-            subclone_fraction_prior='supplied',
             rng=np.random.default_rng(12588),
         )
         probabilities = make_multiplicity_probabilities(
             minor_cn=0,
             n_subclones=1,
         )
-        subclone_table = pd.DataFrame({
-            'Subclone_Fraction': [0.2],
-        })
+        subclone_table = pd.DataFrame({'Cluster': ['c'], 'Subclone_CCF': [.5]})
         route = next(iter(classifier.routes.values()))
 
         classifier.fit_routes(probabilities, subclone_table, None)
         self.assertEqual(route.inference_method, 'Waste_Free_SMC')
         # With one mutation the evidence is the prior mean of its state mixture.
-        expected = (.25 * 1.8 + .75 * 1.2) / 3.
+        expected = .5
         self.assertAlmostEqual(np.exp(route.log_evidence), expected, delta=.015)
         clone_shares = route.clone_share_store
         self.assertEqual(

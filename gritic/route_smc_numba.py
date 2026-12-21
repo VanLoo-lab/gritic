@@ -4,16 +4,42 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import math
 from numbers import Integral
+import os
 import threading
 from typing import NamedTuple
+import warnings
 
 import numba
 from numba import njit
 import numpy as np
 
-MULT_NEGATIVE_TOLERANCE = 1e-12
-from gritic.sampletools import DISK_CACHE
 
+def _resolve_disk_cache():
+    """Return whether Numba disk caching can write to a cache locator."""
+    if os.environ.get('GRITIC_NUMBA_CACHE') == '0':
+        return False
+    from numba.core.caching import FunctionCache
+
+    def _probe():
+        return None
+
+    try:
+        FunctionCache(_probe)
+    except RuntimeError as exc:
+        if 'no locator available' not in str(exc):
+            raise
+        warnings.warn(
+            'Numba disk cache disabled because neither the package directory '
+            "nor Numba's user cache directory is writable.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return False
+    return True
+
+
+DISK_CACHE = _resolve_disk_cache()
+MULT_NEGATIVE_TOLERANCE = 1e-12
 
 _CHECKPOINT_0 = 8
 _CHECKPOINT_1 = 16
@@ -51,6 +77,17 @@ _POOLED_COMPILED = False
 _ACTIVE_EXECUTOR = ContextVar('gritic_smc_executor', default=None)
 
 
+class PhaseTarget(NamedTuple):
+    """Read groups and depth groups on the same admissible states."""
+
+    probabilities: np.ndarray
+    log_probabilities: np.ndarray
+    weights: np.ndarray
+    tails: np.ndarray
+    log_tails: np.ndarray
+    depth_weights: np.ndarray
+
+
 class RouteTarget(NamedTuple):
     """Contiguous numeric representation of one RouteProblem for Numba."""
 
@@ -85,15 +122,9 @@ class RouteTarget(NamedTuple):
     wgd_cdf: np.ndarray
     wgd_log_volumes: np.ndarray
     alpha: np.ndarray
-    np_array: np.ndarray
-    np_corr: np.ndarray
-    np_weights: np.ndarray
-    maj_array: np.ndarray
-    maj_corr: np.ndarray
-    maj_weights: np.ndarray
-    min_array: np.ndarray
-    min_corr: np.ndarray
-    min_weights: np.ndarray
+    non_phased: PhaseTarget
+    major: PhaseTarget
+    minor: PhaseTarget
 
 
 class PooledWGDTarget(NamedTuple):
@@ -108,20 +139,24 @@ class PooledWGDTarget(NamedTuple):
     target2: RouteTarget
 
 
-def _validate_prob_rows(array, tolerance=1e-8):
-    if array is None or array.shape[0] == 0:
-        return
-    if not np.allclose(array.sum(axis=1), 1.0, rtol=0.0, atol=tolerance):
+def _pack_phase(phase, n_states):
+    if phase is None:
+        return PhaseTarget(_EMPTY_2D, _EMPTY_2D, _EMPTY_1D_I, _EMPTY_2D, _EMPTY_2D, _EMPTY_1D_I)
+    if phase.probabilities.shape[1] != n_states or phase.tails.shape[1] != n_states:
+        raise ValueError('Phase state columns do not match the route')
+    if not np.allclose(phase.probabilities.sum(axis=1), 1.0, rtol=0.0, atol=1e-8):
         raise ValueError('Every grouped read likelihood must sum to one')
+    return PhaseTarget(
+        _ro(phase.probabilities, np.float64), _ro(phase.log_probabilities, np.float64),
+        _ro(phase.weights, np.int64), _ro(phase.tails, np.float64),
+        _ro(phase.log_tails, np.float64), _ro(phase.depth_weights, np.int64),
+    )
 
 
 def build_route_target(problem):
     """Pack a validated RouteProblem and its MultProbabilityStore for Numba."""
     store = problem.mult_probabilities
-    _validate_prob_rows(store.non_phased_array if store.use_non_phased else None)
-    _validate_prob_rows(store.major_array if store.use_major else None)
-    _validate_prob_rows(store.minor_array if store.use_minor else None)
-
+    n_sub = problem.alpha.size - 1
     timing_matrix = np.asarray(problem._timing_matrix, dtype=np.float64)
     nz_rows, nz_cols = np.nonzero(timing_matrix)
     timing_rows = _ro(nz_rows, np.int64)
@@ -160,18 +195,6 @@ def build_route_target(problem):
     wgd_cdf = _ro(wgd_cdf_arr, np.float64)
     wgd_log_volumes = _ro(problem.wgd_log_volumes, np.float64)
 
-    np_array = _ro(store.non_phased_array, np.float64) if store.use_non_phased else _EMPTY_2D
-    np_corr = _ro(store.reads_correction_non_phased_array, np.float64) if store.use_non_phased else _EMPTY_1D_F
-    np_weights = _ro(store.non_phased_weights, np.float64) if store.use_non_phased else _EMPTY_1D_F
-
-    maj_array = _ro(store.major_array, np.float64) if store.use_major else _EMPTY_2D
-    maj_corr = _ro(store.reads_correction_major_array, np.float64) if store.use_major else _EMPTY_1D_F
-    maj_weights = _ro(store.major_weights, np.float64) if store.use_major else _EMPTY_1D_F
-
-    min_array = _ro(store.minor_array, np.float64) if store.use_minor else _EMPTY_2D
-    min_corr = _ro(store.reads_correction_minor_array, np.float64) if store.use_minor else _EMPTY_1D_F
-    min_weights = _ro(store.minor_weights, np.float64) if store.use_minor else _EMPTY_1D_F
-
     return RouteTarget(
         n_nodes=int(len(problem._parents)),
         n_gains=int(problem.n_gains),
@@ -204,15 +227,9 @@ def build_route_target(problem):
         wgd_cdf=wgd_cdf,
         wgd_log_volumes=wgd_log_volumes,
         alpha=_ro(problem.alpha, np.float64),
-        np_array=np_array,
-        np_corr=np_corr,
-        np_weights=np_weights,
-        maj_array=maj_array,
-        maj_corr=maj_corr,
-        maj_weights=maj_weights,
-        min_array=min_array,
-        min_corr=min_corr,
-        min_weights=min_weights,
+        non_phased=_pack_phase(store.non_phased, problem.route.major_cn + n_sub),
+        major=_pack_phase(store.major, problem.route.major_cn + n_sub),
+        minor=_pack_phase(store.minor, problem.route.minor_cn + n_sub),
     )
 
 
@@ -286,74 +303,75 @@ def _nonnegative_multiplicity_mass(value):
 
 
 @njit(nogil=True, cache=DISK_CACHE)
-def _phase_log_likelihood(raw_mult, block_start, block_len, shares, n_clones,
-                          prob_array, corr, weights, state_buf):
-    n_groups = prob_array.shape[0]
-    if n_groups == 0:
+def _log_dot_fallback(state, logs, row):
+    """Distinguish a genuinely unsupported row from linear-space underflow."""
+    peak = -np.inf
+    for c in range(logs.shape[1]):
+        if state[c] > 0.0:
+            peak = max(peak, math.log(state[c]) + logs[row, c])
+    if peak == -np.inf:
+        return -np.inf
+    scaled = 0.0
+    for c in range(logs.shape[1]):
+        if state[c] > 0.0:
+            scaled += math.exp(math.log(state[c]) + logs[row, c] - peak)
+    return peak + math.log(scaled)
+
+
+@njit(nogil=True, cache=DISK_CACHE)
+def _weighted_log_dots(state, values, logs, counts):
+    score = 0.0
+    width = values.shape[1]
+    for row in range(values.shape[0]):
+        # Unroll the common small copy-number states.
+        if width == 2:
+            mass = state[0] * values[row, 0] + state[1] * values[row, 1]
+        elif width == 3:
+            mass = (state[0] * values[row, 0] + state[1] * values[row, 1]
+                    + state[2] * values[row, 2])
+        elif width == 4:
+            mass = (state[0] * values[row, 0] + state[1] * values[row, 1]
+                    + state[2] * values[row, 2] + state[3] * values[row, 3])
+        else:
+            mass = 0.0
+            for c in range(width):
+                mass += state[c] * values[row, c]
+        if mass < np.finfo(np.float64).tiny:
+            term = _log_dot_fallback(state, logs, row)
+            if term == -np.inf:
+                return -np.inf
+        else:
+            term = math.log(mass)
+        score += counts[row] * term
+    return score
+
+
+@njit(nogil=True, cache=DISK_CACHE)
+def _phase_log_likelihood(raw_mult, block_start, block_len, shares, n_clones, phase, state_buf):
+    if phase.weights.size == 0:
         return 0.0
     block_sum = 0.0
     for j in range(block_len):
         raw = _nonnegative_multiplicity_mass(raw_mult[block_start + j])
         state_buf[j] = raw
         block_sum += raw
+    if not math.isfinite(block_sum) or block_sum <= 0.0:
+        return np.nan
     clonal_share = _nonnegative_multiplicity_mass(shares[0])
-    n_sub = n_clones - 1
-    n_cols = block_len + n_sub
-    detectable = 0.0
-    if math.isnan(block_sum) or block_sum <= 0.0:
-        return np.nan
-    inv_block = clonal_share / block_sum
     for j in range(block_len):
-        val = state_buf[j] * inv_block * corr[j]
-        state_buf[j] = val
-        detectable += val
-    for s in range(n_sub):
-        val = _nonnegative_multiplicity_mass(shares[1 + s]) * corr[block_len + s]
-        state_buf[block_len + s] = val
-        detectable += val
-    if math.isnan(detectable):
-        return np.nan
-    if detectable <= 0.0:
+        state_buf[j] = clonal_share * (state_buf[j] / block_sum)
+    for s in range(n_clones - 1):
+        state_buf[block_len + s] = _nonnegative_multiplicity_mass(shares[1 + s])
+
+    # Passing the threshold is determined by the observed read pair. Its
+    # probability normalizes the whole mixture at that depth, once per SNV.
+    observations = _weighted_log_dots(
+        state_buf, phase.probabilities, phase.log_probabilities, phase.weights,
+    )
+    passing = _weighted_log_dots(state_buf, phase.tails, phase.log_tails, phase.depth_weights)
+    if passing == -np.inf:
         return -np.inf
-    # A positive subnormal total can have an infinite reciprocal.
-    for c in range(n_cols):
-        p = state_buf[c] / detectable
-        if p < 0.0:
-            p = 0.0
-        elif p > 1.0:
-            p = 1.0
-        state_buf[c] = p
-    ll = 0.0
-    if n_cols == 2:
-        s0 = state_buf[0]
-        s1 = state_buf[1]
-        for g in range(n_groups):
-            ll += weights[g] * math.log(s0 * prob_array[g, 0] + s1 * prob_array[g, 1] + 2.2e-300)
-    elif n_cols == 3:
-        s0 = state_buf[0]
-        s1 = state_buf[1]
-        s2 = state_buf[2]
-        for g in range(n_groups):
-            ll += weights[g] * math.log(
-                s0 * prob_array[g, 0] + s1 * prob_array[g, 1] + s2 * prob_array[g, 2] + 2.2e-300
-            )
-    elif n_cols == 4:
-        s0 = state_buf[0]
-        s1 = state_buf[1]
-        s2 = state_buf[2]
-        s3 = state_buf[3]
-        for g in range(n_groups):
-            ll += weights[g] * math.log(
-                s0 * prob_array[g, 0] + s1 * prob_array[g, 1]
-                + s2 * prob_array[g, 2] + s3 * prob_array[g, 3] + 2.2e-300
-            )
-    else:
-        for g in range(n_groups):
-            mut_lik = 0.0
-            for c in range(n_cols):
-                mut_lik += state_buf[c] * prob_array[g, c]
-            ll += weights[g] * math.log(mut_lik + 2.2e-300)
-    return ll
+    return observations - passing
 
 
 @njit(nogil=True, cache=DISK_CACHE)
@@ -379,38 +397,14 @@ def _eval_route_particle_ll(target, gains_row, wgd_val, shares_row,
     for k in range(target.timing_rows.shape[0]):
         raw_mult_buf[target.timing_cols[k]] += dur_buf[target.timing_rows[k]] * target.timing_vals[k]
 
-    ll = 0.0
-    if target.np_array.shape[0] > 0:
-        part = _phase_log_likelihood(
-            raw_mult_buf, np.int64(0), target.major_cn, shares_row, target.n_clones,
-            target.np_array, target.np_corr, target.np_weights, state_buf,
-        )
-        if math.isnan(part):
-            return np.nan
-        if part == -np.inf:
-            return -np.inf
-        ll += part
-    if target.maj_array.shape[0] > 0:
-        part = _phase_log_likelihood(
-            raw_mult_buf, target.major_cn, target.major_cn, shares_row, target.n_clones,
-            target.maj_array, target.maj_corr, target.maj_weights, state_buf,
-        )
-        if math.isnan(part):
-            return np.nan
-        if part == -np.inf:
-            return -np.inf
-        ll += part
-    if target.min_array.shape[0] > 0:
-        part = _phase_log_likelihood(
-            raw_mult_buf, 2 * target.major_cn, target.minor_cn, shares_row, target.n_clones,
-            target.min_array, target.min_corr, target.min_weights, state_buf,
-        )
-        if math.isnan(part):
-            return np.nan
-        if part == -np.inf:
-            return -np.inf
-        ll += part
-    return ll
+    return (
+        _phase_log_likelihood(raw_mult_buf, np.int64(0), target.major_cn, shares_row,
+                              target.n_clones, target.non_phased, state_buf)
+        + _phase_log_likelihood(raw_mult_buf, target.major_cn, target.major_cn, shares_row,
+                                target.n_clones, target.major, state_buf)
+        + _phase_log_likelihood(raw_mult_buf, 2 * target.major_cn, target.minor_cn, shares_row,
+                                target.n_clones, target.minor, state_buf)
+    )
 
 
 @njit(nogil=True, cache=DISK_CACHE)
@@ -427,14 +421,10 @@ def _eval_pooled_particle_ll(pooled, t_val, shares_row,
             total = 0.0
             for j in range(sz):
                 total += shares_row[off + j]
-            if total > 0.0:
-                inv = 1.0 / total
-                for j in range(sz):
-                    block_buf[j] = shares_row[off + j] * inv
-            else:
-                inv = 1.0 / sz
-                for j in range(sz):
-                    block_buf[j] = inv
+            if total <= 0.0 or not math.isfinite(total):
+                return -np.inf
+            for j in range(sz):
+                block_buf[j] = shares_row[off + j] / total
         if k == 0:
             part = _eval_route_particle_ll(
                 pooled.target0, gain_buf, np.nan, block_buf,
@@ -514,26 +504,101 @@ def _draw_one_prior_timing(target, gains_row, rng, mass_buf):
     return w
 
 
+# Pass constant offsets as np.int64 to share one specialization with variable offsets.
 @njit(nogil=True, cache=DISK_CACHE)
-def _draw_one_dirichlet(alpha, shares_row, rng):
-    n_clones = alpha.shape[0]
-    if n_clones == 1:
-        shares_row[0] = 1.0
+def _draw_tree_block(shares, offset, size, total, rng):
+    """Draw a clonal/subclonal split, then split the subclonal mass independently."""
+    if size == 1:
+        shares[offset] = total
         return True
+    trunk = rng.gamma(0.5)
+    sub = rng.gamma(0.5)
+    pair = trunk + sub
+    if not (trunk > 0.0 and sub > 0.0 and math.isfinite(pair)):
+        return False
+    shares[offset] = total * (trunk / pair)
+    sub_total = total * (sub / pair)
+    if not (shares[offset] > 0.0 and sub_total > 0.0 and math.isfinite(total)):
+        return False
+    if size == 2:
+        shares[offset + 1] = sub_total
+        return True
+    split_sum = 0.0
+    for c in range(offset + 1, offset + size):
+        shares[c] = rng.gamma(0.5)
+        split_sum += shares[c]
+    if not (split_sum > 0.0 and math.isfinite(split_sum)):
+        return False
+    for c in range(offset + 1, offset + size):
+        shares[c] = sub_total * (shares[c] / split_sum)
+        if not shares[c] > 0.0:
+            return False
+    return True
+
+
+@njit(nogil=True, cache=DISK_CACHE)
+def _draw_pooled_shares(pooled, shares, rng):
+    if shares.size == 1:
+        shares[0] = 1.0
+        return True
+    # The block totals of the base half-Dirichlet have concentrations
+    # size/2. Draw just these totals before filling each active block.
     total = 0.0
-    for c in range(n_clones):
-        g = rng.gamma(alpha[c])
-        shares_row[c] = g
-        total += g
+    for k in range(pooled.n_classes):
+        size = pooled.class_share_lengths[k]
+        if size > 1:
+            offset = pooled.class_share_offsets[k]
+            shares[offset] = rng.gamma(0.5 * size)
+            total += shares[offset]
     if not (total > 0.0 and math.isfinite(total)):
         return False
-    inv_total = 1.0 / total
-    for c in range(n_clones):
-        val = shares_row[c] * inv_total
-        if not (val > 0.0 and math.isfinite(val)):
-            return False
-        shares_row[c] = val
+    for k in range(pooled.n_classes):
+        size = pooled.class_share_lengths[k]
+        if size > 1:
+            offset = pooled.class_share_offsets[k]
+            if not _draw_tree_block(shares, offset, size, shares[offset] / total, rng):
+                return False
     return True
+
+
+@njit(nogil=True, cache=DISK_CACHE)
+def _propose_shares(current, candidate, logits, direction, start, step, alpha):
+    """Move in log-ratios and return the base Dirichlet ratio with its Jacobian."""
+    if current.size == 1:
+        candidate[0] = 1.0
+        return 0.0
+    log_s0 = math.log(current[0])
+    logits[0] = 0.0
+    peak = 0.0
+    for c in range(1, current.size):
+        logits[c] = math.log(current[c]) - log_s0 + step * direction[start + c - 1]
+        peak = max(peak, logits[c])
+    total = 0.0
+    for c in range(current.size):
+        candidate[c] = math.exp(logits[c] - peak)
+        total += candidate[c]
+    ratio = 0.0
+    for c in range(current.size):
+        candidate[c] /= total
+        if not (candidate[c] > 0.0 and math.isfinite(candidate[c])):
+            return -np.inf
+        ratio += alpha[c] * (math.log(candidate[c]) - math.log(current[c]))
+    return ratio
+
+
+@njit(nogil=True, cache=DISK_CACHE)
+def _tree_log_ratio(current, candidate, offset, size):
+    """Correct the base Beta(K/2, 1/2) law of the block's subclonal fraction."""
+    if size <= 2:
+        return 0.0
+    old_sub = 0.0
+    new_sub = 0.0
+    for c in range(offset + 1, offset + size):
+        old_sub += current[c]
+        new_sub += candidate[c]
+    old_log_q = math.log(old_sub) - math.log(current[offset] + old_sub)
+    new_log_q = math.log(new_sub) - math.log(candidate[offset] + new_sub)
+    return (2 - size) * 0.5 * (new_log_q - old_log_q)
 
 
 @njit(nogil=True, cache=DISK_CACHE)
@@ -877,36 +942,10 @@ def _gaussian_move_route(target, gains, wgd, shares, ll, beta, factor, free, rng
             if not feasible:
                 continue
 
-        if n_clones > 1:
-            log_s0 = math.log(shares[i, 0])
-            logits[0] = 0.0
-            max_logit = 0.0
-            for c in range(1, n_clones):
-                val = (math.log(shares[i, c]) - log_s0) + step * direction[n_gains + c - 1]
-                logits[c] = val
-                if val > max_logit:
-                    max_logit = val
-            sum_exp = 0.0
-            for c in range(n_clones):
-                sum_exp += math.exp(logits[c] - max_logit)
-            lse = max_logit + math.log(sum_exp)
-            ratio = 0.0
-            has_zero = False
-            for c in range(n_clones):
-                log_new = logits[c] - lse
-                prop = math.exp(log_new)
-                cand_shares[c] = prop
-                if prop == 0.0:
-                    has_zero = True
-                ratio += (log_new - math.log(shares[i, c])) * target.alpha[c]
-            if has_zero:
-                ratio = -np.inf
-        else:
-            cand_shares[0] = 1.0
-            ratio = 0.0
-
+        ratio = _propose_shares(shares[i], cand_shares, logits, direction, n_gains, step, target.alpha)
         if ratio == -np.inf:
             continue
+        ratio += _tree_log_ratio(shares[i], cand_shares, np.int64(0), n_clones)
         new_ll = _eval_route_particle_ll(
             target, cand_gains, wgd[i], cand_shares,
             times_buf, dur_buf, raw_mult_buf, state_buf,
@@ -1018,7 +1057,7 @@ def _sample_route_population_numba(target, ancestors, rng):
 
     for i in range(n_init):
         wgd[i] = _draw_one_prior_timing(target, gains[i], rng, mass_buf)
-        if not _draw_one_dirichlet(target.alpha, shares[i], rng):
+        if not _draw_tree_block(shares[i], np.int64(0), n_clones, 1.0, rng):
             return _STATUS_NONFINITE_SHARES, 0.0, gains[:0], wgd[:0], shares[:0]
         v = _eval_route_particle_ll(
             target, gains[i], wgd[i], shares[i],
@@ -1055,7 +1094,7 @@ def _sample_route_population_numba(target, ancestors, rng):
                 any_support = True
         for i in range(half, retry_total):
             wgd2[i] = _draw_one_prior_timing(target, gains2[i], rng, mass_buf)
-            if not _draw_one_dirichlet(target.alpha, shares2[i], rng):
+            if not _draw_tree_block(shares2[i], np.int64(0), n_clones, 1.0, rng):
                 return _STATUS_NONFINITE_SHARES, 0.0, gains[:0], wgd[:0], shares[:0]
             v = _eval_route_particle_ll(
                 target, gains2[i], wgd2[i], shares2[i],
@@ -1263,36 +1302,12 @@ def _gaussian_move_pooled(pooled, gains, shares, ll, beta, factor, rng,
         if math.isnan(cand_t):
             continue
 
-        if n_clones > 1:
-            log_s0 = math.log(shares[i, 0])
-            logits[0] = 0.0
-            max_logit = 0.0
-            for c in range(1, n_clones):
-                val = (math.log(shares[i, c]) - log_s0) + step * direction[c]
-                logits[c] = val
-                if val > max_logit:
-                    max_logit = val
-            sum_exp = 0.0
-            for c in range(n_clones):
-                sum_exp += math.exp(logits[c] - max_logit)
-            lse = max_logit + math.log(sum_exp)
-            ratio = 0.0
-            has_zero = False
-            for c in range(n_clones):
-                log_new = logits[c] - lse
-                prop = math.exp(log_new)
-                cand_shares[c] = prop
-                if prop == 0.0:
-                    has_zero = True
-                ratio += (log_new - math.log(shares[i, c])) * pooled.alpha[c]
-            if has_zero:
-                ratio = -np.inf
-        else:
-            cand_shares[0] = 1.0
-            ratio = 0.0
-
+        ratio = _propose_shares(shares[i], cand_shares, logits, direction, np.int64(1), step, pooled.alpha)
         if ratio == -np.inf:
             continue
+        for k in range(pooled.n_classes):
+            ratio += _tree_log_ratio(shares[i], cand_shares, pooled.class_share_offsets[k],
+                                     pooled.class_share_lengths[k])
         new_ll = _eval_pooled_particle_ll(
             pooled, cand_t, cand_shares,
             gain_buf, block_buf, times_buf, dur_buf, raw_mult_buf, state_buf,
@@ -1335,7 +1350,7 @@ def _pooled_init_block_numba(pooled, gains, shares, ll, rng):
     for i in range(n):
         t_val = rng.random()
         gains[i, 0] = t_val
-        if not _draw_one_dirichlet(pooled.alpha, shares[i], rng):
+        if not _draw_pooled_shares(pooled, shares[i], rng):
             return _STATUS_NONFINITE_SHARES
         v = _eval_pooled_particle_ll(
             pooled, t_val, shares[i],
@@ -1563,16 +1578,14 @@ def _dummy_route_target():
         wgd_probs=_ro([1.0], np.float64),
         wgd_cdf=_ro([1.0], np.float64),
         wgd_log_volumes=_ro([0.0], np.float64),
-        alpha=_ro([1.0], np.float64),
-        np_array=_ro([[0.5, 0.5]], np.float64),
-        np_corr=_ro([1.0, 1.0], np.float64),
-        np_weights=_ro([1.0], np.float64),
-        maj_array=_EMPTY_2D,
-        maj_corr=_EMPTY_1D_F,
-        maj_weights=_EMPTY_1D_F,
-        min_array=_EMPTY_2D,
-        min_corr=_EMPTY_1D_F,
-        min_weights=_EMPTY_1D_F,
+        alpha=_ro([0.5], np.float64),
+        non_phased=PhaseTarget(
+            _ro([[0.5, 0.5]], np.float64), _ro([[-math.log(2.)] * 2], np.float64),
+            _ro([1], np.int64), _ro([[1.0, 1.0]], np.float64),
+            _ro([[0.0, 0.0]], np.float64), _ro([1], np.int64),
+        ),
+        major=_pack_phase(None, 2),
+        minor=_pack_phase(None, 0),
     )
 
 
@@ -1599,7 +1612,7 @@ def ensure_pooled_kernels_compiled():
         dummy = _dummy_route_target()
         pooled = PooledWGDTarget(
             n_classes=1,
-            alpha=_ro([1.0], np.float64),
+            alpha=_ro([0.5], np.float64),
             class_share_offsets=_ro(np.zeros(3, dtype=np.int64), np.int64),
             class_share_lengths=_ro(np.ones(3, dtype=np.int64), np.int64),
             target0=dummy,

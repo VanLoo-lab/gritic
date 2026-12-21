@@ -172,12 +172,8 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
                 combined_width=100,
                 subclone_table=None,
                 sample_purity=0.8,
-                apply_reads_correction=True,
                 min_mutation_alt_count=3,
-                coverage_vaf_quantile=0.9,
-                subclone_fraction_prior=(
-                    gritictimer.DEFAULT_SUBCLONE_FRACTION_PRIOR
-                ),
+                min_mutation_coverage=10,
                 unordered_balanced_route_prior=True,
                 rng=np.random.default_rng(8128),
             )
@@ -224,9 +220,6 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
                 wgd_status=False,
                 wgd_info={},
                 interval_config=gritictimer.DEFAULT_TIMING_INTERVALS,
-                subclone_fraction_prior=(
-                    gritictimer.DEFAULT_SUBCLONE_FRACTION_PRIOR
-                ),
                 unordered_balanced_route_prior=True,
             )
 

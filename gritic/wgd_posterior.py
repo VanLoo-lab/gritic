@@ -40,18 +40,18 @@ class WGDPosterior:
 
 
 class _PooledWGD:
-    """A single uniform gain time and independent Dirichlet shares per class.
+    """A single uniform gain time and independent Dirichlet-tree shares per class.
 
-    Normalizing disjoint blocks of a Dirichlet vector gives independent
-    Dirichlet vectors. The auxiliary block totals integrate out under the prior.
-    This parameterization uses the route sampler's native Dirichlet moves.
+    The pooled simplex uses auxiliary class totals from a half-Dirichlet.
+    Only the normalized shares within a class enter its read likelihood.
+    Classes without subclones need no share coordinates.
     """
     def __init__(self, problems):
         self.problems = tuple(problems)
         if not 1 <= len(self.problems) <= 3 or any(p.n_gains != 1 for p in self.problems):
             raise ValueError("Pooled WGD requires one to three single-gain copy-number classes")
         parameters = [p.alpha for p in self.problems if len(p.alpha) > 1]
-        self.alpha = np.concatenate(parameters) if parameters else np.ones(1)
+        self.alpha = np.concatenate(parameters) if parameters else np.array([0.5])
 
     def class_shares(self, shares):
         offset = 0
@@ -62,9 +62,9 @@ class _PooledWGD:
             else:
                 block = shares[:, offset:offset + size]
                 total = block.sum(axis=1, keepdims=True)
-                # The kernel rejects proposals that underflow to zero. Supply
-                # finite likelihood inputs during their acceptance evaluation.
-                yield np.divide(block, total, where=total > 0, out=np.full_like(block, 1 / size))
+                if not np.all(np.isfinite(total) & (total > 0.0)):
+                    raise ValueError('Invalid pooled class mass')
+                yield block / total
                 offset += size
 
 
@@ -176,6 +176,9 @@ def _rejuvenate(problem, populations, rng):
 def fit_pooled_wgd(problems, rng):
     """Fit a shared clock, returning equal-weight draws and aligned class shares."""
     target = _PooledWGD(problems)
+    for index, problem in enumerate(target.problems):
+        if problem.has_empty_detection_support():
+            raise ValueError(f"Pooled WGD class {index} has zero read support")
     pooled_target = route_smc.compiled_target(target)
     route_smc_numba.ensure_pooled_kernels_compiled()
     populations = []

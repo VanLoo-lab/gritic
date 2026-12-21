@@ -38,7 +38,7 @@ class CliModuleIntegrationTest(unittest.TestCase):
             root = Path(directory)
             cn, mutations = self.write_input_tables(root)
             subclones = root / 'subclones.tsv'
-            subclones.write_text('Cluster\tSubclone_CCF\tSubclone_Fraction\nNULL\t0.5\t0.2\n')
+            subclones.write_text('Cluster\tSubclone_CCF\nNULL\t0.5\n')
             paths = {'--copy-number-table': cn, '--mutation-table': mutations, '--subclone-table': subclones}
             expected = None
             for streamed in (None, *paths):

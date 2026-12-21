@@ -245,10 +245,10 @@ def _problem_work_hint(problem):
     store = getattr(problem, 'mult_probabilities', None)
     groups = 0
     if store is not None:
-        for attr in ('non_phased_array', 'major_array', 'minor_array'):
+        for attr in ('non_phased', 'major', 'minor'):
             arr = getattr(store, attr, None)
             if arr is not None:
-                groups += arr.shape[0]
+                groups += arr.weights.size + arr.depth_weights.size
     return max(1, groups) * max(1, getattr(problem, 'n_gains', 1))
 
 

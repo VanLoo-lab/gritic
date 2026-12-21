@@ -29,7 +29,6 @@ def make_subclonal_gain_sample():
     subclone_table = pd.DataFrame({
         'Cluster': ['subclone-a'],
         'Subclone_CCF': [0.4],
-        'Subclone_Fraction': [0.2],
     })
     return sampletools.Sample(
         mutation_table,
@@ -142,7 +141,7 @@ class SeededSubcloneProcessSampleTest(unittest.TestCase):
         )
 
         self.assertEqual(subclones['Cluster'].tolist(), ['subclone-a'])
-        self.assertEqual(subclones['N_SNVs'].tolist(), [5])
+        self.assertEqual(subclones['Subclone_CCF'].tolist(), [.4])
         gained_routes = routes.loc[
             routes['Segment_ID'].eq('1-1000-1200')
         ]

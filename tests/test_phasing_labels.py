@@ -185,9 +185,9 @@ class PhasingLabelTest(unittest.TestCase):
         self.assertTrue(probability_store.use_major)
         self.assertTrue(probability_store.use_minor)
         self.assertTrue(probability_store.use_non_phased)
-        self.assertEqual(probability_store.major_array.shape[0], 1)
-        self.assertEqual(probability_store.minor_array.shape[0], 1)
-        self.assertEqual(probability_store.non_phased_array.shape[0], 1)
+        self.assertEqual(probability_store.major.probabilities.shape[0], 1)
+        self.assertEqual(probability_store.minor.probabilities.shape[0], 1)
+        self.assertEqual(probability_store.non_phased.probabilities.shape[0], 1)
 
     def test_direct_sample_drop_policy_removes_invalid_rows(self):
         with warnings.catch_warnings(record=True) as caught:

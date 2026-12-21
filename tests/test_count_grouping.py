@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 import pandas as pd
+from scipy.stats import binom
 
 from gritic import sampletools
 
@@ -74,7 +75,7 @@ def build_group_bundle(mutation_table, sex=None):
             sex,
         )
     )
-    count_likelihoods = sampletools.build_count_group_likelihood_table(
+    count_likelihoods, detection = sampletools.build_count_group_likelihood_table(
         count_groups,
         phase_groups,
         segment_groups,
@@ -82,8 +83,10 @@ def build_group_bundle(mutation_table, sex=None):
         segment_contexts,
         purity=0.8,
         subclone_table=None,
+        min_alt=3,
     )
     return grouped_mutations, {
+        'detection': detection,
         'count_group_table': count_groups,
         'phase_group_table': phase_groups,
         'segment_group_table': segment_groups,
@@ -93,30 +96,6 @@ def build_group_bundle(mutation_table, sex=None):
     }
 
 
-class FrequencyWeightedQuantileTest(unittest.TestCase):
-    def test_matches_expanded_numpy_linear_quantile_bit_for_bit(self):
-        rng = np.random.default_rng(419_021)
-        quantiles = [0.0, 0.1, 0.5, 0.9, 1.0]
-        for size in range(1, 24):
-            values = rng.random(size)
-            frequencies = rng.integers(
-                1,
-                25,
-                size=size,
-                dtype=np.int64,
-            )
-            expanded = np.repeat(values, frequencies)
-            for quantile in quantiles:
-                with self.subTest(size=size, quantile=quantile):
-                    expected = np.quantile(expanded, quantile)
-                    actual = sampletools.frequency_weighted_quantile(
-                        values,
-                        frequencies,
-                        quantile,
-                    )
-                    self.assertEqual(actual, expected)
-
-
 class SegmentCountGroupingTest(unittest.TestCase):
     def make_segment(self, mutation_table):
         return sampletools.Segment(
@@ -124,7 +103,6 @@ class SegmentCountGroupingTest(unittest.TestCase):
             None,
             purity=0.8,
             sex=None,
-            apply_reads_correction=True,
             _validated=True,
         )
 
@@ -213,38 +191,16 @@ class SegmentCountGroupingTest(unittest.TestCase):
         ].sort_index()
         pd.testing.assert_series_equal(first_map, second_map)
 
-    def test_weighted_coverage_summary_matches_expanded_rows(self):
-        mutation_table = make_repeated_segment_table()
-        segment = self.make_segment(mutation_table)
-        vaf = mutation_table['Tumor_Alt_Count'] / (
-            mutation_table['Tumor_Alt_Count']
-            + mutation_table['Tumor_Ref_Count']
-        )
-        high_rows = vaf > np.quantile(vaf, 0.9) - 0.01
-        expected_coverage = (
-            mutation_table.loc[high_rows, 'Tumor_Alt_Count']
-            + mutation_table.loc[high_rows, 'Tumor_Ref_Count']
-        ).mean()
-
-        self.assertEqual(
-            segment.highest_vaf_average_coverage,
-            expected_coverage,
-        )
-
-    def test_group_weighted_likelihood_matches_expanded_group_rows(self):
-        segment = self.make_segment(make_repeated_segment_table())
-        store = segment.multiplicity_probabilities
-        state = np.array([0.37, 0.63])
-        expanded_probabilities = np.repeat(
-            store.combined_array,
-            store.combined_weights,
-            axis=0,
-        )
-        expected = np.log(
-            expanded_probabilities @ state + 2.2e-300
-        ).sum()
-
-        self.assertAlmostEqual(store.evaluate_likelihood(state), expected)
+    def test_grouped_likelihood_matches_expanded_reads(self):
+        table = make_repeated_segment_table()
+        segment = self.make_segment(table)
+        combined = segment.multiplicity_probabilities.combined
+        mix = np.array([[.2, .8], [.7, .3]])
+        raw = binom.pmf(table.Tumor_Alt_Count.to_numpy()[:, None], 20, [2/7, 4/7])
+        normalized = raw / raw.sum(axis=1, keepdims=True)
+        expected = np.log(normalized @ mix.T).sum(axis=0)
+        expected -= len(table) * np.log(mix @ binom.sf(2, 20, [2/7, 4/7]))
+        np.testing.assert_allclose(combined.log_likelihood(mix), expected)
 
 
 class SampleWideCountGroupingTest(unittest.TestCase):
@@ -264,20 +220,16 @@ class SampleWideCountGroupingTest(unittest.TestCase):
                 None,
                 purity=0.8,
                 sex=None,
-                apply_reads_correction=True,
                 _validated=True,
                 _sample_group_tables=tables,
             ))
 
         first, second = segments
-        self.assertNotEqual(
-            first.highest_vaf_average_coverage,
-            second.highest_vaf_average_coverage,
-        )
-        self.assertFalse(np.allclose(
-            first.alt_count_correction_factors,
-            second.alt_count_correction_factors,
-        ))
+        a = first.multiplicity_probabilities.combined
+        b = second.multiplicity_probabilities.combined
+        np.testing.assert_array_equal(a.tails, b.tails)
+        np.testing.assert_array_equal(a.depth_weights, [1, 99])
+        np.testing.assert_array_equal(b.depth_weights, [99, 1])
         probability_columns = ['Log_Prob_Mult_1', 'Log_Prob_Mult_2']
         pd.testing.assert_frame_equal(
             first.count_group_table[

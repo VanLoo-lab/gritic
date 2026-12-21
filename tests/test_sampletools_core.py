@@ -6,7 +6,7 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
-from scipy.stats import binom, poisson
+from scipy.stats import binom
 
 from gritic import dataloader, sampletools
 
@@ -104,129 +104,18 @@ class MajorCopyNumberModeTest(unittest.TestCase):
             sampletools.get_major_cn_mode(sample)
 
 
-class MultProbabilityStoreTest(unittest.TestCase):
-    def test_constructor_tracks_phase_availability_and_mutation_count(self):
-        major = np.array([[0.2, 0.8], [0.6, 0.4]])
-        store = sampletools.MultProbabilityStore(
-            {
-                'Non_Phased': None,
-                'Major': major,
-                'Minor': None,
-                'All': major,
-            },
-            {
-                'Non_Phased': None,
-                'Major': np.ones(2),
-                'Minor': None,
-                'All': np.ones(2),
-            },
-            {
-                'Non_Phased': None,
-                'Major': np.ones(2, dtype=np.int64),
-                'Minor': None,
-                'All': np.ones(2, dtype=np.int64),
-            },
-            major_cn=2,
-            minor_cn=0,
-            n_subclones=0,
-        )
+class PhaseDataTest(unittest.TestCase):
+    def test_phase_frequency_and_width_must_agree(self):
+        for tails, counts in [([[0.]], [2]), ([[0., 0.]], [1]), ([[0., 0.]], [-1])]:
+            with self.subTest(tails=tails, counts=counts), self.assertRaises(ValueError):
+                sampletools.PhaseData(np.log([[.8, .2]]), [2], tails, counts)
 
-        self.assertFalse(store.use_non_phased)
-        self.assertTrue(store.use_major)
-        self.assertFalse(store.use_minor)
-        self.assertEqual(store.n_mutations, 2)
-
-    def test_constructor_checks_probability_and_correction_dimensions(self):
-        with self.assertRaises(AssertionError):
-            sampletools.MultProbabilityStore(
-                {
-                    'Non_Phased': np.ones((2, 3)),
-                    'Major': None,
-                    'Minor': None,
-                    'All': np.ones((2, 3)),
-                },
-                {
-                    'Non_Phased': np.ones(2),
-                    'Major': None,
-                    'Minor': None,
-                    'All': np.ones(3),
-                },
-                {
-                    'Non_Phased': np.ones(2, dtype=np.int64),
-                    'Major': None,
-                    'Minor': None,
-                    'All': np.ones(2, dtype=np.int64),
-                },
-                major_cn=3,
-                minor_cn=0,
-                n_subclones=0,
-            )
-
-    def test_subclonal_correction_is_weighted_by_phase_mutation_counts(self):
-        store = sampletools.MultProbabilityStore(
-            {
-                'Non_Phased': np.full((2, 4), 0.25),
-                'Major': np.full((1, 4), 0.25),
-                'Minor': np.full((3, 3), 1 / 3),
-                'All': np.full((6, 4), 0.25),
-            },
-            {
-                'Non_Phased': np.array([0.1, 0.2, 0.3, 0.4]),
-                'Major': np.array([0.2, 0.4, 0.6, 0.8]),
-                'Minor': np.array([0.25, 0.45, 0.65]),
-                'All': np.ones(4),
-            },
-            {
-                'Non_Phased': np.ones(2, dtype=np.int64),
-                'Major': np.ones(1, dtype=np.int64),
-                'Minor': np.ones(3, dtype=np.int64),
-                'All': np.ones(6, dtype=np.int64),
-            },
-            major_cn=2,
-            minor_cn=1,
-            n_subclones=2,
-        )
-        subclones = pd.DataFrame(index=[0, 1])
-
-        correction = store.get_subclonal_correction_array(subclones)
-
-        non_phased = np.array([0.1, 0.3, 0.4])
-        major = np.array([0.2, 0.6, 0.8])
-        minor = np.array([0.25, 0.45, 0.65])
-        expected = (2 * non_phased + major + 3 * minor) / 6
-        np.testing.assert_allclose(correction, expected)
-
-    def test_scalar_likelihood_clips_and_normalizes_state(self):
-        combined = np.array([[0.2, 0.8], [0.9, 0.1]])
-        store = sampletools.MultProbabilityStore(
-            {
-                'Non_Phased': combined,
-                'Major': None,
-                'Minor': None,
-                'All': combined,
-            },
-            {
-                'Non_Phased': np.ones(2),
-                'Major': None,
-                'Minor': None,
-                'All': np.ones(2),
-            },
-            {
-                'Non_Phased': np.ones(2, dtype=np.int64),
-                'Major': None,
-                'Minor': None,
-                'All': np.ones(2, dtype=np.int64),
-            },
-            major_cn=2,
-            minor_cn=0,
-            n_subclones=0,
-        )
-        state = np.array([-2.0, 2.0])
-
-        likelihood = store.evaluate_likelihood(state)
-
-        self.assertAlmostEqual(likelihood, np.log(0.8) + np.log(0.1))
-        np.testing.assert_array_equal(state, [-2.0, 2.0])
+    def test_standalone_segment_enforces_read_filters(self):
+        rows = make_segment_mutation_table()
+        for ref, alt in [(17, 2), (6, 3)]:
+            rows.loc[0, ['Tumor_Ref_Count', 'Tumor_Alt_Count']] = [ref, alt]
+            with self.assertRaisesRegex(ValueError, 'threshold'):
+                sampletools.Segment(rows, None, purity=.8, sex=None)
 
 
 class SegmentDeterministicBehaviorTest(unittest.TestCase):
@@ -248,7 +137,7 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
                 rows['Tumor_Ref_Count'] = depth - np.array(alts)
                 rows['Phasing'] = 'minor'
                 segment = sampletools.Segment(
-                    rows, None, purity=1., sex=None, apply_reads_correction=False,
+                    rows, None, purity=1., sex=None, min_mutation_alt_count=0,
                 )
                 observed = segment.multiplicity_probabilities.evaluate_likelihood_array(states)
                 log_pmf = binom.logpmf(np.array(alts)[:, None], depth, [0.2, 0.4])
@@ -274,7 +163,7 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
             None,
             purity=0.8,
             sex=None,
-            apply_reads_correction=False,
+            min_mutation_alt_count=0,
             _validated=True,
         )
 
@@ -282,12 +171,7 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
         self.assertEqual(segment.n_mutations, 3)
         self.assertEqual(segment.width, 100)
         self.assertEqual(segment.get_n_subclones(), 0)
-        np.testing.assert_array_equal(segment.sample_clone_fractions, [1])
-        np.testing.assert_array_equal(
-            segment.all_possible_clonal_multiplicities,
-            [1, 2],
-        )
-        self.assertEqual(segment.get_multiplicity_names(), ['Mult_1', 'Mult_2'])
+        np.testing.assert_allclose(segment.state_vafs, [2/7, 4/7])
 
         probability_columns = ['Log_Prob_Mult_1', 'Log_Prob_Mult_2']
         np.testing.assert_allclose(
@@ -295,44 +179,32 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
             1.0,
         )
         store = segment.multiplicity_probabilities
-        self.assertEqual(store.non_phased_array.shape, (1, 2))
-        self.assertEqual(store.major_array.shape, (1, 2))
-        self.assertEqual(store.minor_array.shape, (1, 1))
-        self.assertEqual(store.combined_array.shape, (3, 2))
+        self.assertEqual(store.non_phased.probabilities.shape, (1, 2))
+        self.assertEqual(store.major.probabilities.shape, (1, 2))
+        self.assertEqual(store.minor.probabilities.shape, (1, 1))
+        self.assertEqual(store.combined.probabilities.shape, (3, 2))
         np.testing.assert_array_equal(
-            store.reads_correction_combined_array,
-            [1.0, 1.0],
+            store.combined.tails,
+            [[1.0, 1.0]],
         )
-        np.testing.assert_array_equal(store.combined_weights, [1, 1, 1])
+        np.testing.assert_array_equal(store.combined.weights, [1, 1, 1])
 
-    def test_subclones_extend_names_multiplicities_and_clone_fractions(self):
+    def test_subclones_extend_names_multiplicities_and_vafs(self):
         subclones = pd.DataFrame({
             'Cluster': ['c1', 'c2'],
             'Subclone_CCF': [0.6, 0.25],
-            'Subclone_Fraction': [0.2, 0.3],
         })
         segment = sampletools.Segment(
             make_segment_mutation_table(),
             subclones,
             purity=0.8,
             sex=None,
-            apply_reads_correction=False,
+            min_mutation_alt_count=0,
             _validated=True,
         )
 
         self.assertEqual(segment.n_subclones, 2)
-        np.testing.assert_allclose(
-            segment.sample_clone_fractions,
-            [0.5, 0.2, 0.3],
-        )
-        np.testing.assert_allclose(
-            segment.all_possible_subclonal_multiplicities,
-            [0.6, 0.25],
-        )
-        self.assertEqual(
-            segment.get_multiplicity_names(),
-            ['Mult_1', 'Mult_2', 'Subclone_0', 'Subclone_1'],
-        )
+        np.testing.assert_allclose(segment.state_vafs, np.array([1., 2., .6, .25]) * 2 / 7)
         probability_columns = [
             'Log_Prob_Mult_1',
             'Log_Prob_Mult_2',
@@ -344,22 +216,20 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
             1.0,
         )
 
-    def test_probability_and_detection_correction_match_closed_form_values(self):
+    def test_probability_and_detection_tail_match_closed_form_values(self):
         segment = sampletools.Segment(
             make_segment_mutation_table(),
             None,
             purity=0.8,
             sex=None,
-            apply_reads_correction=True,
             min_mutation_alt_count=3,
-            coverage_vaf_quantile=0.9,
             _validated=True,
         )
         # total CN=3, normal CN=2, purity=.8 gives one-copy VAF 2/7.
         multiplicity_vafs = np.array([2.0 / 7.0, 4.0 / 7.0])
-        expected_corrections = poisson.sf(2, 20 * multiplicity_vafs)
+        expected_corrections = binom.sf(2, 20, multiplicity_vafs)
         np.testing.assert_allclose(
-            segment.get_reads_correction_array('all'),
+            segment.multiplicity_probabilities.combined.tails[0],
             expected_corrections,
         )
 
@@ -395,72 +265,6 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
                 sex=None,
                 _validated=True,
             )
-
-    def test_mutation_rate_applies_multiplicity_and_read_corrections(self):
-        segment = sampletools.Segment.__new__(sampletools.Segment)
-        segment.major_cn = 2
-        segment.n_subclones = 1
-        segment.n_mutations = 50
-        segment.width = 100
-        segment.multiplicity_probabilities = types.SimpleNamespace(
-            reads_correction_combined_array=np.array([1.0, 0.5, 0.25]),
-        )
-
-        with mock.patch.object(
-            sampletools.multiplicityoptimiser,
-            'unconstrained_mult_optimisation',
-            return_value=np.array([0.5, 0.25, 0.25]),
-        ) as optimizer:
-            mutation_rate = segment.get_mutation_rate()
-
-        optimizer.assert_called_once_with(
-            segment.multiplicity_probabilities, 1, rng=None,
-        )
-        self.assertEqual(mutation_rate, 1.25)
-
-    def test_mutation_rate_is_nan_when_optimisation_fails(self):
-        segment = sampletools.Segment.__new__(sampletools.Segment)
-        segment.major_cn = 1
-        segment.n_subclones = 0
-        segment.n_mutations = 10
-        segment.width = 100
-        segment.multiplicity_probabilities = object()
-
-        with mock.patch.object(
-            sampletools.multiplicityoptimiser,
-            'unconstrained_mult_optimisation',
-            return_value=None,
-        ):
-            self.assertTrue(np.isnan(segment.get_mutation_rate()))
-
-    def test_mutation_rate_is_finite_when_inverse_detection_overflows(self):
-        mutations = make_segment_mutation_table(phasing=(np.nan,)).assign(
-            Segment_Start=0, Segment_End=10_000, Major_CN=1, Minor_CN=1,
-            Tumor_Ref_Count=480, Tumor_Alt_Count=500,
-        )
-        segment = sampletools.Segment(mutations, None, purity=0.1, sex=None, min_mutation_alt_count=500)
-        detection = segment.multiplicity_probabilities.reads_correction_combined_array.item()
-        self.assertGreater(detection, 0.0)
-        self.assertLess(detection, 1.0 / np.finfo(float).max)
-        # With one mutation of multiplicity one, scaling by width first gives a finite reference.
-        expected = (1.0 / segment.width) / detection
-        self.assertTrue(np.isfinite(expected))
-        with np.errstate(over='raise', divide='raise', invalid='raise'):
-            rate = segment.get_info_dict(rng=np.random.default_rng(5))['Mutation_Rate']
-        np.testing.assert_allclose(rate, expected, rtol=2e-13, atol=0.0)
-
-    def test_mutation_rate_uses_zero_detection_only_for_occupied_states(self):
-        segment = sampletools.Segment.__new__(sampletools.Segment)
-        segment.major_cn, segment.n_subclones = 2, 0
-        segment.n_mutations, segment.width = 1, 100
-        segment.multiplicity_probabilities = types.SimpleNamespace(
-            reads_correction_combined_array=np.array([0.0, 0.5]),
-        )
-        for proportions, expected in (([0.0, 1.0], 0.04), ([0.5, 0.5], np.inf)):
-            with self.subTest(proportions=proportions), mock.patch.object(
-                sampletools.multiplicityoptimiser, 'unconstrained_mult_optimisation', return_value=np.array(proportions),
-            ), np.errstate(divide='raise', invalid='raise'):
-                np.testing.assert_allclose(segment.get_mutation_rate(), expected)
 
 
 class SampleTableHelperTest(unittest.TestCase):
@@ -513,45 +317,3 @@ class SampleTableHelperTest(unittest.TestCase):
             sorted_table['value'].tolist(),
             ['one-early', 'one-late', 'two', 'x'],
         )
-
-    def test_subclone_formatting_filters_and_adds_rounded_snv_counts(self):
-        sample = sampletools.Sample.__new__(sampletools.Sample)
-        sample.clip_subclone_ccf = False
-        sample.min_subclone_ccf = 0.01
-        sample.max_subclone_ccf = 0.9
-        sample.min_subclone_fraction = 0.1
-        sample.mutation_table = pd.DataFrame(index=range(11))
-        subclones = pd.DataFrame({
-            'Cluster': ['high', 'low'],
-            'Subclone_CCF': [0.7, 0.3],
-            'Subclone_Fraction': [0.3, 0.2],
-        })
-
-        formatted = sample.format_subclone_table(subclones)
-
-        self.assertEqual(
-            formatted.columns.tolist(),
-            ['Cluster', 'Subclone_CCF', 'Subclone_Fraction', 'N_SNVs'],
-        )
-        self.assertEqual(formatted['Cluster'].tolist(), ['high', 'low'])
-        self.assertEqual(formatted['N_SNVs'].tolist(), [3, 2])
-
-    def test_subclone_formatting_returns_none_when_every_clone_is_filtered(self):
-        sample = sampletools.Sample.__new__(sampletools.Sample)
-        sample.clip_subclone_ccf = False
-        sample.min_subclone_ccf = 0.01
-        sample.max_subclone_ccf = 0.9
-        sample.min_subclone_fraction = 0.1
-        sample.mutation_table = pd.DataFrame(index=range(10))
-        subclones = pd.DataFrame({
-            'Cluster': ['too-high'],
-            'Subclone_CCF': [0.95],
-            'Subclone_Fraction': [0.2],
-        })
-
-        self.assertIsNone(sample.format_subclone_table(subclones))
-        self.assertIsNone(sample.format_subclone_table(None))
-
-
-if __name__ == '__main__':
-    unittest.main()

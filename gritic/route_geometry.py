@@ -58,13 +58,11 @@ class RouteProblem:
     empirical times even when the particular route has no marked WGD nodes.
     """
 
-    def __init__(self, route, mult_probabilities, alpha, wgd_timing_distribution):
+    def __init__(self, route, mult_probabilities, wgd_timing_distribution):
         self.route = route
         self.mult_probabilities = mult_probabilities
-        self.alpha = np.asarray(alpha, dtype=float)
-        if (self.alpha.ndim != 1 or self.alpha.size == 0
-                or not np.all(np.isfinite(self.alpha) & (self.alpha > 0))):
-            raise ValueError("Clone-share Dirichlet parameters must be finite and positive")
+        # Base measure for log-ratio proposals. The actual prior splits twice.
+        self.alpha = np.full(mult_probabilities.n_subclones + 1, 0.5)
         if route.wgd_status:
             empirical = (wgd_timing_distribution if isinstance(wgd_timing_distribution, EmpiricalWGD)
                          else EmpiricalWGD(wgd_timing_distribution))
@@ -145,8 +143,15 @@ class RouteProblem:
             if p >= 0:
                 low = np.where(before[:, p] == before[:, i], gains[:, p], low)
             gains[:, i] = low + (high - low) * fractions[:, i]
-        shares = (rng.dirichlet(self.alpha, size=n) if self.alpha.size > 1
-                  else np.ones((n, 1)))
+        shares = np.ones((n, self.alpha.size))
+        if self.alpha.size > 1:
+            masses = rng.dirichlet(self.alpha[:2], size=n)
+            shares[:, 0] = masses[:, 0]
+            shares[:, 1:] = masses[:, 1:]
+            if self.alpha.size > 2:
+                shares[:, 1:] *= rng.dirichlet(self.alpha[1:], size=n)
+            if not np.all(np.isfinite(shares) & (shares > 0)):
+                raise FloatingPointError('Invalid Dirichlet-tree prior draw')
         return gains, wgd, shares
 
     def free_gains(self, wgd):

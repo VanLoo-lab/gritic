@@ -18,35 +18,34 @@ from gritic import (
     wgd_posterior,
 )
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
+from tests.smc_stores import mult_store
 
 
 def _make_mult_store(major_cn, minor_cn, n_subclones=0, *, phased=False, n_groups=12, seed=0):
     rng = np.random.default_rng(seed)
-    n_np = major_cn + n_subclones
-    np_arr = rng.dirichlet(np.ones(n_np) * 1.5, size=n_groups)
-    np_corr = np.linspace(0.75, 1.0, n_np)
-    np_weights = rng.integers(1, 4, size=n_groups, dtype=np.int64)
+    n_major = max(4, n_groups // 2) if phased else 0
+    n_minor = n_major if minor_cn else 0
+    width = major_cn + n_subclones
+    rows = rng.dirichlet(np.full(width, 1.5), size=n_groups + n_major + n_minor)
+    weights = rng.integers(1, 4, size=len(rows), dtype=np.int64)
+    tails = np.array([np.linspace(.75, .9, width), np.linspace(.9, 1., width)])
 
-    maj_arr = maj_corr = maj_weights = None
-    min_arr = min_corr = min_weights = None
-    if phased and major_cn > 0:
-        n_maj = major_cn + n_subclones
-        maj_arr = rng.dirichlet(np.ones(n_maj) * 1.5, size=max(4, n_groups // 2))
-        maj_corr = np.linspace(0.8, 1.0, n_maj)
-        maj_weights = rng.integers(1, 3, size=maj_arr.shape[0], dtype=np.int64)
-    if phased and minor_cn > 0:
-        n_min = minor_cn + n_subclones
-        min_arr = rng.dirichlet(np.ones(n_min) * 1.5, size=max(4, n_groups // 2))
-        min_corr = np.linspace(0.8, 1.0, n_min)
-        min_weights = rng.integers(1, 3, size=min_arr.shape[0], dtype=np.int64)
+    def phase_data(start, end, clonal_width):
+        if start == end:
+            return None
+        cols = np.r_[:clonal_width, major_cn:width]
+        reads = rows[start:end, cols]
+        reads /= reads.sum(axis=1, keepdims=True)
+        depths = np.arange(start, end) % 2
+        counts = [weights[start:end][depths == d].sum() for d in range(2)]
+        return sampletools.PhaseData(np.log(reads), weights[start:end], np.log(tails[:, cols]), counts)
 
+    unphased = phase_data(0, n_groups, major_cn)
+    major = phase_data(n_groups, n_groups + n_major, major_cn)
+    minor = phase_data(n_groups + n_major, len(rows), minor_cn)
+    combined = phase_data(0, len(rows), major_cn)
     return sampletools.MultProbabilityStore(
-        {'Non_Phased': np_arr, 'Major': maj_arr, 'Minor': min_arr, 'All': np_arr},
-        {'Non_Phased': np_corr, 'Major': maj_corr, 'Minor': min_corr, 'All': np_corr},
-        {'Non_Phased': np_weights, 'Major': maj_weights, 'Minor': min_weights, 'All': np_weights},
-        major_cn,
-        minor_cn,
-        n_subclones,
+        unphased, major, minor, combined, major_cn, minor_cn, n_subclones,
         segment_id=f'seg_{major_cn}_{minor_cn}_{n_subclones}_{int(phased)}',
     )
 
@@ -75,14 +74,13 @@ def _eval_compiled_route_ll_batch(target, gains, wgd, shares):
 
 
 def _make_pooled_wgd_problems(minor_cns=(0, 1, 2), n_subclones=1, phased=False, n_groups=16, seed=10):
-    alpha = np.array([1.8] + [1.2] * n_subclones) if n_subclones else np.ones(1)
     problems = []
     for idx, minor_cn in enumerate(minor_cns):
         pseudo_minor = 0 if minor_cn == 2 else minor_cn
         store = _make_mult_store(2, pseudo_minor, n_subclones, phased=phased, n_groups=n_groups, seed=seed + idx)
         clf = gritictimer.RouteClassifier(2, pseudo_minor, False, 'No_WGD', rng=np.random.default_rng(idx + 1))
         route, = clf.routes.values()
-        problems.append(RouteProblem(route, store, alpha, None))
+        problems.append(RouteProblem(route, store, None))
     return problems
 
 
@@ -120,7 +118,6 @@ def _make_wgd_sample_with_complex_segments(seed=7):
     subclone_table = pd.DataFrame({
         'Cluster': ['subclone-1'],
         'Subclone_CCF': [0.4],
-        'Subclone_Fraction': [0.15],
     })
     return sampletools.Sample(
         mutation_table,
@@ -136,7 +133,7 @@ class RouteSMCNumbaTest(unittest.TestCase):
     def test_cut_group_volume_and_cumulative_probabilities(self):
         classifier = gritictimer.RouteClassifier(5, 5, True, 'Default')
         route = next(r for r in classifier.routes.values() if r.short_id == 'd096f8f23')
-        problem = RouteProblem(route, _make_mult_store(5, 5), [1.], EmpiricalWGD([.2, .5]))
+        problem = RouteProblem(route, _make_mult_store(5, 5), EmpiricalWGD([.2, .5]))
         target = route_smc_numba.build_route_target(problem)
 
         # The four cut volumes in this group are (1, 12, 6, 12) / 48.
@@ -183,12 +180,11 @@ class RouteSMCNumbaTest(unittest.TestCase):
         for idx, (major_cn, minor_cn, wgd_flag, n_sub, phased) in enumerate(cases):
             with self.subTest(major=major_cn, minor=minor_cn, wgd=wgd_flag, sub=n_sub, phased=phased):
                 store = _make_mult_store(major_cn, minor_cn, n_sub, phased=phased, n_groups=15, seed=idx + 1)
-                alpha = np.array([1.8] + [1.1] * n_sub) if n_sub else np.ones(1)
                 clf = gritictimer.RouteClassifier(
                     major_cn, minor_cn, wgd_flag, 'Default', rng=np.random.default_rng(idx + 1),
                 )
                 route = next(iter(clf.routes.values()))
-                problem = RouteProblem(route, store, alpha, wgd_dist if wgd_flag else None)
+                problem = RouteProblem(route, store, wgd_dist if wgd_flag else None)
                 target = route_smc_numba.build_route_target(problem)
                 gains, wgd, shares = problem.draw_prior(40, np.random.default_rng(idx + 100))
                 ll_py = problem.log_likelihood(gains, wgd, shares)
@@ -196,19 +192,10 @@ class RouteSMCNumbaTest(unittest.TestCase):
                 np.testing.assert_allclose(ll_nb, ll_py, rtol=1e-12, atol=1e-11)
 
     def test_compiled_route_likelihood_zero_detectable_returns_neg_inf(self):
-        arr = np.array([[0.7, 0.3], [0.2, 0.8]], dtype=np.float64)
-        # Detection probability is zero for multiplicity 1 and nonzero for multiplicity 2.
-        corr = np.array([0.0, 1.0], dtype=np.float64)
-        weights = np.array([2, 3], dtype=np.int64)
-        store = sampletools.MultProbabilityStore(
-            {'Non_Phased': arr, 'Major': None, 'Minor': None, 'All': arr},
-            {'Non_Phased': corr, 'Major': None, 'Minor': None, 'All': corr},
-            {'Non_Phased': weights, 'Major': None, 'Minor': None, 'All': weights},
-            2, 0, 0,
-        )
+        store = mult_store([[0., 1.]], [5], 2, 0, tails=[0., 1.])
         clf = gritictimer.RouteClassifier(2, 0, False, 'No_WGD', rng=np.random.default_rng(1))
         route, = clf.routes.values()
-        problem = RouteProblem(route, store, np.ones(1), None)
+        problem = RouteProblem(route, store, None)
         target = route_smc_numba.build_route_target(problem)
         # At gain time 0.0, pre-gain duration is 0 so only multiplicity 1 has mass -> detectable == 0.
         gains = np.array([[0.0], [0.5]], dtype=np.float64)
@@ -220,29 +207,21 @@ class RouteSMCNumbaTest(unittest.TestCase):
         self.assertEqual(ll_nb[0], -np.inf)
         np.testing.assert_allclose(ll_nb[1], ll_py[1], rtol=1e-12, atol=1e-11)
 
-    def test_route_likelihood_is_invariant_to_subnormal_detection_scale(self):
+    def test_route_likelihood_with_tiny_positive_and_underflowed_tails(self):
         clf = gritictimer.RouteClassifier(2, 0, False, 'No_WGD', rng=np.random.default_rng(1))
         route, = clf.routes.values()
         gains = np.array([[0.0], [0.5], [1.0]])
         wgd = np.full(3, np.nan)
         shares = np.ones((3, 1))
-        reads = np.array([[0.25, 0.75]])
-        weights = np.ones(1, dtype=np.int64)
-        # At gain time 0.5 the two multiplicities have branch lengths 1 and 0.5.
-        # Their detection factors (0.5 and 1) give them equal detectable mass.
-        # At either endpoint only one multiplicity has mass.
-        expected = np.log([0.25, 0.5, 0.75])
-        for scale in (1.0, 1e-310):
-            with self.subTest(scale=scale):
-                correction = scale * np.array([0.5, 1.0])
-                store = sampletools.MultProbabilityStore(
-                    {'Non_Phased': reads, 'Major': None, 'Minor': None, 'All': reads},
-                    {'Non_Phased': correction, 'Major': None, 'Minor': None, 'All': correction},
-                    {'Non_Phased': weights, 'Major': None, 'Minor': None, 'All': weights},
-                    2, 0, 0,
-                )
-                problem = RouteProblem(route, store, np.ones(1), None)
+        # A 2+0 gain at the midpoint leaves clonal mass (2/3, 1/3).
+        for log_scale in (0., -714., -1200.):
+            with self.subTest(log_scale=log_scale):
+                phase = sampletools.PhaseData(np.log([[.25, .75]]), [1],
+                                              np.log([[.5, 1.]]) + log_scale, [1])
+                store = sampletools.MultProbabilityStore(phase, None, None, phase, 2, 0, 0)
+                problem = RouteProblem(route, store, None)
                 target = route_smc_numba.build_route_target(problem)
+                expected = np.log([.5, .625, .75]) - log_scale
                 np.testing.assert_allclose(problem.log_likelihood(gains, wgd, shares), expected,
                                            rtol=1e-12, atol=0.)
                 np.testing.assert_allclose(_eval_compiled_route_ll_batch(target, gains, wgd, shares),
@@ -283,13 +262,10 @@ class RouteSMCNumbaTest(unittest.TestCase):
         ]):
             store = _make_mult_store(maj, min_, n_sub, phased=phased, n_groups=8, seed=idx + 20)
             # Simulate read-only pandas CoW weights array.
-            ro_weights = store.non_phased_weights.view()
-            ro_weights.flags.writeable = False
-            store.non_phased_weights = ro_weights
-            alpha = np.array([1.8] + [1.1] * n_sub) if n_sub else np.ones(1)
+            store.non_phased.weights.flags.writeable = False
             clf = gritictimer.RouteClassifier(maj, min_, wgd_flag, 'Default', rng=np.random.default_rng(idx + 1))
             for route in clf.routes.values():
-                problem = RouteProblem(route, store, alpha, wgd_dist if wgd_flag else None)
+                problem = RouteProblem(route, store, wgd_dist if wgd_flag else None)
                 route_smc.sample_population(problem, 64, np.random.default_rng(idx + 50))
                 break
 
@@ -312,28 +288,20 @@ class RouteSMCNumbaTest(unittest.TestCase):
 
     def test_malformed_probability_rows_raise_value_error(self):
         store = _make_mult_store(2, 0, 0, n_groups=5, seed=3)
-        store.non_phased_array[0, 0] += 0.25
+        store.non_phased.probabilities[0, 0] += 0.25
         clf = gritictimer.RouteClassifier(2, 0, False, 'No_WGD', rng=np.random.default_rng(1))
         route, = clf.routes.values()
-        problem = RouteProblem(route, store, np.ones(1), None)
+        problem = RouteProblem(route, store, None)
         with self.assertRaisesRegex(ValueError, 'Every grouped read likelihood must sum to one'):
             route_smc.sample_population(problem, 64, np.random.default_rng(1))
 
     def test_unresolved_route_error_and_batch_marking(self):
-        # Create a 2+0 route where every draw has zero detectable state (all corrections 0).
-        arr = np.full((6, 2), 0.5, dtype=np.float64)
-        zero_corr = np.zeros(2, dtype=np.float64)
-        weights = np.ones(6, dtype=np.int64)
-        bad_store = sampletools.MultProbabilityStore(
-            {'Non_Phased': arr, 'Major': None, 'Minor': None, 'All': arr},
-            {'Non_Phased': zero_corr, 'Major': None, 'Minor': None, 'All': zero_corr},
-            {'Non_Phased': weights, 'Major': None, 'Minor': None, 'All': weights},
-            2, 0, 0, segment_id='UNRES_SEG',
-        )
+        # All depths in this test have zero detection probability.
+        bad_store = mult_store([[.5, .5]], [6], 2, 0, tails=[0., 0.], segment_id='UNRES_SEG')
         good_store = _make_mult_store(2, 0, 0, n_groups=6, seed=4)
         clf_bad = gritictimer.RouteClassifier(2, 0, False, 'No_WGD', rng=np.random.default_rng(1))
         bad_route, = clf_bad.routes.values()
-        bad_problem = RouteProblem(bad_route, bad_store, np.ones(1), None)
+        bad_problem = RouteProblem(bad_route, bad_store, None)
         with self.assertRaises(route_smc.UnresolvedRouteFitError) as ctx:
             route_smc.sample_population(bad_problem, 64, np.random.default_rng(1))
         self.assertIn(str(9 * 8 * 64), str(ctx.exception))
@@ -355,14 +323,13 @@ class RouteSMCNumbaTest(unittest.TestCase):
     def test_solve_routes_thread_count_bit_for_bit_determinism(self):
         wgd_dist = EmpiricalWGD(np.linspace(0.3, 0.5, 128))
         store = _make_mult_store(3, 1, 1, phased=True, n_groups=14, seed=11)
-        alpha = np.array([1.8, 1.2])
 
         outputs = {}
         for threads in self.thread_counts:
             numba.set_num_threads(threads)
             clf = gritictimer.RouteClassifier(3, 1, True, 'Default', rng=np.random.default_rng(7))
             problems = {
-                key: RouteProblem(route, store, alpha, wgd_dist)
+                key: RouteProblem(route, store, wgd_dist)
                 for key, route in sorted(clf.routes.items())
             }
             weights = [(key, clf.get_route_prior_weight(clf.routes[key])) for key in problems]
@@ -397,7 +364,6 @@ class RouteSMCNumbaTest(unittest.TestCase):
         subclones = pd.DataFrame({
             'Cluster': ['sub-1'],
             'Subclone_CCF': [0.4],
-            'Subclone_Fraction': [0.15],
         })
 
         fitted = {}
@@ -443,7 +409,7 @@ class RouteSMCNumbaTest(unittest.TestCase):
         store_20 = _make_mult_store(2, 0, 1, phased=False, n_groups=8, seed=71)
         clf_20 = gritictimer.RouteClassifier(2, 0, True, 'Default', rng=np.random.default_rng(1))
         for route in clf_20.routes.values():
-            problem = RouteProblem(route, store_20, np.array([1.8, 1.2]), wgd_dist)
+            problem = RouteProblem(route, store_20, wgd_dist)
             if problem.n_gains == 0:
                 lz, gains, wgd, shares = route_smc.sample_population(
                     problem, 64, np.random.default_rng(5),
@@ -459,7 +425,7 @@ class RouteSMCNumbaTest(unittest.TestCase):
         clf_31 = gritictimer.RouteClassifier(3, 1, True, 'Default', rng=np.random.default_rng(2))
         checked_independent = False
         for route in clf_31.routes.values():
-            problem = RouteProblem(route, store_31, np.ones(1), wgd_dist)
+            problem = RouteProblem(route, store_31, wgd_dist)
             if problem.independent_wgd:
                 checked_independent = True
                 lz, gains, wgd, shares = route_smc.sample_population(
@@ -475,7 +441,7 @@ class RouteSMCNumbaTest(unittest.TestCase):
             store_10 = _make_mult_store(1, 0, 1, phased=False, n_groups=8, seed=73)
             clf_10 = gritictimer.RouteClassifier(1, 0, True, 'Default', rng=np.random.default_rng(3))
             route, = clf_10.routes.values()
-            problem = RouteProblem(route, store_10, np.array([1.8, 1.2]), wgd_dist)
+            problem = RouteProblem(route, store_10, wgd_dist)
             self.assertTrue(problem.independent_wgd)
             lz, gains, wgd, shares = route_smc.sample_population(
                 problem, 64, np.random.default_rng(7),
@@ -579,36 +545,26 @@ class RouteSMCNumbaTest(unittest.TestCase):
                 self.assertIsNone(zero)
 
     def test_negative_residual_zero_detection_returns_neg_inf_in_both_paths(self):
-        raw = np.array([1.0 + 1e-16, -1e-16], dtype=np.float64)
-        corr = np.array([0.0, 1.0], dtype=np.float64)
-        probs = np.array([[0.3, 0.7]], dtype=np.float64)
-        weights = np.array([1], dtype=np.int64)
-        ll_py = sampletools.evaluate_likelihood_array_numba(raw[None, :].copy(), probs, corr, weights)
+        raw = np.array([1.0 + 1e-16, -1e-16])
+        store = mult_store([[0., 1.]], [1], 2, 0, tails=[0., 1.])
+        ll_py = store.evaluate_likelihood_array(np.concatenate((raw, raw))[None, :])
         ll_nb = route_smc_numba._phase_log_likelihood(
-            raw, 0, 2, np.array([1.0]), 1, probs, corr, weights, np.empty(2, dtype=np.float64),
+            raw, 0, 2, np.ones(1), 1, route_smc_numba._pack_phase(store.non_phased, 2), np.empty(2),
         )
         self.assertTrue(np.isneginf(ll_py[0]))
         self.assertTrue(np.isneginf(ll_nb))
-        # NaN in corrections still propagates as NaN.
-        nan_corr = np.array([0.0, np.nan], dtype=np.float64)
-        ll_py_nan = sampletools.evaluate_likelihood_array_numba(raw[None, :].copy(), probs, nan_corr, weights)
-        ll_nb_nan = route_smc_numba._phase_log_likelihood(
-            raw, 0, 2, np.array([1.0]), 1, probs, nan_corr, weights, np.empty(2, dtype=np.float64),
-        )
-        self.assertTrue(np.isnan(ll_py_nan[0]))
-        self.assertTrue(np.isnan(ll_nb_nan))
+        with self.assertRaises(ValueError):
+            mult_store([[.3, .7]], [1], 2, 0, tails=[0., np.nan])
 
     def test_material_negative_mass_is_rejected_before_detection(self):
         raw = np.array([1., -2.e-12])
-        probs = np.array([[.3, .7]])
-        weights = np.array([1])
         # Zero detection in the invalid category must not hide its negative mass.
-        correction = np.array([1., 0.])
+        store = mult_store([[1., 0.]], [1], 2, 0, tails=[1., 0.])
         with self.assertRaisesRegex(ValueError, 'negative multiplicity mass'):
-            sampletools.evaluate_likelihood_array_numba(raw[None, :], probs, correction, weights)
+            store.evaluate_likelihood_array(np.concatenate((raw, raw))[None, :])
         with self.assertRaisesRegex(ValueError, 'negative multiplicity mass'):
             route_smc_numba._phase_log_likelihood(
-                raw, 0, 2, np.ones(1), 1, probs, correction, weights, np.empty(2),
+                raw, 0, 2, np.ones(1), 1, route_smc_numba._pack_phase(store.non_phased, 2), np.empty(2),
             )
 
     def test_route_durations_checked_before_normalizing_and_scaling_by_clone_share(self):
@@ -619,7 +575,7 @@ class RouteSMCNumbaTest(unittest.TestCase):
         for phased in (False, True):
             with self.subTest(phased=phased):
                 store = _make_mult_store(2, 1, 1, phased=phased)
-                problem = RouteProblem(route, store, np.ones(2), None)
+                problem = RouteProblem(route, store, None)
                 target = route_smc_numba.build_route_target(problem)
                 rounded = np.array([[-1.e-16]])
                 _, mass = problem.states(rounded, wgd, shares)
@@ -661,7 +617,7 @@ class RouteSMCNumbaTest(unittest.TestCase):
         for route_id, initial, seed in [('a6f61a754', [.9], 0), ('e758000f2', [.1, .9], 4)]:
             with self.subTest(route_id=route_id):
                 route = next(r for r in routes if r.short_id == route_id)
-                problem = RouteProblem(route, store, [1.], [.1])
+                problem = RouteProblem(route, store, [.1])
                 target = route_smc_numba.build_route_target(problem)
                 wgd = np.array([.1])
                 free = problem.free_gains(wgd)
@@ -711,7 +667,7 @@ class RouteSMCNumbaTest(unittest.TestCase):
 
     def test_compiled_entry_points_validate_ancestors_without_index_error(self):
         route = next(iter(gritictimer.RouteClassifier(2, 0, False, 'No_WGD').routes.values()))
-        problem = RouteProblem(route, _make_mult_store(2, 0), [1.], None)
+        problem = RouteProblem(route, _make_mult_store(2, 0), None)
         route_target = route_smc_numba.build_route_target(problem)
         pooled = wgd_posterior._PooledWGD([problem])
         pooled_target = route_smc_numba.build_pooled_wgd_target(pooled)

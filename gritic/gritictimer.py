@@ -21,7 +21,6 @@ from gritic.sampletools import (
     MultProbabilityStore,
     Segment,
     get_major_cn_mode,
-    get_sample_clone_fractions,
 )
 from gritic import dataloader, outputtools, precisionio, progress, route_inference, route_smc_numba, tableio, timingio, validation
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
@@ -66,8 +65,6 @@ ROUTE_CONDITIONAL_SAMPLE_COUNT = route_inference.POSTERIOR_DRAW_COUNT
 # Bound simultaneous per-segment posterior output while still sharing costly
 # route geometry across high-copy-number segment pairs.
 SHARED_FIT_OUTPUT_MEMORY_BUDGET = 1_900_000_000
-SUBCLONE_FRACTION_PRIOR_MODES = ('adjusted', 'supplied')
-DEFAULT_SUBCLONE_FRACTION_PRIOR = 'adjusted'
 DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR = False
 
 
@@ -97,72 +94,11 @@ def is_uniform_no_gain_route_tree(route_tree):
     return True
 
 
-def validate_subclone_fraction_prior(subclone_fraction_prior):
-    if subclone_fraction_prior not in SUBCLONE_FRACTION_PRIOR_MODES:
-        permitted = ', '.join(SUBCLONE_FRACTION_PRIOR_MODES)
-        raise ValueError(
-            f'subclone_fraction_prior must be one of: {permitted}'
-        )
-    return subclone_fraction_prior
-
-
 def _sums_to_one(values):
     try:
         return np.isclose(math.fsum(values), 1.0)
     except OverflowError:
         return False
-
-
-def get_clone_share_prior_alpha(
-    sample_clone_fractions,
-    subclonal_correction_array=None,
-    subclone_fraction_prior=DEFAULT_SUBCLONE_FRACTION_PRIOR,
-):
-    subclone_fraction_prior = validate_subclone_fraction_prior(
-        subclone_fraction_prior
-    )
-    clone_fractions = np.asarray(sample_clone_fractions, dtype=float)
-    if clone_fractions.ndim != 1 or clone_fractions.size == 0:
-        raise ValueError(
-            'sample_clone_fractions must be a non-empty one-dimensional array'
-        )
-    if (
-        not np.isfinite(clone_fractions).all()
-        or (clone_fractions < 0).any()
-        or not _sums_to_one(clone_fractions)
-    ):
-        raise ValueError(
-            'sample_clone_fractions must contain finite non-negative values '
-            'that sum to 1'
-        )
-
-    if subclone_fraction_prior == 'supplied':
-        prior_fractions = clone_fractions
-    else:
-        correction = np.asarray(subclonal_correction_array, dtype=float)
-        if correction.shape != clone_fractions.shape:
-            raise ValueError(
-                'subclonal_correction_array must have the same shape as '
-                'sample_clone_fractions'
-            )
-        if not np.isfinite(correction).all() or (correction <= 0).any():
-            raise ValueError(
-                'subclonal_correction_array must contain finite positive '
-                'values'
-            )
-        # Normalize in log space so a very small but positive detection
-        # probability does not overflow the inverse correction.
-        log_prior_weights = np.full(clone_fractions.shape, -np.inf)
-        positive_fraction = clone_fractions > 0
-        log_prior_weights[positive_fraction] = (
-            np.log(clone_fractions[positive_fraction])
-            - np.log(correction[positive_fraction])
-        )
-        prior_fractions = np.exp(
-            log_prior_weights - logsumexp(log_prior_weights)
-        )
-
-    return 1.0 + prior_fractions
 
 
 def _get_mirror_node_map(source_tree, target_tree):
@@ -398,7 +334,6 @@ class Route:
         mult_probabilities,
         subclone_table,
         wgd_timing_distribution,
-        subclone_fraction_prior=DEFAULT_SUBCLONE_FRACTION_PRIOR,
         mirror_route=None,
     ):
         """Fit this route in isolation, optionally reusing its fitted unphased mirror."""
@@ -418,7 +353,7 @@ class Route:
         self.reset_fit()
         _fit_routes(
             {self.route_id: self}, mult_probabilities, subclone_table,
-            wgd_timing_distribution, validate_subclone_fraction_prior(subclone_fraction_prior),
+            wgd_timing_distribution,
             {self.route_id: 1.0},
         )
 
@@ -431,7 +366,6 @@ class RouteClassifier:
         wgd_status,
         wgd_trees_status,
         *,
-        subclone_fraction_prior=DEFAULT_SUBCLONE_FRACTION_PRIOR,
         unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
         route_trees=None,
         rng=None,
@@ -440,9 +374,6 @@ class RouteClassifier:
         self.major_cn = major_cn
         self.minor_cn = minor_cn
         self.wgd_status = wgd_status
-        self.subclone_fraction_prior = validate_subclone_fraction_prior(
-            subclone_fraction_prior
-        )
         self.unordered_balanced_route_prior = (
             validation.validate_boolean(
                 unordered_balanced_route_prior, 'unordered_balanced_route_prior',
@@ -1296,16 +1227,6 @@ class RouteClassifier:
         return timing_dict
 
 
-def _route_share_alpha(mult_probabilities, subclone_table, mode):
-    if subclone_table is None or len(subclone_table.index) == 0:
-        return np.ones(1)
-    correction = None
-    if mode == 'adjusted':
-        correction = mult_probabilities.get_subclonal_correction_array(subclone_table)
-    fractions = get_sample_clone_fractions(subclone_table)
-    return get_clone_share_prior_alpha(fractions, correction, mode)
-
-
 def _store_route_fit(problem, result, method, precision=None):
     log_evidence, gains, wgd, shares, gain_interval_se, seconds = result
     start = time.perf_counter()
@@ -1332,18 +1253,20 @@ def _store_route_fit(problem, result, method, precision=None):
     route.run_time = seconds + (time.perf_counter() - start)
 
 
-def _prepare_route_fit(routes, mult_probabilities, subclone_table, wgd, prior_mode, prior_weights):
+def _prepare_route_fit(routes, mult_probabilities, subclone_table, wgd, prior_weights):
     """Build sampled problems and evaluate fixed or zero-support routes for one segment."""
-    alpha = _route_share_alpha(mult_probabilities, subclone_table, prior_mode)
+    n_subclones = 0 if subclone_table is None else len(subclone_table)
+    if n_subclones != mult_probabilities.n_subclones:
+        raise ValueError('Peak count differs from the read likelihood')
     aliases = _unphased_mirror_aliases(routes, mult_probabilities)
     fixed, problems = {}, {}
     for key in sorted(routes):
         route = routes[key]
         if key in aliases:
             continue
-        problem = RouteProblem(route, mult_probabilities, alpha, wgd)
+        problem = RouteProblem(route, mult_probabilities, wgd)
         start = time.perf_counter()
-        if problem.n_gains or len(alpha) > 1 or (problem.variable_wgd and not problem.independent_wgd):
+        if problem.n_gains or n_subclones or (problem.variable_wgd and not problem.independent_wgd):
             if not (isinstance(mult_probabilities, MultProbabilityStore)
                     and problem.has_empty_detection_support()):
                 problems[key] = problem
@@ -1362,15 +1285,15 @@ def _prepare_route_fit(routes, mult_probabilities, subclone_table, wgd, prior_mo
                 continue
 
         fixed[key] = route.log_evidence = -np.inf
-        route.n_subclones = len(alpha) - 1
+        route.n_subclones = n_subclones
         route.inference_method = 'Zero_Support'
         route.run_time = time.perf_counter() - start
 
     weights = [(aliases.get(key, key), weight) for key, weight in prior_weights.items()]
-    return alpha, aliases, fixed, problems, weights
+    return n_subclones, aliases, fixed, problems, weights
 
 
-def _finish_route_fit(routes, aliases, problems, alpha, results=None, diagnostics=None):
+def _finish_route_fit(routes, aliases, problems, n_subclones, results=None, diagnostics=None):
     """Store fitted SMC posteriors and link unphased mirrors for one segment."""
     if results is not None:
         diagnostics['leading_fit_ids'] = [routes[key].short_id for key in diagnostics['leading_fit_ids']]
@@ -1379,7 +1302,7 @@ def _finish_route_fit(routes, aliases, problems, alpha, results=None, diagnostic
     for key, source in aliases.items():
         route = routes[key]
         start = time.perf_counter()
-        route.n_subclones = len(alpha) - 1
+        route.n_subclones = n_subclones
         route._reuse_fitted_unphased_mirror(routes[source], route.n_subclones)
         route.run_time = time.perf_counter() - start
 
@@ -1393,10 +1316,10 @@ def _mark_unresolved_route(routes, aliases, error):
             route.inference_method = error.status
 
 
-def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_mode, prior_weights):
+def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_weights):
     """Fit every uncertain route and calculate posterior odds within this segment."""
-    alpha, aliases, fixed, problems, weights = _prepare_route_fit(
-        routes, mult_probabilities, subclone_table, wgd, prior_mode, prior_weights,
+    n_subclones, aliases, fixed, problems, weights = _prepare_route_fit(
+        routes, mult_probabilities, subclone_table, wgd, prior_weights,
     )
     results = diagnostics = None
     if problems:
@@ -1407,7 +1330,7 @@ def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_mode, pri
         except UnresolvedRouteFitError as error:
             _mark_unresolved_route(routes, aliases, error)
             raise
-    _finish_route_fit(routes, aliases, problems, alpha, results, diagnostics)
+    _finish_route_fit(routes, aliases, problems, n_subclones, results, diagnostics)
 
 
 def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
@@ -1439,7 +1362,7 @@ def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
         weights = {key: classifier.get_route_prior_weight(route)
                    for key, route in classifier.routes.items()}
         _fit_routes(classifier.routes, probabilities, subclones, wgd_timing_distribution,
-                    classifier.subclone_fraction_prior, weights)
+                    weights)
         classifier._finalize_fit()
         return
 
@@ -1462,11 +1385,11 @@ def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
         classifier._prepare_fit()
         prior_weights = {key: classifier.get_route_prior_weight(route)
                          for key, route in classifier.routes.items()}
-        alpha, aliases, fixed, problems, weights = _prepare_route_fit(
+        n_subclones, aliases, fixed, problems, weights = _prepare_route_fit(
             classifier.routes, probabilities, subclones, wgd_timing_distribution,
-            classifier.subclone_fraction_prior, prior_weights,
+            prior_weights,
         )
-        prepared.append((classifier, alpha, aliases, problems))
+        prepared.append((classifier, n_subclones, aliases, problems))
         if problems:
             sampled_indices.append(index)
             sampled_specs.append((problems, fixed, weights))
@@ -1485,9 +1408,9 @@ def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
         for index, pair in zip(sampled_indices, solved, strict=True):
             solved_by_index[index] = pair
 
-    for index, (classifier, alpha, aliases, problems) in enumerate(prepared):
+    for index, (classifier, n_subclones, aliases, problems) in enumerate(prepared):
         results, diagnostics = solved_by_index.get(index, (None, None))
-        _finish_route_fit(classifier.routes, aliases, problems, alpha, results, diagnostics)
+        _finish_route_fit(classifier.routes, aliases, problems, n_subclones, results, diagnostics)
         classifier._finalize_fit()
 
 
@@ -2390,47 +2313,11 @@ def _get_wgd_timing_model(segment):
     if segment.major_cn != 2 or segment.minor_cn != 2:
         return segment.minor_cn, mult_probabilities
 
-    pseudo_minor_cn = 0
-
-    # The balanced likelihood matrix is assembled column-wise and can be
-    # Fortran-contiguous.  The cached Numba likelihood kernel requires the
-    # mutation-by-state input to be C-contiguous; passing the transposed layout
-    # can crash inside compiled code rather than raising a Python exception.
-    combined_array = np.ascontiguousarray(
-        mult_probabilities.combined_array,
-        dtype=np.float64,
+    combined = mult_probabilities.combined
+    return 0, MultProbabilityStore(
+        combined, None, None, combined, segment.major_cn, 0,
+        mult_probabilities.n_subclones, segment_id=segment.segment_id,
     )
-    combined_correction = np.ascontiguousarray(
-        mult_probabilities.reads_correction_combined_array,
-        dtype=np.float64,
-    )
-    combined_array_store = {
-        'Non_Phased': combined_array,
-        'Major': None,
-        'Minor': None,
-        'All': combined_array,
-    }
-    combined_correction_store = {
-        'Non_Phased': combined_correction,
-        'Major': None,
-        'Minor': None,
-        'All': combined_correction,
-    }
-    combined_weight_store = {
-        'Non_Phased': mult_probabilities.combined_weights,
-        'Major': None,
-        'Minor': None,
-        'All': mult_probabilities.combined_weights,
-    }
-    wgd_mult_probabilities = MultProbabilityStore(
-        combined_array_store,
-        combined_correction_store,
-        combined_weight_store,
-        major_cn=segment.major_cn,
-        minor_cn=pseudo_minor_cn,
-        n_subclones=mult_probabilities.n_subclones,
-    )
-    return pseudo_minor_cn, wgd_mult_probabilities
 
 
 def _get_wgd_segment_result(segment, classifier, interval_config):
@@ -2445,7 +2332,7 @@ def _get_wgd_segment_result(segment, classifier, interval_config):
         how='inner',
         validate='one_to_many',
     )
-    for key, val in segment.get_info_dict(rng=classifier.rng).items():
+    for key, val in segment.get_info_dict().items():
         wgd_timing_table[key] = val
 
     classifier_route = list(classifier.routes.values())[0]
@@ -2458,7 +2345,6 @@ def time_wgd_major_cn_2(
     output_dir,
     timing_dict_dir,
     interval_config=DEFAULT_TIMING_INTERVALS,
-    subclone_fraction_prior=DEFAULT_SUBCLONE_FRACTION_PRIOR,
     unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
     *,
     min_wgd_overlap=0.,
@@ -2467,9 +2353,6 @@ def time_wgd_major_cn_2(
     min_wgd_overlap = validation.validate_proportion(min_wgd_overlap, 'min_wgd_overlap')
     if rng is None:
         rng = np.random.default_rng()
-    subclone_fraction_prior = validate_subclone_fraction_prior(
-        subclone_fraction_prior
-    )
     unordered_balanced_route_prior = validation.validate_boolean(
         unordered_balanced_route_prior, 'unordered_balanced_route_prior',
     )
@@ -2504,7 +2387,6 @@ def time_wgd_major_cn_2(
             pseudo_minor_cn,
             False,
             'No_WGD',
-            subclone_fraction_prior=subclone_fraction_prior,
             unordered_balanced_route_prior=unordered_balanced_route_prior,
             route_trees=state_jobs['route_trees'],
             rng=segment_rng,
@@ -2606,7 +2488,6 @@ def time_wgd_major_cn_2(
         sample.subclone_table,
         sample.purity,
         timing_dict_dir,
-        subclone_fraction_prior=subclone_fraction_prior,
         unordered_balanced_route_prior=unordered_balanced_route_prior,
         rng=rng,
     )
@@ -2619,10 +2500,8 @@ def _build_pooled_wgd_class(
     combined_width,
     subclone_table,
     sample_purity,
-    apply_reads_correction,
     min_mutation_alt_count,
-    coverage_vaf_quantile,
-    subclone_fraction_prior,
+    min_mutation_coverage,
     unordered_balanced_route_prior,
     rng,
 ):
@@ -2637,9 +2516,8 @@ def _build_pooled_wgd_class(
         subclone_table,
         sample_purity,
         sex=None,
-        apply_reads_correction=apply_reads_correction,
         min_mutation_alt_count=min_mutation_alt_count,
-        coverage_vaf_quantile=coverage_vaf_quantile,
+        min_mutation_coverage=min_mutation_coverage,
     )
     pseudo_minor_cn, mult_probabilities = _get_wgd_timing_model(new_seg)
     classifier = RouteClassifier(
@@ -2647,13 +2525,11 @@ def _build_pooled_wgd_class(
         pseudo_minor_cn,
         False,
         'No_WGD',
-        subclone_fraction_prior=subclone_fraction_prior,
         unordered_balanced_route_prior=unordered_balanced_route_prior,
         rng=rng,
     )
     route, = classifier.routes.values()
-    alpha = _route_share_alpha(mult_probabilities, new_seg.subclone_table, subclone_fraction_prior)
-    return classifier, RouteProblem(route, mult_probabilities, alpha, None)
+    return classifier, RouteProblem(route, mult_probabilities, None)
 
 
 _WGD_CLASS_ARCHIVE_NAMES = frozenset(
@@ -2692,16 +2568,12 @@ def get_combined_segment_timing_cn_2(
     subclone_table,
     sample_purity,
     timing_dict_dir,
-    subclone_fraction_prior=DEFAULT_SUBCLONE_FRACTION_PRIOR,
     unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
     *,
     rng=None,
 ):
     if rng is None:
         rng = np.random.default_rng()
-    subclone_fraction_prior = validate_subclone_fraction_prior(
-        subclone_fraction_prior
-    )
     unordered_balanced_route_prior = validation.validate_boolean(
         unordered_balanced_route_prior, 'unordered_balanced_route_prior',
     )
@@ -2718,24 +2590,10 @@ def get_combined_segment_timing_cn_2(
             'alternate-read count'
         )
     min_mutation_alt_count = min_mutation_alt_counts.pop()
-    coverage_vaf_quantiles = {
-        segment.coverage_vaf_quantile
-        for segment in overlapping_segments
-    }
-    if len(coverage_vaf_quantiles) != 1:
-        raise ValueError(
-            'Combined WGD segments must use one coverage VAF quantile'
-        )
-    coverage_vaf_quantile = coverage_vaf_quantiles.pop()
-    apply_reads_correction_values = {
-        segment.apply_reads_correction
-        for segment in overlapping_segments
-    }
-    if len(apply_reads_correction_values) != 1:
-        raise ValueError(
-            'Combined WGD segments must use one reads-correction setting'
-        )
-    apply_reads_correction = apply_reads_correction_values.pop()
+    depth_thresholds = {segment.min_mutation_coverage for segment in overlapping_segments}
+    if len(depth_thresholds) != 1:
+        raise ValueError('Combined WGD segments must use one minimum depth')
+    min_mutation_coverage = depth_thresholds.pop()
     for segment in overlapping_segments:
         mutation_tables.append(segment.mutation_table)
         combined_width_by_minor_cn[segment.minor_cn] = (
@@ -2749,8 +2607,8 @@ def get_combined_segment_timing_cn_2(
     for minor_cn, class_mutations in combined_mutation_table.groupby('Minor_CN'):
         classifier, problem = _build_pooled_wgd_class(
             minor_cn, class_mutations, combined_width_by_minor_cn[minor_cn],
-            subclone_table, sample_purity, apply_reads_correction, min_mutation_alt_count,
-            coverage_vaf_quantile, subclone_fraction_prior, unordered_balanced_route_prior, rng=rng,
+            subclone_table, sample_purity, min_mutation_alt_count, min_mutation_coverage,
+            unordered_balanced_route_prior, rng=rng,
         )
         classifiers.append((minor_cn, classifier))
         problems.append(problem)
@@ -2849,8 +2707,10 @@ def write_wgd_calling_info(
     sample_id,
     *,
     interval=DEFAULT_TIMING_INTERVALS.sample_wgd,
+    model_settings,
 ):
     calling_info = {
+        **model_settings,
         **wgd_info,
         'Major_CN_Mode': major_cn_mode,
         'Overlap_Proportion': overlap_proportion,
@@ -2889,7 +2749,7 @@ def _write_segment_results(
     segment_timing_table = classifier.get_timing_table(
         interval=interval_config.route_gain,
     )
-    for key, val in segment.get_info_dict(rng=classifier.rng).items():
+    for key, val in segment.get_info_dict().items():
         segment_route_table[key] = val
     segment_route_table = add_wgd_info_to_route_table(
         segment_route_table,
@@ -2951,16 +2811,12 @@ def process_segments(
     wgd_status,
     wgd_info,
     interval_config=DEFAULT_TIMING_INTERVALS,
-    subclone_fraction_prior=DEFAULT_SUBCLONE_FRACTION_PRIOR,
     unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
     *,
     rng=None,
 ):
     if rng is None:
         rng = np.random.default_rng()
-    subclone_fraction_prior = validate_subclone_fraction_prior(
-        subclone_fraction_prior
-    )
     unordered_balanced_route_prior = validation.validate_boolean(
         unordered_balanced_route_prior, 'unordered_balanced_route_prior',
     )
@@ -2993,7 +2849,6 @@ def process_segments(
                 minor_cn,
                 wgd_status,
                 'Default',
-                subclone_fraction_prior=subclone_fraction_prior,
                 unordered_balanced_route_prior=unordered_balanced_route_prior,
                 rng=segment_rngs[0],
             )
@@ -3039,7 +2894,6 @@ def process_segments(
                             minor_cn,
                             wgd_status,
                             'Default',
-                            subclone_fraction_prior=subclone_fraction_prior,
                             unordered_balanced_route_prior=(
                                 unordered_balanced_route_prior
                             ),
@@ -3102,7 +2956,6 @@ def _run_sample(
     min_wgd_overlap,
     wgd_count,
     interval_config,
-    subclone_fraction_prior,
     unordered_balanced_route_prior,
     major_cn_mode,
     rng,
@@ -3131,7 +2984,6 @@ def _run_sample(
                 output_dir,
                 timing_dict_dir,
                 interval_config=interval_config,
-                subclone_fraction_prior=subclone_fraction_prior,
                 unordered_balanced_route_prior=unordered_balanced_route_prior,
                 rng=rng,
             )
@@ -3161,7 +3013,6 @@ def _run_sample(
             timing_dict_dir,
             min_wgd_overlap=min_wgd_overlap,
             interval_config=interval_config,
-            subclone_fraction_prior=subclone_fraction_prior,
             unordered_balanced_route_prior=unordered_balanced_route_prior,
             rng=rng,
         )
@@ -3206,6 +3057,9 @@ def _run_sample(
         output_dir,
         sample.sample_id,
         interval=interval_config.sample_wgd,
+        model_settings=timingio.model_settings(
+            sample.min_mutation_alt_count, sample.min_mutation_coverage, sample.min_mutation_count,
+        ),
     )
     timeable_complex_segments = get_timeable_segments(
         sample,
@@ -3224,7 +3078,6 @@ def _run_sample(
         wgd_status,
         wgd_info=wgd_info,
         interval_config=interval_config,
-        subclone_fraction_prior=subclone_fraction_prior,
         unordered_balanced_route_prior=unordered_balanced_route_prior,
         rng=rng,
     )
@@ -3290,12 +3143,12 @@ def process_sample(
     min_wgd_overlap=0.6,
     wgd_count=None,
     interval_config=DEFAULT_TIMING_INTERVALS,
-    subclone_fraction_prior=DEFAULT_SUBCLONE_FRACTION_PRIOR,
     unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
     random_seed=None,
     overwrite=False,
     *,
     input_paths=None,
+    site_depth_histogram=None,
     write_diagnostics=True,
 ):
     """Time one sample; the optional run report is written by default."""
@@ -3303,9 +3156,6 @@ def process_sample(
     diagnostics = RunDiagnostics(scope='gritic.process_sample') if write_diagnostics else None
     if not isinstance(interval_config, TimingIntervalConfig):
         raise TypeError('interval_config must be a TimingIntervalConfig')
-    subclone_fraction_prior = validate_subclone_fraction_prior(
-        subclone_fraction_prior
-    )
     unordered_balanced_route_prior = validation.validate_boolean(
         unordered_balanced_route_prior, 'unordered_balanced_route_prior',
     )
@@ -3416,7 +3266,7 @@ def process_sample(
     sample_subclone_table_path = output_dir/f"{sample.sample_id}_subclone_table.tsv"
     if sample_subclone_table is None:
         sample_subclone_table = pd.DataFrame(
-            columns=dataloader.SUBCLONE_OUTPUT_COLUMNS,
+            columns=dataloader.SUBCLONE_COLUMNS,
         )
     _write_tsv(sample_subclone_table, sample_subclone_table_path)
 
@@ -3428,7 +3278,6 @@ def process_sample(
             min_wgd_overlap,
             wgd_count,
             interval_config,
-            subclone_fraction_prior,
             unordered_balanced_route_prior,
             major_cn_mode,
             rng=rng,
@@ -3464,6 +3313,14 @@ def process_sample(
     calling_info = timingio.load_wgd_calling_info(calling_info_path)
     _check_timing_products(timing_dict_dir, route_table, not sample_subclone_table.empty,
                            calling_info['WGD_Status'], wgd_candidate_table)
+    from gritic import rates
+    rate_path = rates.write_segment_rates(
+        sample, output_dir, site_depth_histogram, route_table, calling_info['WGD_Status'],
+    )
+    if rate_path is not None:
+        _require_output_file(rate_path)
+        outputs.append(rate_path)
+        input_paths['site_depth_histogram'] = str(site_depth_histogram)
     if not write_diagnostics:
         return
 
@@ -3471,12 +3328,10 @@ def process_sample(
     defined_density = density.dropna()
     preprocessing_names = (
         'purity', 'sex', 'autosome_count', 'merge_cn', 'max_merge_gap',
-        'apply_reads_correction', 'drop_unmatched_snvs',
+        'drop_unmatched_snvs',
         'drop_unmatched_chromosomes', 'drop_unrecognized_phasing',
         'min_mutation_count', 'min_mutation_alt_count',
-        'min_mutation_coverage', 'min_nrpcc', 'coverage_vaf_quantile',
-        'min_subclone_ccf', 'max_subclone_ccf', 'min_subclone_fraction',
-        'clip_subclone_ccf',
+        'min_mutation_coverage', 'min_nrpcc',
     )
     report = diagnostics.report(
         'gritic',
@@ -3490,7 +3345,8 @@ def process_sample(
             'wgd_count': wgd_count,
             'min_wgd_overlap': min_wgd_overlap,
             'intervals': interval_config,
-            'subclone_fraction_prior': subclone_fraction_prior,
+            'read_likelihood': calling_info['Read_Likelihood'],
+            'share_prior': calling_info['Share_Prior'],
             'unordered_balanced_route_prior': unordered_balanced_route_prior,
             'sample_preprocessing': {
                 name: getattr(sample, name)

@@ -27,6 +27,7 @@ Append each suffix below to `SAMPLE_ID`. We recommend only considering gained se
 | [`_segment_context_table.tsv`](#_segment_context_tabletsv) | Segment-to-context mapping. |
 | [`_count_group_likelihood_table.tsv`](#_count_group_likelihood_tabletsv) | Multiplicity likelihoods by count group and context. |
 | [`_segment_group_table.tsv`](#_segment_group_tabletsv) | Mutation counts by segment and phase group. |
+| [`_segment_snv_rates.tsv`](#_segment_snv_ratestsv) | Optional distinct SNVs per eligible reference Mb and uncertainty. |
 | [`_subclone_table.tsv`](#_subclone_tabletsv) | Processed subclone inputs. |
 | [`_timing_dicts`](#timing-archives) | Posterior archives for downstream mutation timing. |
 
@@ -84,6 +85,8 @@ Every successful run writes `SAMPLE_ID_gritic_precision.tsv`, including runs usi
 Columns are `Sample_ID`, `Segment`, `Route`, `Node`, `Node_Phasing`, `Route_Probability`, `Penalized_Route_Probability`, `Route_Higher_Probability_Mass`, `Penalized_Route_Higher_Probability_Mass`, `Interval_SE`, `Interval_SE_Target`, `Status`, `Populations`, `Draws_Total`, and `Precision_Method`. `Route_Higher_Probability_Mass` and `Penalized_Route_Higher_Probability_Mass` give the normalized probability mass of all routes in the segment (including 0-gain and mirrored routes) with strictly higher probability than the row's route, allowing downstream consumers to filter by cumulative route probability mass without opening `_route_table.tsv`. `Status` is `met` when `Interval_SE <= Interval_SE_Target`, `unmet` when finite and above target, and `undefined` when `NaN` or `Infinity`. Use `gritic.precisionio.read_gritic_precision_table(path)` to read and validate the table without importing Numba.
 
 ### `_wgd_calling_info.json`
+
+Every call records `Read_Likelihood` (`depth_conditional_binomial`), `Share_Prior` (`dirichlet_tree_half`), `Min_Alt`, `Min_Depth` and `Min_Mutations`, even with diagnostics disabled. These thresholds apply to ALT reads, total reads and source-interval mutation counts, respectively.
 
 The JSON contains `WGD_Status`, `Major_CN_Mode`, `Overlap_Proportion`, `Best_Overlap_Timing`, `WGD_Timing`, `WGD_Timing_CI_Low`, and `WGD_Timing_CI_High`. Missing numeric values are `null`. A positive call also records `WGD_Timing_CI_Width` and `WGD_Timing_CI_Method`, so consumers can reproduce the interval from the saved draws.
 
@@ -180,9 +183,11 @@ The exported mutation TSV retains coordinates and `Context`, but omits repeated 
 
 #### `_subclone_table.tsv`
 
-The retained and processed subclone inputs with the fixed columns `Cluster`, `Subclone_CCF`, `Subclone_Fraction`, and `N_SNVs`. This file is always written. If no subclone table was supplied, or no candidate survived filtering, it contains the header and zero rows.
+The columns are `Cluster`, `Subclone_CCF` in input order. The first peak corresponds to `Log_Prob_Subclone_0`. A clonal-only fit writes the header alone. Fitted `Clone_Share` and `Mult` values describe mutation shares before read filtering.
 
-GRITIC derives `N_SNVs` from the retained mutation count and each retained/combined `Subclone_Fraction`, overwriting an input `N_SNVs` column.
+#### `_segment_snv_rates.tsv`
+
+Written only with `--site-depth-histogram`. See the [coverage specification, estimator and status codes](rates.md). The route and posterior tables retain `N_Mutations` and segment coordinates. Dividing that count by the span measures observed calls per spanned base, including any gaps.
 
 ## Downstream formats
 

@@ -47,7 +47,7 @@ class TableSchemaContractTest(unittest.TestCase):
             route_table[3],
             tableschemas.TIMING_REPRESENTATION_COLUMN,
         )
-        self.assertEqual(route_table[4:12], metadata[2:-1])
+        self.assertEqual(route_table[4:11], metadata[2:-1])
         self.assertEqual(route_table[-4], 'WGD_Status')
 
     def test_specialized_schema_tails_have_stable_semantic_order(self):

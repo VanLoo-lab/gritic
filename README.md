@@ -47,7 +47,7 @@ Use tab-separated text with a header, optionally compressed as `.tsv.gz`. Column
 | --- | --- | --- |
 | Somatic single-nucleotide variants (SNVs) | `Chromosome`, `Tumor_Ref_Count`, `Tumor_Alt_Count` and usually `Position` | [SNVs](examples/snv_table_example.tsv) |
 | Allele-specific copy number | `Chromosome`, `Segment_Start`, `Segment_End`, `Major_CN`, `Minor_CN` | [Segments](examples/cn_table_example.tsv) |
-| Subclones, optional | `Cluster`, `Subclone_CCF`, `Subclone_Fraction` | [Subclones](examples/subclone_table_example.tsv) |
+| Subclones, optional | `Cluster`, `Subclone_CCF` | [Subclones](examples/subclone_table_example.tsv) |
 
 ### Mutation table
 
@@ -65,9 +65,9 @@ GRITIC accepts chromosomes 1–22 by default and sex chromosomes appropriate to 
 
 ### Subclone handling
 
-With `--subclone-table`, report the fraction of cancer cells carrying each subclone (`Subclone_CCF`) and its share of **all input SNVs** (`Subclone_Fraction`). Both use the range 0–1. Mutation fractions must sum to at most 1. For example, a subclone present in half the cancer cells and accounting for a fifth of the SNVs has values 0.5 and 0.2.
+Supply one preselected peak per row, with a unique ID and a distinct cancer cell fraction strictly between 0 and 1. A peak at CCF 0.5 represents mutations carried by half the cancer cells. GRITIC estimates how many mutations belong to that peak separately for each segment or pooled WGD class. Omit the table or supply just its header for a clonal-only fit. See the [peak contract](docs/advanced.md#subclone-table) and [conditional read model](docs/advanced.md#detection-correction-and-mutation-share-priors).
 
-By default, GRITIC keeps CCFs from 0.01 through 0.9, then requires a share strictly above 10% of the remaining subclonal mutation mass. With more than two survivors it keeps the highest-CCF subclone and combines the rest. Omitting the table or retaining no subclones gives a clonal-only model. Unmodelled subclones can bias gain timing. See [subclone options](docs/advanced.md#subclone-handling).
+For optional per-segment SNV density estimates, provide [site coverage including invariant bases](docs/rates.md) with `--site-depth-histogram`. Timing runs independently of this analysis.
 
 ### Timing eligibility
 

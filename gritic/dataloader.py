@@ -28,6 +28,7 @@ class PreparedSampleInputs:
     mutation_table: pd.DataFrame
     sex: str
     supplied_segment_id_map: dict[str, str] | None
+    rate_sources: pd.DataFrame
     nrpcc: float | None = None
     mean_coverage: float | None = None
     tumor_ploidy: float | None = None
@@ -51,12 +52,7 @@ MUTATION_COPY_NUMBER_ANNOTATION_COLUMNS = (
     'Major_CN',
     'Minor_CN',
 )
-SUBCLONE_REQUIRED_COLUMNS = (
-    'Cluster',
-    'Subclone_CCF',
-    'Subclone_Fraction',
-)
-SUBCLONE_OUTPUT_COLUMNS = SUBCLONE_REQUIRED_COLUMNS + ('N_SNVs',)
+SUBCLONE_COLUMNS = ('Cluster', 'Subclone_CCF')
 
 VALID_PHASING_LABELS = ('major', 'minor')
 
@@ -691,79 +687,25 @@ def validate_copy_number_values(copy_number_table):
     return copy_number_table
 
 
-def validate_subclone_values(subclone_table, *, clip_subclone_ccf=False):
-    """Validate and canonicalize the subclone table used as a mixture prior."""
-    clip_subclone_ccf = validation.validate_boolean(
-        clip_subclone_ccf, 'clip_subclone_ccf',
-    )
-    missing_columns = [
-        column for column in SUBCLONE_REQUIRED_COLUMNS
-        if column not in subclone_table.columns
-    ]
-    if missing_columns:
-        raise ValueError(
-            'Subclone table is missing required column(s): '
-            + ', '.join(missing_columns)
-        )
-
-    subclone_table = subclone_table.copy()
-    parsed_columns = {}
-
-    def parse_float(value):
-        try:
-            return float(value)
-        except (TypeError, ValueError, OverflowError):
-            return np.nan
-
-    for column in ('Subclone_CCF', 'Subclone_Fraction'):
-        boolean_values = subclone_table[column].map(
-            lambda value: isinstance(value, (bool, np.bool_))
-        )
-        numeric_values = subclone_table[column].map(parse_float).astype(float)
-        valid_numeric_values = (
-            ~boolean_values
-            & numeric_values.notna()
-            & np.isfinite(numeric_values)
-        )
-        valid_values = valid_numeric_values
-        if column != 'Subclone_CCF' or not clip_subclone_ccf:
-            valid_values &= numeric_values.between(0, 1)
-        if not valid_values.all():
-            raise ValueError(
-                f'{column} must contain finite values between 0 and 1'
-            )
-        parsed_columns[column] = numeric_values.astype(float)
-
-    for column, numeric_values in parsed_columns.items():
-        subclone_table[column] = numeric_values
-
-    total_subclone_fraction = math.fsum(subclone_table['Subclone_Fraction'])
-    if total_subclone_fraction > 1:
-        if total_subclone_fraction - 1 > 1e-12:
-            raise ValueError(
-                'Subclone_Fraction values must sum to no more than 1'
-            )
-        subclone_table['Subclone_Fraction'] /= total_subclone_fraction
-
-    if clip_subclone_ccf:
-        below_lower_bound = subclone_table['Subclone_CCF'] < 0
-        above_upper_bound = subclone_table['Subclone_CCF'] > 1
-        clipped_count = int(
-            below_lower_bound.sum() + above_upper_bound.sum()
-        )
-        if clipped_count:
-            value_label = 'value' if clipped_count == 1 else 'values'
-            warnings.warn(
-                f'Clipping {clipped_count} Subclone_CCF {value_label} '
-                f'to [0, 1] ({int(below_lower_bound.sum())} below 0; '
-                f'{int(above_upper_bound.sum())} above 1).',
-                UserWarning,
-                stacklevel=2,
-            )
-            subclone_table['Subclone_CCF'] = (
-                subclone_table['Subclone_CCF'].clip(lower=0, upper=1)
-            )
-    return subclone_table
+def validate_subclone_values(subclone_table):
+    """Validate preselected peaks in their original likelihood-column order."""
+    if tuple(subclone_table.columns) != SUBCLONE_COLUMNS:
+        raise ValueError('Subclone table requires exactly Cluster and Subclone_CCF in that order')
+    table = subclone_table.copy()
+    labels = table['Cluster'].astype('string').str.strip()
+    if labels.isna().any() or labels.eq('').any() or labels.duplicated().any():
+        raise ValueError('Cluster labels must be nonempty and unique')
+    table['Cluster'] = labels
+    try:
+        peaks = np.array([float(x) for x in table['Subclone_CCF']], dtype=float)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError('Subclone_CCF must contain numbers') from error
+    if not np.all((peaks > 0) & (peaks < 1)):
+        raise ValueError('Subclone_CCF values must be finite and strictly between 0 and 1')
+    if np.unique(peaks).size != len(peaks):
+        raise ValueError('Duplicate Subclone_CCF locations must be combined before timing')
+    table['Subclone_CCF'] = peaks
+    return table
 
 
 def validate_supplied_segment_ids(
@@ -914,8 +856,8 @@ def read_tsv(path, *, text_columns, columns=None, usecols=None):
 
 
 def load_subclone_table(path):
-    """Read optional subclone priors, retaining the literal cluster labels."""
-    return read_tsv(path, text_columns=('Cluster',))
+    """Read peak locations as text so float() can round-trip boundary values."""
+    return read_tsv(path, text_columns=SUBCLONE_COLUMNS)
 
 
 def load_input_tables(
@@ -1138,7 +1080,14 @@ def _filter_copy_number_segments(
         )
     keep_mutations = np.ones(len(mutation_table), dtype=bool)
     keep_mutations[owned] = supported[owners[owned]]
-    return retained, mutation_table.loc[keep_mutations].copy()
+    # Keep source support separate from the post-merge mutation IDs. A true
+    # gap has owner -1 and may inform timing but never represents surveyed bases.
+    mutations = mutation_table.loc[keep_mutations].copy()
+    mutations['_GRITIC_Owner'] = owners[keep_mutations]
+    sources = retained[['Chromosome', 'Segment_Start', 'Segment_End']].copy()
+    sources.index = np.flatnonzero(supported)
+    sources['N_SNVs'] = counts[supported]
+    return retained, mutations, sources
 
 
 def prepare_sample_inputs(
@@ -1283,7 +1232,7 @@ def prepare_sample_inputs(
         min_mutation_alt_count=min_mutation_alt_count,
         min_mutation_coverage=min_mutation_coverage,
     )
-    copy_number_table, mutation_table = _filter_copy_number_segments(
+    copy_number_table, mutation_table, rate_sources = _filter_copy_number_segments(
         copy_number_table,
         mutation_table,
         use_supplied_segment_ids=use_supplied_segment_ids,
@@ -1342,6 +1291,18 @@ def prepare_sample_inputs(
         mutation_table.pop('_GRITIC_Mutation_ID_Component'),
     )
     validate_phasing_copy_number_consistency(mutation_table)
+    # Each merged span starts at its first retained source, including when
+    # support is disabled and some sources have no mutations. Carry that ID
+    # across its other sources in genomic order. Row offsets refer to the
+    # final mutation table, whose order format_mutation_table preserves.
+    owners = mutation_table.pop('_GRITIC_Owner')
+    rows = mutation_table.groupby(owners, sort=False).indices
+    rate_sources['Rows'] = [rows.get(i, []) for i in rate_sources.index]
+    keys = ['Chromosome', 'Segment_Start']
+    span_starts = copy_number_table.set_index(keys)['Segment_ID']
+    rate_sources['Segment_ID'] = span_starts.reindex(
+        pd.MultiIndex.from_frame(rate_sources[keys])
+    ).ffill().to_numpy()
     mutation_table = format_mutation_table(mutation_table)
     return PreparedSampleInputs(
         source_copy_number_table=source_copy_number_table,
@@ -1349,6 +1310,7 @@ def prepare_sample_inputs(
         mutation_table=mutation_table,
         sex=sex,
         supplied_segment_id_map=supplied_segment_id_map,
+        rate_sources=rate_sources,
         nrpcc=nrpcc,
         mean_coverage=mean_coverage,
         tumor_ploidy=tumor_ploidy,
@@ -1729,39 +1691,3 @@ def assign_cn_to_snv(
     )
     snv_table.loc[:,'Total_CN'] = snv_table['Major_CN'] + snv_table['Minor_CN']
     return snv_table
-
-def get_valid_subclones(
-    subclone_table,
-    min_ccf=0.01,
-    max_ccf=0.9,
-    min_fraction=0.1,
-):
-    retained_ccf = (
-        (subclone_table['Subclone_CCF'] >= min_ccf)
-        & (subclone_table['Subclone_CCF'] <= max_ccf)
-    )
-    subclone_table = subclone_table[retained_ccf].copy()
-    fractions = subclone_table['Subclone_Fraction']
-    subclone_fraction_norm = fractions / math.fsum(fractions)
-    subclone_table = subclone_table[subclone_fraction_norm > min_fraction]
-    return subclone_table.reset_index(drop=True).copy()
-def filter_excess_subclones(subclone_table):
-    if subclone_table is None or len(subclone_table.index)==1:
-        return subclone_table
-    subclone_table = subclone_table.sort_values(
-        by=['Subclone_CCF'],
-        ascending=False,
-        kind='mergesort',
-    ).copy()
-
-    top_clone = subclone_table.iloc[0:1]
-    
-    other_clones = subclone_table.iloc[1:]
-    
-    fractions = other_clones['Subclone_Fraction']
-    combined_clone_fraction = math.fsum(fractions)
-    combined_clone_ccf = math.sumprod(other_clones['Subclone_CCF'], fractions) / combined_clone_fraction
-    
-    combined_clone_table =pd.DataFrame({'Subclone_CCF':combined_clone_ccf,'Subclone_Fraction':combined_clone_fraction,'Cluster':other_clones['Cluster'].iloc[0]},index=[other_clones.index[0]])
-    new_subclone_table = pd.concat([top_clone,combined_clone_table])
-    return new_subclone_table

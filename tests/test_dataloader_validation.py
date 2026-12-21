@@ -811,127 +811,28 @@ class SegmentAndMutationAssignmentTest(DataloaderFixtures, unittest.TestCase):
 
 
 class SubcloneValidationTest(unittest.TestCase):
-    @staticmethod
-    def table(**overrides):
-        values = {
-            'Cluster': ['one', 'two'],
-            'Subclone_CCF': [0.8, 0.4],
-            'Subclone_Fraction': [0.3, 0.2],
-        }
-        values.update(overrides)
-        return pd.DataFrame(values)
+    def test_exact_contract_preserves_near_ties_and_literal_ids(self):
+        peak = float(np.nextafter(.5, 1.0))
+        for rows in ('', f'NULL\t{peak}\n001\t0.5\n'):
+            with self.subTest(rows=rows):
+                table = dataloader.load_subclone_table(io.StringIO('Cluster\tSubclone_CCF\n' + rows))
+                result = dataloader.validate_subclone_values(table)
+                self.assertEqual(result['Cluster'].tolist(), ['NULL', '001'] if rows else [])
+                self.assertEqual(result['Subclone_CCF'].dtype, np.float64)
+                self.assertEqual(result['Subclone_CCF'].tolist(), [peak, .5] if rows else [])
 
-    def test_header_only_subclone_table_has_numeric_empty_columns(self):
-        table = pd.DataFrame(columns=dataloader.SUBCLONE_REQUIRED_COLUMNS)
-        for clip_ccf in (False, True):
-            with self.subTest(clip_ccf=clip_ccf):
-                result = dataloader.validate_subclone_values(table, clip_subclone_ccf=clip_ccf)
-                self.assertTrue(result.empty)
-                self.assertEqual(result['Subclone_CCF'].dtype, np.dtype(float))
-                self.assertEqual(result['Subclone_Fraction'].dtype, np.dtype(float))
-                self.assertTrue(dataloader.get_valid_subclones(result).empty)
-
-    def test_subclone_schema_numeric_values_and_fraction_tolerance(self):
-        with self.assertRaisesRegex(
-            ValueError,
-            r'missing required column\(s\): Subclone_CCF, Subclone_Fraction',
+    def test_invalid_peak_sets(self):
+        valid = pd.DataFrame({'Cluster': ['A', 'B'], 'Subclone_CCF': [.3, .4]})
+        for table in (
+            valid.iloc[:, ::-1], valid.drop(columns='Cluster'),
+            valid.assign(Subclone_Fraction=[.1, .2]), valid.assign(N_SNVs=[2, 1]),
+            *(valid.assign(Cluster=['A', v]) for v in [' A ', None, ' ']),
+            *(valid.assign(Subclone_CCF=[.3, v]) for v in [
+                .3, 0, 1, True, False, np.nan, np.inf, -1, 1.2, None, 'wrong',
+            ]),
         ):
-            dataloader.validate_subclone_values(pd.DataFrame({'Cluster': ['a']}))
-
-        table = self.table(
-            Subclone_CCF=['0.8', '0.4'],
-            Subclone_Fraction=[0.6, 0.4000000000005],
-        )
-        result = dataloader.validate_subclone_values(table)
-        self.assertEqual(result['Subclone_CCF'].dtype, np.dtype(float))
-        self.assertAlmostEqual(result['Subclone_Fraction'].sum(), 1.0)
-        self.assertEqual(table['Subclone_CCF'].tolist(), ['0.8', '0.4'])
-
-    def test_subclone_numeric_columns_reject_booleans_nonfinite_range_and_large_sum(self):
-        cases = (
-            ('Subclone_CCF', [True, 0.2], 'Subclone_CCF'),
-            ('Subclone_CCF', [float('nan'), 0.2], 'Subclone_CCF'),
-            ('Subclone_CCF', [-0.1, 0.2], 'Subclone_CCF'),
-            ('Subclone_Fraction', [float('inf'), 0.2], 'Subclone_Fraction'),
-            ('Subclone_Fraction', [1.1, 0.2], 'Subclone_Fraction'),
-        )
-        for column, values, message in cases:
-            with self.subTest(column=column, values=values):
-                with self.assertRaisesRegex(ValueError, message):
-                    dataloader.validate_subclone_values(
-                        self.table(**{column: values})
-                    )
-
-        with self.assertRaisesRegex(ValueError, 'sum to no more than 1'):
-            dataloader.validate_subclone_values(
-                self.table(Subclone_Fraction=[0.7, 0.4])
-            )
-
-    def test_optional_ccf_clipping_warns_and_never_relaxes_other_validation(self):
-        table = self.table(Subclone_CCF=[-0.25, 1.5])
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always')
-            result = dataloader.validate_subclone_values(
-                table,
-                clip_subclone_ccf=True,
-            )
-
-        self.assertEqual(result['Subclone_CCF'].tolist(), [0.0, 1.0])
-        self.assertEqual(len(caught), 1)
-        self.assertIn('Clipping 2 Subclone_CCF values', str(caught[0].message))
-        self.assertIn('1 below 0; 1 above 1', str(caught[0].message))
-
-        with self.assertRaisesRegex(ValueError, 'clip_subclone_ccf must be a boolean'):
-            dataloader.validate_subclone_values(table, clip_subclone_ccf='yes')
-        with self.assertRaisesRegex(ValueError, 'Subclone_CCF must contain finite'):
-            dataloader.validate_subclone_values(
-                self.table(Subclone_CCF=[float('nan'), 2]),
-                clip_subclone_ccf=True,
-            )
-
-    def test_valid_subclone_filter_has_inclusive_ccf_and_strict_fraction_thresholds(self):
-        table = pd.DataFrame({
-            'Cluster': ['low', 'middle', 'high', 'outside'],
-            'Subclone_CCF': [0.1, 0.5, 0.9, 0.95],
-            'Subclone_Fraction': [0.1, 0.2, 0.7, 1.0],
-        })
-
-        result = dataloader.get_valid_subclones(
-            table,
-            min_ccf=0.1,
-            max_ccf=0.9,
-            min_fraction=0.1,
-        )
-
-        self.assertEqual(result['Cluster'].tolist(), ['middle', 'high'])
-        self.assertEqual(table['Cluster'].tolist(), ['low', 'middle', 'high', 'outside'])
-
-    def test_excess_subclones_preserve_top_clone_and_weight_combine_the_rest(self):
-        self.assertIsNone(dataloader.filter_excess_subclones(None))
-        singleton = self.table().iloc[[0]]
-        self.assertIs(dataloader.filter_excess_subclones(singleton), singleton)
-
-        table = pd.DataFrame({
-            'Cluster': ['low', 'top', 'middle'],
-            'Subclone_CCF': [0.2, 0.9, 0.5],
-            'Subclone_Fraction': [0.1, 0.4, 0.3],
-        })
-        result = dataloader.filter_excess_subclones(table)
-
-        self.assertEqual(result['Cluster'].tolist(), ['top', 'middle'])
-        self.assertEqual(result['Subclone_Fraction'].tolist(), [0.4, 0.4])
-        self.assertAlmostEqual(result['Subclone_CCF'].iloc[1], 0.425)
-        self.assertEqual(table['Cluster'].tolist(), ['low', 'top', 'middle'])
-
-    def test_merged_subclone_uses_the_full_weight_and_weighted_ccf(self):
-        table = pd.DataFrame({
-            'Cluster': ['a', 'b', 'c', 'd'],
-            'Subclone_CCF': [0.9, 0.8, 0.7, 0.6],
-            'Subclone_Fraction': [0.4, 0.1, 0.3, 0.2],
-        })
-        merged = dataloader.filter_excess_subclones(table).iloc[1]
-        self.assertEqual(merged['Subclone_Fraction'], 0.6)
-        self.assertEqual(merged['Subclone_CCF'], 41 / 60)
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                dataloader.validate_subclone_values(table)
 
 
 class DataloaderIOAndPloidyTest(DataloaderFixtures, unittest.TestCase):

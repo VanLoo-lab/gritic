@@ -65,7 +65,6 @@ SEGMENT_METADATA_COLUMNS = [
     'Minor_CN',
     'Total_CN',
     'N_Mutations',
-    'Mutation_Rate',
     'WGD_Status',
 ]
 
@@ -81,7 +80,6 @@ ROUTE_TABLE_COLUMNS = [
     'Minor_CN',
     'Total_CN',
     'N_Mutations',
-    'Mutation_Rate',
     'Inference_Route',
     'Probability',
     'Probability_SE',

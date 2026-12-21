@@ -1,5 +1,12 @@
 # GRITIC release notes
 
+## 0.4.20
+
+- Timing now conditions on passing the ALT threshold at each observed depth. This corrects an extra detection weighting that could underestimate subclonal mutation shares. Candidate selection, pooled WGD timing, route evidence and gain times can change.
+- Supply exactly `Cluster` and `Subclone_CCF` for preselected peaks. A segment-specific Dirichlet-tree prior replaces supplied and detection-adjusted assignment fractions. GRITIC no longer filters, clips or merges peaks. The coverage quantile, prior selector and peak filtering options have been removed.
+- The WGD call records the model and thresholds. Segment metadata no longer contains `Mutation_Rate`. Use the optional [all-site coverage analysis](rates.md) for distinct SNVs per eligible Mb.
+- Use version 0.4.20 of the suite. Republish peak tables from verified caller fits and recompute from WGD candidate selection onward in a fresh workspace. Regenerate MUTIC, SIGTIC, PLOTIC and cohort products. Existing posterior summaries cannot reconstruct these fits.
+
 ## 0.4.19
 
 Valid subclone fractions can round just above one after merging or rescaling. GRITIC now assigns zero clonal mass in that case so both fraction priors can run. Positive clonal shares and input validation are unchanged.
