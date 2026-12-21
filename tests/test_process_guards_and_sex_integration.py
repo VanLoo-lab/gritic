@@ -8,11 +8,17 @@ from unittest import mock
 import pandas as pd
 
 from gritic import gritictimer, sampletools
+from gritic.priors import Priors
 
 
 class ProcessSampleGuardTest(unittest.TestCase):
-    def test_invalid_wgd_arguments_fail_before_sample_or_filesystem_access(self):
+    def test_priors_require_validated_settings_before_opening_inputs(self):
+        with self.assertRaisesRegex(TypeError, 'priors must be a Priors instance'):
+            gritictimer.process_sample(None, None, priors={'gain_timing_prior': 'other'})
+
+    def test_invalid_run_arguments_fail_before_sample_or_filesystem_access(self):
         for name, values in (
+            ('ess_fraction', (0, 1, -0.1, 1.1, float('nan'), float('inf'), True, '0.8', None)),
             ('wgd_count', (-1, 2, 0.0, True, '1')),
             ('min_wgd_overlap', (-0.1, 1.1, float('nan'), True, '0.5')),
             ('write_diagnostics', (None, 0, 1, 'false')),
@@ -155,7 +161,13 @@ class ProcessSampleGuardTest(unittest.TestCase):
                 mock.patch.object(gritictimer, 'get_major_cn_mode', return_value=1),
                 mock.patch.object(gritictimer, 'RunDiagnostics', side_effect=AssertionError('disabled tracker')),
             ):
-                gritictimer.process_sample(sample, output, write_diagnostics=False)
+                priors = Priors(gain_timing_prior='jeffreys', subclone_split_prior='jeffreys')
+                gritictimer.process_sample(sample, output, priors=priors, write_diagnostics=False)
+                call = json.loads((output / 'OPTIONAL_wgd_calling_info.json').read_text())
+                self.assertEqual(call['Gain_Timing_Prior'], 'jeffreys')
+                self.assertEqual(call['Subclone_Split_Prior'], 'jeffreys')
+                self.assertEqual(call['WGD_Timing_Prior'], 'uniform')
+                self.assertEqual(call['Subclonal_Mass_Prior'], 'uniform')
                 self.assertTrue((output / 'OPTIONAL_mutation_table.tsv').is_file())
                 self.assertFalse(report.exists())
                 report.write_text('old completed report')

@@ -7,9 +7,10 @@ import warnings
 import numpy as np
 from scipy.special import expit, logsumexp, softmax
 
-from gritic import route_smc_numba
+from gritic import route_smc_numba, validation
 from gritic.precisionio import (
     ANCESTORS,
+    DEFAULT_ESS_FRACTION,
     INITIAL_POPULATIONS,
     MAX_POPULATIONS,
     POSTERIOR_DRAW_COUNT,
@@ -116,12 +117,10 @@ class RoutePool:
         self._archive_sizes = None
         self.seconds += seconds
 
-    def add_population(self, ancestors, *, rng=None):
-        start = time.perf_counter()
-        logz, gains, wgd, shares = sample_population(
-            self.problem, ancestors, self.rng if rng is None else rng,
-        )
-        self.record_population(logz, gains, wgd, shares, time.perf_counter() - start)
+    def add_population(self, ancestors, *, rng=None, ess_fraction=DEFAULT_ESS_FRACTION):
+        self.record_population(*_run_timed_population(
+            self.problem, ancestors, self.rng if rng is None else rng, ess_fraction,
+        ))
 
     def endpoints(self):
         """All terminal chain endpoints across completed populations, with counts per population."""
@@ -235,9 +234,9 @@ def _precision(pools, fixed, prior_weights, *, ancestors=ANCESTORS):
     return diagnostics
 
 
-def _run_timed_population(problem, ancestors, rng):
+def _run_timed_population(problem, ancestors, rng, ess_fraction):
     start = time.perf_counter()
-    logz, gains, wgd, shares = sample_population(problem, ancestors, rng)
+    logz, gains, wgd, shares = sample_population(problem, ancestors, rng, ess_fraction=ess_fraction)
     return logz, gains, wgd, shares, time.perf_counter() - start
 
 
@@ -291,12 +290,13 @@ def _drain_and_raise_first(ordered_futures, in_flight):
                 raise exc
 
 
-def solve_routes(problems, fixed, prior_weights, archive_size):
+def solve_routes(problems, fixed, prior_weights, archive_size, *, ess_fraction=DEFAULT_ESS_FRACTION):
     """Grow each sampled route by the same number of independent populations.
 
     fixed maps parameter-free routes to their exact log evidence. Mirror routes
     can share a fitted key and retain their individual prior weights.
     """
+    ess_fraction = validation.validate_ess_fraction(ess_fraction)
     pools = _make_pools(problems, archive_size)
     parallel = _can_parallelize()
     if parallel:
@@ -322,7 +322,7 @@ def solve_routes(problems, fixed, prior_weights, archive_size):
                 for idx in order:
                     pool, pop_rng = tasks[idx]
                     futures[idx] = executor.submit(
-                        _run_timed_population, pool.problem, ANCESTORS, pop_rng,
+                        _run_timed_population, pool.problem, ANCESTORS, pop_rng, ess_fraction,
                     )
                 in_flight = set(futures)
                 try:
@@ -342,7 +342,7 @@ def solve_routes(problems, fixed, prior_weights, archive_size):
                     pool.record_population(logz, gains, wgd, shares, seconds)
             else:
                 for pool, pop_rng in tasks:
-                    pool.add_population(ANCESTORS, rng=pop_rng)
+                    pool.add_population(ANCESTORS, rng=pop_rng, ess_fraction=ess_fraction)
             current = wanted
             start = time.perf_counter()
             diagnostics = _precision(pools, fixed, prior_weights)
@@ -354,17 +354,18 @@ def solve_routes(problems, fixed, prior_weights, archive_size):
     return _finalize_pools(pools, diagnostics, diagnostic_seconds)
 
 
-def solve_segment_batch(segment_specs, archive_size):
+def solve_segment_batch(segment_specs, archive_size, *, ess_fraction=DEFAULT_ESS_FRACTION):
     """Solve multiple independent segments concurrently while matching single-segment results.
 
     Each entry in ``segment_specs`` is ``(problems, fixed, prior_weights)``.
     """
+    ess_fraction = validation.validate_ess_fraction(ess_fraction)
     segment_specs = list(segment_specs)
     if not segment_specs:
         return []
     if len(segment_specs) == 1 or not _can_parallelize():
         return [
-            solve_routes(problems, fixed, prior_weights, archive_size)
+            solve_routes(problems, fixed, prior_weights, archive_size, ess_fraction=ess_fraction)
             for problems, fixed, prior_weights in segment_specs
         ]
 
@@ -400,7 +401,7 @@ def solve_segment_batch(segment_specs, archive_size):
         futures = [None] * len(tasks)
         for idx in order:
             pool, pop_rng = tasks[idx]
-            fut = executor.submit(_run_timed_population, pool.problem, ANCESTORS, pop_rng)
+            fut = executor.submit(_run_timed_population, pool.problem, ANCESTORS, pop_rng, ess_fraction)
             futures[idx] = fut
             in_flight.add(fut)
             future_to_seg[fut] = seg_index

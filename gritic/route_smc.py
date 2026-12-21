@@ -6,6 +6,7 @@ checked against brute-force integration and quadrature in the tests.
 import numpy as np
 
 from gritic import route_smc_numba
+from gritic.precisionio import DEFAULT_ESS_FRACTION
 from gritic.route_geometry import RouteProblem
 
 
@@ -37,7 +38,7 @@ def compiled_target(problem):
     return target
 
 
-def sample_population(problem, ancestors, rng):
+def sample_population(problem, ancestors, rng, *, ess_fraction=DEFAULT_ESS_FRACTION):
     """Return (log evidence, gain times, WGD times, clone shares) for one run.
 
     Each row of the three posterior arrays is one equally weighted joint draw.
@@ -47,4 +48,5 @@ def sample_population(problem, ancestors, rng):
     ancestors = route_smc_numba.validate_ancestors(ancestors)
     sample = (route_smc_numba.sample_route_population_compiled if isinstance(problem, RouteProblem)
               else route_smc_numba.sample_pooled_wgd_population_compiled)
-    return sample(problem, compiled_target(problem), ancestors, rng, UnresolvedRouteFitError)
+    return sample(problem, compiled_target(problem), ancestors, rng, UnresolvedRouteFitError,
+                  ess_fraction=ess_fraction)

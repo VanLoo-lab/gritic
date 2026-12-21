@@ -1,10 +1,14 @@
 # GRITIC release notes
 
+## 0.4.21
+
+- [Input preparation](development.md#source-intervals-and-observations) exposes the original interval and mutation owners for every retained segment, excluded region and interpolated gap.
+- The [four timing and share priors](advanced.md#timing-and-share-priors) default to uniform. Select `jeffreys` independently for each. Segment WGD timing still uses draws from the pooled posterior. The WGD call records all four choices, the model and the thresholds.
+
 ## 0.4.20
 
 - Timing now conditions on passing the ALT threshold at each observed depth. This corrects an extra detection weighting that could underestimate subclonal mutation shares. Candidate selection, pooled WGD timing, route evidence and gain times can change.
-- Supply exactly `Cluster` and `Subclone_CCF` for preselected peaks. A segment-specific Dirichlet-tree prior replaces supplied and detection-adjusted assignment fractions. GRITIC no longer filters, clips or merges peaks. The coverage quantile, prior selector and peak filtering options have been removed.
-- The WGD call records the model and thresholds. Segment metadata no longer contains `Mutation_Rate`. Use the optional [all-site coverage analysis](rates.md) for distinct SNVs per eligible Mb.
+- Supply exactly `Cluster` and `Subclone_CCF` for preselected peaks. A segment-specific Dirichlet-tree prior replaces supplied and detection-adjusted assignment fractions. GRITIC no longer filters, clips or merges peaks. The coverage quantile, selector for supplied or adjusted fractions and peak filtering options have been removed.
 - Use version 0.4.20 of the suite. Republish peak tables from verified caller fits and recompute from WGD candidate selection onward in a fresh workspace. Regenerate MUTIC, SIGTIC, PLOTIC and cohort products. Existing posterior summaries cannot reconstruct these fits.
 
 ## 0.4.19

@@ -67,8 +67,6 @@ GRITIC accepts chromosomes 1–22 by default and sex chromosomes appropriate to 
 
 Supply one preselected peak per row, with a unique ID and a distinct cancer cell fraction strictly between 0 and 1. A peak at CCF 0.5 represents mutations carried by half the cancer cells. GRITIC estimates how many mutations belong to that peak separately for each segment or pooled WGD class. Omit the table or supply just its header for a clonal-only fit. See the [peak contract](docs/advanced.md#subclone-table) and [conditional read model](docs/advanced.md#detection-correction-and-mutation-share-priors).
 
-For optional per-segment SNV density estimates, provide [site coverage including invariant bases](docs/rates.md) with `--site-depth-histogram`. Timing runs independently of this analysis.
-
 ### Timing eligibility
 
 GRITIC removes zero-copy regions and checks sample coverage before read filtering. The default minimum is 5 reads per chromosome copy (NRPCC). SNVs need at least 3 alternate and 10 total reads. Each source segment must then have at least 4 retained SNVs **before merging**. Consecutive retained segments with the same chromosome and allele counts merge by default, even across gaps. [Worked examples of segment merging](docs/advanced.md#segment-merging)
@@ -85,7 +83,9 @@ For ordinary timing, major copy numbers 1–5 allow any minor count up to the ma
 | Review individual segments | `--details` adds progress and error details on standard error. On success, standard output identifies the sample and directory. |
 | Rerun a sample | Prefer a fresh `--sample-dir`. `--overwrite` reuses a directory and can leave unrelated files from earlier runs. Regenerate downstream results after changing the fit. |
 
-See [all run options](docs/advanced.md#run-options) for read thresholds, priors, intervals and input validation.
+Gain time, WGD time, total subclonal mutation share and the split among peaks each default to a uniform prior. Choose `jeffreys` independently for any of the [four prior options](docs/advanced.md#timing-and-share-priors). Individual segment fits always use the sample’s empirical WGD time distribution.
+
+See [all run options](docs/advanced.md#run-options) for read thresholds, intervals and input validation.
 
 ## Outputs
 

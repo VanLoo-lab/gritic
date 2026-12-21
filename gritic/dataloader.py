@@ -20,6 +20,20 @@ DEFAULT_MAX_MERGE_GAP = None
 
 
 @dataclass(frozen=True)
+class SegmentMap:
+    """Original half-open intervals, input mutation owners and assignable gaps.
+
+    Row keys are zero-based positions before filtering or sorting. A missing
+    Reason indicates retention. Only coordinate assignment interpolates gaps.
+    """
+
+    mode: str
+    intervals: pd.DataFrame
+    observations: pd.DataFrame
+    gaps: pd.DataFrame
+
+
+@dataclass(frozen=True)
 class PreparedSampleInputs:
     """Canonical inputs with the source profile separate from analysis spans."""
 
@@ -28,7 +42,7 @@ class PreparedSampleInputs:
     mutation_table: pd.DataFrame
     sex: str
     supplied_segment_id_map: dict[str, str] | None
-    rate_sources: pd.DataFrame
+    segment_map: SegmentMap
     nrpcc: float | None = None
     mean_coverage: float | None = None
     tumor_ploidy: float | None = None
@@ -883,41 +897,18 @@ def load_input_tables(
     return copy_number_table, mutation_table
 
 
-def drop_zero_copy_mutations(
-    mutation_table,
-    zero_copy_table,
-    *,
-    use_supplied_segment_ids,
-):
-    """Exclude mutations owned by validated original zero-copy segments.
-
-    Do this before expanding retained segment spans, so a merged interval
-    cannot give positive copy numbers to mutations from a deleted interval.
-    """
-    if zero_copy_table.empty:
-        return mutation_table
-
-    if use_supplied_segment_ids:
-        source_ids = mutation_table['Segment_ID'].astype(str)
-        zero_copy_mutations = source_ids.isin(
-            zero_copy_table['Segment_ID'].astype(str)
-        )
-    else:
-        source_ids = pd.Series(pd.NA, index=mutation_table.index, dtype='string')
-        for segment in generate_segment_ids(zero_copy_table).itertuples():
-            in_interval = (
-                mutation_table['Chromosome'].eq(segment.Chromosome)
-                & mutation_table['Position'].ge(segment.Segment_Start)
-                & mutation_table['Position'].lt(segment.Segment_End)
-            )
-            source_ids.loc[in_interval] = segment.Segment_ID
-        zero_copy_mutations = source_ids.notna()
-
+def _drop_zero_copy_mutations(mutation_table, source, owners, supplied):
+    """Drop SNVs belonging to deleted intervals before merging the flanks."""
+    deleted = source['Major_CN'].eq(0).to_numpy()
+    zero_copy_mutations = (owners >= 0) & deleted[owners]
     mutation_count = int(zero_copy_mutations.sum())
     if not mutation_count:
         return mutation_table
 
-    affected_source_ids = sorted(source_ids.loc[zero_copy_mutations].unique())
+    affected = source.iloc[np.unique(owners[zero_copy_mutations])]
+    if not supplied:
+        affected = generate_segment_ids(affected)
+    affected_source_ids = sorted(affected['Segment_ID'].astype(str))
     segment_count = len(affected_source_ids)
     snv_label = 'SNV' if mutation_count == 1 else 'SNVs'
     segment_label = 'segment' if segment_count == 1 else 'segments'
@@ -1030,21 +1021,8 @@ def filter_mutation_table(
     return mutation_table
 
 
-def _filter_copy_number_segments(
-    copy_number_table,
-    mutation_table,
-    *,
-    use_supplied_segment_ids,
-    min_mutation_count,
-):
-    """Keep source intervals meeting the retained-mutation count threshold.
-
-    Supplied IDs determine ownership when present. Otherwise, support is
-    counted in the original half-open intervals. Remove mutations owned by
-    dropped intervals before merging, so they cannot acquire the flanks' CN.
-    Mutations in genuinely uncovered gaps do not support an interval, but
-    remain available for assignment after supported flanks have been merged.
-    """
+def _source_owners(copy_number_table, mutation_table, use_supplied_segment_ids):
+    """Return positional owners, with -1 for uncovered input rows."""
     if use_supplied_segment_ids:
         owners = pd.Index(copy_number_table['Segment_ID'].astype(str)).get_indexer(
             mutation_table['Segment_ID'].astype(str)
@@ -1068,26 +1046,80 @@ def _filter_copy_number_segments(
             )
             owners[indexes[covered]] = segment_indexes[order[matches[covered]]]
 
+    return owners
+
+
+def _filter_copy_number_segments(source, mutations, owners, minimum):
+    """Only read-passing SNVs owned by a source interval count as support."""
     owned = owners >= 0
-    counts = np.bincount(owners[owned], minlength=len(copy_number_table))
-    supported = counts >= min_mutation_count
-    retained = copy_number_table.loc[supported].copy()
+    counts = np.bincount(owners[owned], minlength=len(source))
+    supported = (counts >= minimum) & source['Major_CN'].gt(0).to_numpy()
+    retained = source.loc[supported].copy()
     if retained.empty:
         raise IneligibleSampleError(
             'no_segments_meeting_mutation_count',
-            f'No copy-number segments contain at least {min_mutation_count} '
+            f'No copy-number segments contain at least {minimum} '
             'retained mutations before merging'
         )
-    keep_mutations = np.ones(len(mutation_table), dtype=bool)
-    keep_mutations[owned] = supported[owners[owned]]
-    # Keep source support separate from the post-merge mutation IDs. A true
-    # gap has owner -1 and may inform timing but never represents surveyed bases.
-    mutations = mutation_table.loc[keep_mutations].copy()
-    mutations['_GRITIC_Owner'] = owners[keep_mutations]
-    sources = retained[['Chromosome', 'Segment_Start', 'Segment_End']].copy()
-    sources.index = np.flatnonzero(supported)
-    sources['N_SNVs'] = counts[supported]
-    return retained, mutations, sources
+    keep = ~owned | supported[owners]
+    return retained, mutations.loc[keep].copy(), counts
+
+
+def _segment_map(original, source, source_rows, counts, sex, supplied, retained_ids,
+                 spans, owners, passed, reasons, mutations):
+    """Use the actual filtering and merging decisions, including rejected islands."""
+    intervals = source[list(COPY_NUMBER_REQUIRED_COLUMNS)].copy()
+    intervals['Source_Row'] = source_rows
+    intervals['Normal_Total_CN'] = intervals['Chromosome'].map(
+        lambda chrom: get_normal_total_copy_number(chrom, sex)
+    )
+    deleted = intervals.Major_CN.eq(0)
+    intervals['Support'] = pd.array(counts, dtype='Int64')
+    intervals.loc[deleted, 'Support'] = pd.NA
+    intervals['Segment_ID'] = retained_ids
+    intervals['Reason'] = np.select(
+        [deleted, intervals.Segment_ID.isna()], ['zero-copy', 'insufficient-support'], default=None,
+    )
+    spans = spans.set_index('Segment_ID')
+    for field in ('Start', 'End'):
+        intervals['Final_' + field] = intervals.Segment_ID.map(
+            spans['Segment_' + field].astype('Int64')
+        )
+
+    # An interpolated gap must be inside a merged span and outside *all*
+    # original intervals, including zero-copy and low-support islands.
+    gaps = []
+    if not supplied:
+        previous = active = None
+        for row in intervals.itertuples(index=False):
+            if (active is not None and active.Chromosome == row.Chromosome
+                    and previous.Segment_End < row.Segment_Start < active.Final_End):
+                gaps.append((row.Chromosome, previous.Segment_End, row.Segment_Start, active.Segment_ID))
+            if pd.notna(row.Segment_ID):
+                active = row
+            previous = row
+    gaps = pd.DataFrame(gaps, columns=['Chromosome', 'Segment_Start', 'Segment_End', 'Segment_ID'])
+    if len(original) != len(source):
+        omitted = original.loc[~original.index.isin(source_rows), list(COPY_NUMBER_REQUIRED_COLUMNS)]
+        intervals = pd.concat([intervals, omitted.assign(Source_Row=omitted.index,
+                                                         Reason='unmatched-chromosome')])
+    intervals = intervals.set_index('Source_Row').sort_index().reset_index()
+    intervals['Source_Segment_ID'] = (
+        original['Segment_ID'].astype('string') if 'Segment_ID' in original else pd.NA
+    )
+
+    kept = mutations[['_GRITIC_Row', 'Segment_ID', 'GRITIC_Mutation_ID']].set_index('_GRITIC_Row')
+    reasons[kept.index] = None
+    read_passed = pd.arrays.BooleanArray(passed == 1, passed < 0)
+    observations = pd.DataFrame({
+        'Mutation_Row': np.arange(len(owners)),
+        'Source_Row': pd.arrays.IntegerArray(source_rows[owners], owners < 0),
+        'Read_Passed': read_passed,
+        'Reason': reasons,
+    })
+    for key in ('Segment_ID', 'GRITIC_Mutation_ID'):
+        observations[key] = kept[key]
+    return SegmentMap('supplied' if supplied else 'coordinate', intervals, observations, gaps)
 
 
 def prepare_sample_inputs(
@@ -1146,6 +1178,12 @@ def prepare_sample_inputs(
         copy_number_table.columns,
         mutation_table.columns,
     )
+    copy_number_table = copy_number_table.reset_index(drop=True)
+    original = copy_number_table
+    mutation_table = mutation_table.reset_index(drop=True)
+    reasons = np.full(len(mutation_table), 'unmatched-chromosome', dtype=object)
+    passed = np.full(len(mutation_table), -1, dtype=np.int8)
+    owners = np.full(len(mutation_table), -1, dtype=np.int64)
     source_copy_number_table, mutation_table, sex = (
         validate_or_drop_input_chromosomes(
             copy_number_table,
@@ -1155,10 +1193,12 @@ def prepare_sample_inputs(
             drop_unmatched_chromosomes=drop_unmatched_chromosomes,
         )
     )
+    reasons[mutation_table.index] = 'unrecognized-phasing'
     mutation_table = validate_or_drop_phasing_labels(
         mutation_table,
         drop_unrecognized_phasing=drop_unrecognized_phasing,
     )
+    source_copy_number_table['_GRITIC_Row'] = source_copy_number_table.index
     source_copy_number_table = validate_segment_coordinates(
         source_copy_number_table
     )
@@ -1168,6 +1208,7 @@ def prepare_sample_inputs(
     source_copy_number_table = validate_copy_number_values(
         source_copy_number_table
     )
+    source_rows = source_copy_number_table.pop('_GRITIC_Row').to_numpy()
     mutation_table = validate_mutation_read_counts(mutation_table)
     if 'Position' in mutation_table.columns:
         mutation_table['Position'] = parse_positions(mutation_table['Position'])
@@ -1186,19 +1227,20 @@ def prepare_sample_inputs(
     mutation_table['_GRITIC_Mutation_ID_Component'] = id_components
     if 'Mutation_ID' in mutation_table.columns:
         mutation_table['Mutation_ID'] = id_components
+    reasons[mutation_table.index] = 'unmatched-segment'
     if use_supplied_segment_ids and drop_unmatched_snvs:
         mutation_table = drop_unmatched_segment_id_mutations(
             source_copy_number_table, mutation_table,
         )
 
-    zero_copy = source_copy_number_table['Major_CN'].eq(0)
-    mutation_table = drop_zero_copy_mutations(
-        mutation_table,
-        source_copy_number_table.loc[zero_copy],
-        use_supplied_segment_ids=use_supplied_segment_ids,
+    owners[mutation_table.index] = _source_owners(
+        source_copy_number_table, mutation_table, use_supplied_segment_ids,
     )
-    copy_number_table = source_copy_number_table.loc[~zero_copy].copy()
-    if copy_number_table.empty:
+    reasons[mutation_table.index] = 'zero-copy'
+    mutation_table = _drop_zero_copy_mutations(
+        mutation_table, source_copy_number_table, owners[mutation_table.index], use_supplied_segment_ids,
+    )
+    if source_copy_number_table['Major_CN'].eq(0).all():
         raise IneligibleSampleError(
             'no_nonzero_copy_segments',
             'No copy-number segments remain after dropping zero-copy '
@@ -1227,39 +1269,31 @@ def prepare_sample_inputs(
                 f'minimum ({formatted_min})',
             )
 
+    reasons[mutation_table.index] = 'read-filters'
+    passed[mutation_table.index] = 0
     mutation_table = filter_mutation_table(
         mutation_table,
         min_mutation_alt_count=min_mutation_alt_count,
         min_mutation_coverage=min_mutation_coverage,
     )
-    copy_number_table, mutation_table, rate_sources = _filter_copy_number_segments(
-        copy_number_table,
-        mutation_table,
-        use_supplied_segment_ids=use_supplied_segment_ids,
-        min_mutation_count=min_mutation_count,
+    passed[mutation_table.index] = 1
+    reasons[mutation_table.index] = 'insufficient-support'
+    retained, mutation_table, counts = _filter_copy_number_segments(
+        source_copy_number_table, mutation_table, owners[mutation_table.index], min_mutation_count,
     )
-
-    supplied_segment_id_map = None
+    reasons[mutation_table.index] = 'unmatched-segment'
+    mutation_table['_GRITIC_Row'] = mutation_table.index
+    if not use_supplied_segment_ids:
+        retained['Segment_ID'] = retained.index.astype(str)
     if merge_cn:
-        if use_supplied_segment_ids:
-            copy_number_table, supplied_segment_id_map = merge_segments(
-                copy_number_table,
-                return_segment_id_map=True,
-                max_merge_gap=max_merge_gap,
-                _validated=True,
-            )
-        else:
-            copy_number_table = merge_segments(
-                copy_number_table, max_merge_gap=max_merge_gap, _validated=True,
-            )
+        copy_number_table, merged_ids = merge_segments(
+            retained, return_segment_id_map=True, max_merge_gap=max_merge_gap, _validated=True,
+        )
     else:
-        analysis_table = generate_segment_ids(copy_number_table)
-        if use_supplied_segment_ids:
-            supplied_segment_id_map = dict(zip(
-                copy_number_table['Segment_ID'].astype(str),
-                analysis_table['Segment_ID'],
-            ))
-        copy_number_table = analysis_table.reset_index(drop=True)
+        copy_number_table = generate_segment_ids(retained).reset_index(drop=True)
+        merged_ids = dict(zip(retained['Segment_ID'].astype(str), copy_number_table['Segment_ID']))
+    retained_ids = retained['Segment_ID'].astype(str).map(merged_ids)
+    supplied_segment_id_map = merged_ids if use_supplied_segment_ids else None
     copy_number_table['Total_CN'] = (
         copy_number_table['Major_CN'] + copy_number_table['Minor_CN']
     )
@@ -1291,18 +1325,10 @@ def prepare_sample_inputs(
         mutation_table.pop('_GRITIC_Mutation_ID_Component'),
     )
     validate_phasing_copy_number_consistency(mutation_table)
-    # Each merged span starts at its first retained source, including when
-    # support is disabled and some sources have no mutations. Carry that ID
-    # across its other sources in genomic order. Row offsets refer to the
-    # final mutation table, whose order format_mutation_table preserves.
-    owners = mutation_table.pop('_GRITIC_Owner')
-    rows = mutation_table.groupby(owners, sort=False).indices
-    rate_sources['Rows'] = [rows.get(i, []) for i in rate_sources.index]
-    keys = ['Chromosome', 'Segment_Start']
-    span_starts = copy_number_table.set_index(keys)['Segment_ID']
-    rate_sources['Segment_ID'] = span_starts.reindex(
-        pd.MultiIndex.from_frame(rate_sources[keys])
-    ).ffill().to_numpy()
+    segment_map = _segment_map(
+        original, source_copy_number_table, source_rows, counts, sex,
+        use_supplied_segment_ids, retained_ids, copy_number_table, owners, passed, reasons, mutation_table,
+    )
     mutation_table = format_mutation_table(mutation_table)
     return PreparedSampleInputs(
         source_copy_number_table=source_copy_number_table,
@@ -1310,7 +1336,7 @@ def prepare_sample_inputs(
         mutation_table=mutation_table,
         sex=sex,
         supplied_segment_id_map=supplied_segment_id_map,
-        rate_sources=rate_sources,
+        segment_map=segment_map,
         nrpcc=nrpcc,
         mean_coverage=mean_coverage,
         tumor_ploidy=tumor_ploidy,
@@ -1599,10 +1625,11 @@ def merge_segments(
                 indexes_to_delete.append(index)
                 cn_table.loc[forward_index,'Segment_Start'] = cn_table.loc[index,'Segment_Start']
                 if return_segment_id_map:
-                    source_ids_by_index[forward_index] = (
-                        source_ids_by_index[index]
-                        + source_ids_by_index[forward_index]
-                    )
+                    # Move the accumulated list to avoid retaining every prefix
+                    # of a long run of adjacent equal-copy intervals.
+                    joined = source_ids_by_index.pop(index)
+                    joined.extend(source_ids_by_index[forward_index])
+                    source_ids_by_index[forward_index] = joined
 
     merged_table = cn_table.loc[~cn_table.index.isin(indexes_to_delete)].copy()
     if not _validated:
@@ -1616,6 +1643,8 @@ def merge_segments(
         for source_segment_id in source_ids_by_index[index]:
             segment_id_map[source_segment_id] = merged_segment_id
     return merged_table.reset_index(drop=True), segment_id_map
+
+
 def assign_cn_to_snv(
     snv_table,
     cn_table,
@@ -1637,21 +1666,11 @@ def assign_cn_to_snv(
         snv_table['Segment_ID'] = snv_table['Segment_ID'].astype(str)
     else:
         cn_table = generate_segment_ids(cn_table)
-        snv_table.loc[:, 'Segment_ID'] = "None"
-        numeric_positions = (
-            snv_table['Position']
-            if _validated
-            else parse_positions(snv_table['Position'])
-        )
-        for _, segment in cn_table.iterrows():
-            matching_segments = (
-                (snv_table['Chromosome'] == segment['Chromosome'])
-                & (numeric_positions >= segment['Segment_Start'])
-                & (numeric_positions < segment['Segment_End'])
-            )
-            snv_table.loc[matching_segments, 'Segment_ID'] = segment['Segment_ID']
-
-        matched_mutations = snv_table['Segment_ID'] != 'None'
+        if not _validated:
+            snv_table['Position'] = parse_positions(snv_table['Position'])
+        # Use the same half-open ownership rule for original and merged spans.
+        owners = _source_owners(cn_table, snv_table, False)
+        matched_mutations = owners >= 0
         unmatched_snv_count = int((~matched_mutations).sum())
         if unmatched_snv_count:
             snv_label = 'SNV' if unmatched_snv_count == 1 else 'SNVs'
@@ -1669,6 +1688,7 @@ def assign_cn_to_snv(
                 stacklevel=2,
             )
             snv_table = snv_table.loc[matched_mutations].copy()
+        snv_table['Segment_ID'] = cn_table['Segment_ID'].to_numpy()[owners[matched_mutations]]
 
     copy_number_annotation_columns = [
         'Chromosome',

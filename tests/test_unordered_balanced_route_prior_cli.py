@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from gritic import cli, gritictimer
+from gritic.priors import Priors
 
 
 class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
@@ -145,6 +146,7 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
 
     def test_prior_reaches_pooled_wgd_classifier(self):
         classifier = self.classifier_mock()
+        priors = Priors(wgd_timing_prior='jeffreys')
         pooled_segment = SimpleNamespace(
             major_cn=2,
             subclone_table=None,
@@ -175,10 +177,13 @@ class UnorderedBalancedRoutePriorCliTest(unittest.TestCase):
                 min_mutation_alt_count=3,
                 min_mutation_coverage=10,
                 unordered_balanced_route_prior=True,
+                priors=priors,
                 rng=np.random.default_rng(8128),
             )
 
         self.assertIs(problem, mock.sentinel.problem)
+        self.assertIs(route_classifier.call_args.kwargs['priors'], priors)
+        self.assertTrue(route_classifier.call_args.kwargs['wgd_clock'])
         self.assertIs(fitted_classifier, classifier)
         self.assertIs(
             route_classifier.call_args.kwargs[

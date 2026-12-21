@@ -5,13 +5,14 @@ from scipy.special import logsumexp
 
 from gritic import route_smc, route_smc_numba
 from gritic.gritictimer import RouteClassifier
+from gritic.priors import Priors
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
-from gritic.wgd_posterior import fit_pooled_wgd
+from gritic.wgd_posterior import _PooledWGD, fit_pooled_wgd
 from tests.smc_stores import favouring, mult_store
 
 
-def route_problem(copy_number, route_id, store, wgd):
-    routes = RouteClassifier(*copy_number, True, "Default", rng=np.random.default_rng(93)).routes
+def route_problem(copy_number, route_id, store, wgd, priors=Priors()):
+    routes = RouteClassifier(*copy_number, True, "Default", priors=priors, rng=np.random.default_rng(93)).routes
     route, = [r for r in routes.values() if route_id is None or r.short_id == route_id]
     return RouteProblem(route, store, wgd)
 
@@ -32,13 +33,14 @@ def brute_force(problem, rng, draws=400_000):
     return logsumexp(joint), atoms, atoms @ gains, atoms @ shares
 
 
-def test_route_posterior_matches_brute_force():
+@pytest.mark.parametrize("priors", [Priors(), Priors(gain_timing_prior="jeffreys")])
+def test_route_posterior_matches_brute_force(priors):
     # One gain is tied to each side of WGD, a third can fall on either side, the
     # three WGD times have unequal masses and a subclone share is unknown.
     rows = np.ones((5, 5)) + 7 * np.eye(5)
     store = mult_store(rows, [6, 3, 2, 2, 2], 4, 2, 1)
     atoms = EmpiricalWGD(np.repeat([.05, .4, .95], [2, 1, 7]))
-    problem = route_problem((4, 2), "d0cb357ea", store, atoms)
+    problem = route_problem((4, 2), "d0cb357ea", store, atoms, priors)
     log_z, wgd_probs, gains, shares = brute_force(problem, np.random.default_rng(7))
 
     rng = np.random.default_rng(1)
@@ -62,11 +64,13 @@ def move_wgd(problem, gains, wgd, shares, ll, beta, scale, rng):
     assert status == route_smc_numba._STATUS_OK
 
 
-def test_wgd_move_obeys_detailed_balance():
+@pytest.mark.parametrize("timing", ["uniform", "jeffreys"])
+def test_wgd_move_obeys_detailed_balance(timing):
     # With one gain on each side, the feasible gain region at WGD time w has area
     # w * (1 - w). The move must weigh each atom's mass against that area.
     atoms = np.array([0., .005, .02, .35, .55, .55, .88, .99, 1.])
-    problem = route_problem((4, 0), "6e3f333cb", favouring(1, 3, 4, 0, 1, count=3), atoms)
+    problem = route_problem((4, 0), "6e3f333cb", favouring(1, 3, 4, 0, 1, count=3), atoms,
+                            Priors(gain_timing_prior=timing))
     feasible = np.array([.02, .35, .55, .88])
     draws = 24000
     wgd = np.repeat(feasible, draws)
@@ -84,7 +88,8 @@ def test_wgd_move_obeys_detailed_balance():
     assert np.all(transition.diagonal(offset=1) > .01)
     np.testing.assert_allclose(transition.sum(axis=1), 1.)
     atom_counts = np.array([1., 1., 2., 1.])
-    density = atom_counts * np.exp(beta * start_ll) / (feasible * (1 - feasible))
+    u = feasible if timing == "uniform" else 2 / np.pi * np.arcsin(np.sqrt(feasible))
+    density = atom_counts * np.exp(beta * start_ll) / (u * (1 - u))
     flux = (density / density.sum())[:, None] * transition
     np.testing.assert_allclose(flux, flux.T, rtol=0, atol=.0025)
 
@@ -136,7 +141,8 @@ def test_unmarked_route_draws_wgd_afresh_from_the_prior():
 
 
 def test_gain_pinned_by_wgd_still_lets_the_clone_share_move():
-    routes = RouteClassifier(3, 1, True, "Default", rng=np.random.default_rng(125)).routes
+    priors = Priors(gain_timing_prior="jeffreys", subclonal_mass_prior="jeffreys")
+    routes = RouteClassifier(3, 1, True, "Default", priors=priors, rng=np.random.default_rng(125)).routes
     candidates = [RouteProblem(r, favouring(-1, 9, 3, 1, 1, count=3), [0.]) for r in routes.values()]
     problem, = [p for p in candidates if p.n_gains == 1 and not p.free_gains([0.]).any()]
     log_z, gains, wgd, shares = route_smc.sample_population(problem, 512, np.random.default_rng(251400))
@@ -150,37 +156,93 @@ def test_gain_pinned_by_wgd_still_lets_the_clone_share_move():
     np.testing.assert_array_equal(wgd, 0.)
 
 
-def pooled_classes():
+def pooled_classes(priors=Priors()):
     problems = []
     for minor_cn, rows, counts in ((0, [[6, 1, 1], [1, 6, 1], [1, 1, 6]], [9, 6, 3]),
                                    (1, [[6, 1, 1], [1, 6, 1], [1, 1, 6]], [7, 4, 4])):
-        routes = RouteClassifier(2, minor_cn, False, "No_WGD", rng=np.random.default_rng(1)).routes
+        routes = RouteClassifier(2, minor_cn, False, "No_WGD", priors=priors,
+                                 wgd_clock=True, rng=np.random.default_rng(1)).routes
         route, = routes.values()
         problems.append(RouteProblem(route, mult_store(rows, counts, 2, minor_cn, 1), None))
     return problems
 
 
-def test_pooled_wgd_matches_quadrature():
-    # Two classes share one duplication time and each has its own subclone share.
-    problems = pooled_classes()
-    times = (np.arange(1000) + .5) / 1000
-    s = np.sin(np.pi / 2 * (np.arange(300) + .5) / 300)**2
-    shares = np.column_stack((1 - s, s))
-    log_time, share_means = 0., []
-    for problem in problems:
-        grid_times = np.repeat(times, len(s))[:, None]
-        ll = problem.log_likelihood(grid_times, np.full(len(grid_times), np.nan), np.tile(shares, (len(times), 1)))
-        joint = ll.reshape(len(times), len(s))
-        log_time = log_time + logsumexp(joint, axis=1)
-        share_means.append(np.exp(joint - logsumexp(joint, axis=1, keepdims=True)) @ s)
-    density = np.exp(log_time - logsumexp(log_time))
-    cdf = np.cumsum(density) - density / 2
+def test_incremental_ess_fraction_uses_only_finite_particles():
+    ll = np.array([-np.inf, -12., -7., -5., -1., 0.])
+    beta = 0.2
+    for fraction in (0.55, 0.8, 0.9):
+        power = route_smc_numba._next_beta(beta, ll, fraction)
+        weights = np.exp((power - beta) * ll[np.isfinite(ll)])
+        ess = weights.sum() ** 2 / (weights @ weights)
+        assert ess / len(weights) == pytest.approx(fraction, rel=0., abs=1e-12)
+    assert route_smc_numba._next_beta(beta, ll, 0.25) == 1.0
 
-    posterior, class_shares = fit_pooled_wgd(problems, np.random.default_rng(804))
-    probs = [.05, .5, .95]
-    np.testing.assert_allclose(posterior.quantile(probs), np.interp(probs, cdf, times), atol=.015)
-    for block, conditional_mean in zip(class_shares, share_means, strict=True):
-        assert block[:, 1].mean() == pytest.approx(density @ conditional_mean, abs=.015)
+
+def test_ess_fraction_is_per_fit_for_routes_and_pooled_wgd():
+    classes = pooled_classes()
+    for problem in (classes[0], _PooledWGD(classes)):
+        def run(**settings):
+            return route_smc.sample_population(problem, 64, np.random.default_rng(137), **settings)
+
+        default = run()
+        changed = run(ess_fraction=0.6)
+        assert changed[0] != default[0]
+        for original, explicit in zip(default, run(ess_fraction=0.8), strict=True):
+            np.testing.assert_array_equal(original, explicit)
+
+
+def pooled_reference(priors, nodes):
+    """Integrate each class separately and apply the common clock prior once."""
+    from scipy.optimize import brentq
+    from scipy.special import roots_legendre
+
+    x, weights = roots_legendre(nodes)
+    weights *= .5
+
+    def transform(u, prior):
+        return np.sin(np.pi / 2 * u)**2 if prior == "jeffreys" else u
+
+    q = transform((x + 1) / 2, priors.subclonal_mass_prior)
+
+    def integral(upper, moment=None):
+        limit = (2 / np.pi * np.arcsin(np.sqrt(upper))
+                 if priors.wgd_timing_prior == "jeffreys" else upper)
+        t = transform(limit * (x[:, None] + 1) / 2, priors.wgd_timing_prior)
+        product = np.ones(nodes)
+        for minor, (a, b, c) in enumerate(((9, 6, 3), (7, 4, 4))):
+            double = (1 - q) * t / (2 + minor - t)
+            single = 1 - q - double
+            # The three fixture rows have 6 on the diagonal and 1 elsewhere.
+            joint = ((1 + 5 * single) / 8)**a * ((1 + 5 * double) / 8)**b * ((1 + 5 * q) / 8)**c
+            product *= joint @ (weights * q if moment == minor else weights)
+        return limit * (weights @ product)
+
+    z = integral(1.)
+    dates = [brentq(lambda t: integral(t) / z - p, 0., 1., xtol=1e-14) for p in (.05, .5, .95)]
+    means = [integral(1., minor) / z for minor in (0, 1)]
+    return np.array([*dates, *means, np.log(z)])
+
+
+@pytest.mark.parametrize("priors", [
+    Priors(), Priors(gain_timing_prior="jeffreys", subclonal_mass_prior="jeffreys"),
+    Priors(wgd_timing_prior="jeffreys"),
+    Priors(wgd_timing_prior="jeffreys", subclonal_mass_prior="jeffreys", subclone_split_prior="jeffreys"),
+])
+def test_pooled_wgd_matches_quadrature(priors):
+    reference = pooled_reference(priors, 48)
+    np.testing.assert_allclose(reference, pooled_reference(priors, 96), atol=1e-12, rtol=0.)
+    if priors.wgd_timing_prior == priors.subclonal_mass_prior == "jeffreys":
+        assert reference[0] == pytest.approx(.1527415854, abs=1e-10)
+    posterior, class_shares = fit_pooled_wgd(pooled_classes(priors), np.random.default_rng(804))
+    # Timing density varies across the posterior. Compare empirical probabilities
+    # at fixed reference dates using four Monte Carlo standard errors. Across
+    # 256 joint-Jeffreys fits the observed SDs were .00504, .01138 and .00464.
+    probs = np.array([.05, .5, .95])
+    observed = (posterior.draws[:, None] <= reference[:3]).mean(axis=0)
+    scale = np.maximum(np.sqrt(probs * (1 - probs) / len(posterior.draws)), [.0051, .0114, .0047])
+    assert np.all(np.abs(observed - probs) <= 4 * scale), observed
+    for block, mean in zip(class_shares, reference[3:5], strict=True):
+        assert block[:, 1].mean() == pytest.approx(mean, abs=.015)
 
 
 @pytest.mark.parametrize("ancestors", [32, 64., True])

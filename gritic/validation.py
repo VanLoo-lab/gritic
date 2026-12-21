@@ -152,6 +152,25 @@ def validate_proportion(value, parameter_name, *, allow_zero=True):
     return float(value)
 
 
+def validate_ess_fraction(value):
+    """Return an incremental ESS target representable strictly inside (0, 1)."""
+    if isinstance(value, Real) and 0 < value < 1:
+        fraction = float(value)
+        if 0 < fraction < 1:
+            return fraction
+    raise ValueError('ess_fraction must be a finite number strictly between 0 and 1')
+
+
+def ess_fraction_number(value):
+    """Parse the shared SMC target for argparse."""
+    try:
+        return validate_ess_fraction(float(value))
+    except (TypeError, ValueError, OverflowError) as error:
+        raise argparse.ArgumentTypeError(
+            'must be a finite number strictly between 0 and 1'
+        ) from error
+
+
 def positive_unit_interval_number(value):
     """Parse an argparse value as a finite number in (0, 1]."""
     try:

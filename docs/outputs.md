@@ -27,7 +27,6 @@ Append each suffix below to `SAMPLE_ID`. We recommend only considering gained se
 | [`_segment_context_table.tsv`](#_segment_context_tabletsv) | Segment-to-context mapping. |
 | [`_count_group_likelihood_table.tsv`](#_count_group_likelihood_tabletsv) | Multiplicity likelihoods by count group and context. |
 | [`_segment_group_table.tsv`](#_segment_group_tabletsv) | Mutation counts by segment and phase group. |
-| [`_segment_snv_rates.tsv`](#_segment_snv_ratestsv) | Optional distinct SNVs per eligible reference Mb and uncertainty. |
 | [`_subclone_table.tsv`](#_subclone_tabletsv) | Processed subclone inputs. |
 | [`_timing_dicts`](#timing-archives) | Posterior archives for downstream mutation timing. |
 
@@ -46,7 +45,7 @@ Append each suffix below to `SAMPLE_ID`. We recommend only considering gained se
 
 Each summary samples 2,048 route-and-timing combinations per particle segment. Each draw chooses a route with replacement according to its probability and takes the gain times and WGD time together from one randomly chosen archive row. Only gains with `Proportion >= 0.8` are reported. Its denominator includes all 2,048 draws, including routes with no independent gains.
 
-Gain and WGD statistics on a row use the same subset of draws in which that gain exists. WGD-related fields are blank in non-WGD runs. Segment coordinates, copy numbers, mutation count, mutation rate, and WGD status accompany these results.
+Gain and WGD statistics on a row use the same subset of draws in which that gain exists. WGD-related fields are blank in non-WGD runs. Segment coordinates, copy numbers, mutation count, and WGD status accompany these results.
 
 Standard deviations describe the spread of the posterior draws, using the population definition (`ddof=0`, dividing by the number of draws). They are not standard errors of the mean. Means and standard deviations use all draws in the subset, regardless of the configured interval width or method.
 
@@ -86,7 +85,7 @@ Columns are `Sample_ID`, `Segment`, `Route`, `Node`, `Node_Phasing`, `Route_Prob
 
 ### `_wgd_calling_info.json`
 
-Every call records `Read_Likelihood` (`depth_conditional_binomial`), `Share_Prior` (`dirichlet_tree_half`), `Min_Alt`, `Min_Depth` and `Min_Mutations`, even with diagnostics disabled. These thresholds apply to ALT reads, total reads and source-interval mutation counts, respectively.
+Every call records `Read_Likelihood` (`depth_conditional_binomial`) and the four [prior choices](advanced.md#timing-and-share-priors) in `Gain_Timing_Prior`, `WGD_Timing_Prior`, `Subclonal_Mass_Prior` and `Subclone_Split_Prior`, even with diagnostics disabled. Each value is `uniform` or `jeffreys`. The thresholds `Min_Alt`, `Min_Depth` and `Min_Mutations` apply to ALT reads, total reads and source-interval mutation counts, respectively.
 
 The JSON contains `WGD_Status`, `Major_CN_Mode`, `Overlap_Proportion`, `Best_Overlap_Timing`, `WGD_Timing`, `WGD_Timing_CI_Low`, and `WGD_Timing_CI_High`. Missing numeric values are `null`. A positive call also records `WGD_Timing_CI_Width` and `WGD_Timing_CI_Method`, so consumers can reproduce the interval from the saved draws.
 
@@ -116,8 +115,9 @@ The report has format
 - For a called WGD, `analysis.wgd_inference` records the number of SMC populations and ancestors per population, the saved draw count (`draws`), the number of endpoints used for the precision check (`precision_draws`) and the largest leave-one-population-out tail-equivalent CDF standard error (`timing_se`) evaluated at quantiles of all rejuvenated endpoints before selecting the saved draws. `quantile_probabilities` gives the probabilities checked. `rejuvenation_steps` gives the number of posterior moves per saved draw. `max_start_correlation` measures the largest absolute correlation between starting and ending WGD times or their tail indicators. `met` records whether both precision checks passed.
 - For each timed segment, `analysis.route_inference` lists its routes by fitting method. `Unphased_Mirror` identifies routes that reuse the fit named in `Inference_Route`. For SMC fits, `precision` records the ancestors per population (`ancestors`), independent populations per route (`populations`), and the representative IDs of the two highest-probability distinct fits (`leading_fit_ids`, highest first). An unphased mirror pair contributes its combined posterior mass to one fit. The decision uses the standard error of the runner-up's probability conditional on the leading pair (`leading_pair_probability_se`), the largest standard error of any distinct fit's posterior probability (`max_probability_se`), and the endpoint tail-probability standard error (`timing_se`) when the segment has a monitored time. `met` records whether the applicable checks pass. Supplementary values in nats give the log-odds standard error of the leading distinct pair (`odds_se`) and the root-mean-square log-odds standard error across all distinct pairs (`all_pairs_odds_se`). With one supported fit, the route probabilities are exact.
 - In both diagnostics, `timing_quantities` names the times that contribute to `timing_se`. Segments can include `labeled_gain_times`, `earliest_gain_time` and `wgd_time`. The pooled clock checks `wgd_time`. A segment with only clone shares to fit has an empty list and a null `timing_se`. The field `clone_share_precision_assessed` is false because neither stopping rule estimates Monte Carlo error on clone shares.
-- The resolved random seed (including an automatically generated seed), WGD
-  settings, timing intervals, priors and sample-preprocessing settings.
+- The resolved random seed (including an automatically generated seed), incremental
+  ESS target (`settings.ess_fraction`), WGD settings, timing intervals, priors
+  and sample-preprocessing settings.
 - CLI input paths. Python API callers can supply these with the optional
   `process_sample(..., input_paths={...})` argument. Input paths are provenance,
   not copies or checksums of the input data.
@@ -184,10 +184,6 @@ The exported mutation TSV retains coordinates and `Context`, but omits repeated 
 #### `_subclone_table.tsv`
 
 The columns are `Cluster`, `Subclone_CCF` in input order. The first peak corresponds to `Log_Prob_Subclone_0`. A clonal-only fit writes the header alone. Fitted `Clone_Share` and `Mult` values describe mutation shares before read filtering.
-
-#### `_segment_snv_rates.tsv`
-
-Written only with `--site-depth-histogram`. See the [coverage specification, estimator and status codes](rates.md). The route and posterior tables retain `N_Mutations` and segment coordinates. Dividing that count by the span measures observed calls per spanned base, including any gaps.
 
 ## Downstream formats
 

@@ -7,16 +7,24 @@ import pytest
 from gritic import route_smc, route_smc_numba, wgd_posterior
 from gritic.distributiontools import IntervalSpec, get_interval_bounds
 from gritic.gritictimer import RouteClassifier
+from gritic.priors import Priors
 from gritic.route_geometry import RouteProblem
 from gritic.wgd_posterior import WGDPosterior, _PooledWGD, _factor, _population_timing_se, fit_pooled_wgd
 from tests.smc_stores import mult_store
 
 
-def two_copy_class(counts, n_subclones=0):
+def two_copy_class(counts, n_subclones=0, *, priors=Priors()):
     """A 2+0 class whose reads are certainly multiplicity one (counts[0]) or two (counts[1])."""
-    route, = RouteClassifier(2, 0, False, "No_WGD", rng=np.random.default_rng(1)).routes.values()
+    route, = RouteClassifier(2, 0, False, "No_WGD", priors=priors,
+                             wgd_clock=True, rng=np.random.default_rng(1)).routes.values()
     store = mult_store(np.eye(2, 2 + n_subclones), counts, 2, 0, n_subclones)
     return RouteProblem(route, store, None)
+
+
+def test_pooled_classes_must_agree_on_the_clock_prior():
+    with pytest.raises(ValueError, match="one timing prior"):
+        _PooledWGD([two_copy_class([1, 2]),
+                    two_copy_class([2, 1], priors=Priors(wgd_timing_prior="jeffreys"))])
 
 
 def test_joint_smc_recovers_overlap_far_from_both_class_modes():
@@ -80,14 +88,16 @@ def test_pooled_clock_adds_only_the_populations_needed(monkeypatch, checks, corr
         shares = np.concatenate([p[3] for p in populations])
         return times, shares, np.repeat(np.arange(len(populations)), 512), 8, correlation
 
-    monkeypatch.setattr(wgd_posterior.route_smc_numba, "sample_pooled_wgd_batch_compiled",
-                        lambda problem, target, ancestors, rngs, error, executor=None:
-                        [sample_population(problem, ancestors, rng) for rng in rngs])
+    def sample_batch(problem, target, ancestors, rngs, error, *, executor, ess_fraction):
+        assert ess_fraction == 0.7
+        return [sample_population(problem, ancestors, rng) for rng in rngs]
+
+    monkeypatch.setattr(wgd_posterior.route_smc_numba, "sample_pooled_wgd_batch_compiled", sample_batch)
     monkeypatch.setattr(wgd_posterior, "_population_timing_se", timing_se)
     monkeypatch.setattr(wgd_posterior, "_rejuvenate", rejuvenate)
     warning = nullcontext() if met else pytest.warns(RuntimeWarning, match="Pooled WGD SMC precision target unmet")
     with warning:
-        posterior, (shares,) = fit_pooled_wgd([two_copy_class([2, 2], 1)], np.random.default_rng(7))
+        posterior, (shares,) = fit_pooled_wgd([two_copy_class([2, 2], 1)], np.random.default_rng(7), ess_fraction=0.7)
 
     assert posterior.diagnostics["precision_draws"] == len(samples) * 512
     assert len(posterior.draws) == len(np.unique(posterior.draws)) == 2048

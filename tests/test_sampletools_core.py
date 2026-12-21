@@ -171,7 +171,6 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
         self.assertEqual(segment.n_mutations, 3)
         self.assertEqual(segment.width, 100)
         self.assertEqual(segment.get_n_subclones(), 0)
-        np.testing.assert_allclose(segment.state_vafs, [2/7, 4/7])
 
         probability_columns = ['Log_Prob_Mult_1', 'Log_Prob_Mult_2']
         np.testing.assert_allclose(
@@ -204,16 +203,18 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
         )
 
         self.assertEqual(segment.n_subclones, 2)
-        np.testing.assert_allclose(segment.state_vafs, np.array([1., 2., .6, .25]) * 2 / 7)
         probability_columns = [
             'Log_Prob_Mult_1',
             'Log_Prob_Mult_2',
             'Log_Prob_Subclone_0',
             'Log_Prob_Subclone_1',
         ]
+        vafs = np.array([1., 2., .6, .25]) * 2 / 7
+        alt = segment.count_group_table['Tumor_Alt_Count'].to_numpy()
+        expected = binom.pmf(alt[:, None], 20, vafs)
         np.testing.assert_allclose(
-            np.exp(segment.count_group_table[probability_columns]).sum(axis=1),
-            1.0,
+            np.exp(segment.count_group_table[probability_columns]),
+            expected / expected.sum(axis=1, keepdims=True),
         )
 
     def test_probability_and_detection_tail_match_closed_form_values(self):

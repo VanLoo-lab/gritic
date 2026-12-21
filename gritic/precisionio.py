@@ -26,6 +26,7 @@ from gritic.tableschemas import (
 # to first order. Use this probability scale across the posterior.
 ROUTE_PROBABILITY_TARGET = .075 / 4
 TIMING_TARGET = .008
+DEFAULT_ESS_FRACTION = 0.8
 ANCESTORS = 512
 INITIAL_POPULATIONS = 4
 MAX_POPULATIONS = 16

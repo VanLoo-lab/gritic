@@ -294,8 +294,9 @@ class RoutePrecisionTest(unittest.TestCase):
                 checked = []
                 precision = ri._precision
 
-                def sample(problem, ancestors, rng):
+                def sample(problem, ancestors, rng, *, ess_fraction):
                     self.assertEqual(ancestors, 512)
+                    self.assertEqual(ess_fraction, 0.7)
                     return cloud(np.log(next(draws[problem.key])), [.5], 31)
 
                 def check(pools, fixed, priors):
@@ -308,7 +309,7 @@ class RoutePrecisionTest(unittest.TestCase):
                         patch.object(ri, "_precision", side_effect=check):
                     warnings.simplefilter("error", RuntimeWarning)
                     priors = [(key, 1.) for key in (*problems, *fixed)]
-                    result, diagnostics = ri.solve_routes(problems, fixed, priors, archive_size=30)
+                    result, diagnostics = ri.solve_routes(problems, fixed, priors, archive_size=30, ess_fraction=0.7)
                 self.assertEqual([d["populations"] for d in checked], expected_rounds)
                 self.assertTrue(diagnostics["met"])
                 self.assertGreater(checked[0][field], .075 if field == "odds_se" else ri.ROUTE_PROBABILITY_TARGET)

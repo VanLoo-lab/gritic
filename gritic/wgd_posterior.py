@@ -4,8 +4,9 @@ import warnings
 
 import numpy as np
 
-from gritic import route_smc, route_smc_numba
+from gritic import route_smc, route_smc_numba, validation
 from gritic.distributiontools import get_interval_bounds
+from gritic.precisionio import DEFAULT_ESS_FRACTION
 from gritic.route_inference import (
     ANCESTORS, INITIAL_POPULATIONS, POSTERIOR_DRAW_COUNT, TAIL_PROB, TIMING_TARGET,
     populations_needed, select_population_rows,
@@ -40,9 +41,9 @@ class WGDPosterior:
 
 
 class _PooledWGD:
-    """A single uniform gain time and independent Dirichlet-tree shares per class.
+    """A single clock and independent Dirichlet-tree shares per class.
 
-    The pooled simplex uses auxiliary class totals from a half-Dirichlet.
+    The pooled simplex uses auxiliary class totals from the base Dirichlet.
     Only the normalized shares within a class enter its read likelihood.
     Classes without subclones need no share coordinates.
     """
@@ -50,8 +51,11 @@ class _PooledWGD:
         self.problems = tuple(problems)
         if not 1 <= len(self.problems) <= 3 or any(p.n_gains != 1 for p in self.problems):
             raise ValueError("Pooled WGD requires one to three single-gain copy-number classes")
+        self.jeffreys_timing = self.problems[0].jeffreys_timing
+        if any(p.jeffreys_timing != self.jeffreys_timing for p in self.problems):
+            raise ValueError("Pooled WGD classes must share one timing prior")
         parameters = [p.alpha for p in self.problems if len(p.alpha) > 1]
-        self.alpha = np.concatenate(parameters) if parameters else np.array([0.5])
+        self.alpha = np.concatenate(parameters) if parameters else np.ones(1)
 
     def class_shares(self, shares):
         offset = 0
@@ -167,14 +171,17 @@ def _rejuvenate(problem, populations, rng):
     coordinates = np.concatenate([
         _coordinates(gains, shares) for _, gains, _, shares in populations
     ])
+    if problem.jeffreys_timing:
+        coordinates[:, 0] = route_smc_numba.jeffreys_cdf(coordinates[:, 0])
     factor = _factor(coordinates)
     _, _, _, steps, _ = _endpoint_chains(problem, populations, factor, _PILOT_DRAW_COUNT,
                                          _REJUVENATION_CHECKS, rng)
     return _endpoint_chains(problem, populations, factor, len(coordinates), (steps,), rng)
 
 
-def fit_pooled_wgd(problems, rng):
+def fit_pooled_wgd(problems, rng, *, ess_fraction=DEFAULT_ESS_FRACTION):
     """Fit a shared clock, returning equal-weight draws and aligned class shares."""
+    ess_fraction = validation.validate_ess_fraction(ess_fraction)
     target = _PooledWGD(problems)
     for index, problem in enumerate(target.problems):
         if problem.has_empty_detection_support():
@@ -190,7 +197,7 @@ def fit_pooled_wgd(problems, rng):
             pop_rngs = route_smc_numba.spawn_rngs(rng, needed)
             populations.extend(route_smc_numba.sample_pooled_wgd_batch_compiled(
                 target, pooled_target, ANCESTORS, pop_rngs, route_smc.UnresolvedRouteFitError,
-                executor=executor,
+                executor=executor, ess_fraction=ess_fraction,
             ))
             times, shares, origins, steps, correlation = _rejuvenate(target, populations, rng)
             timing_se = _population_timing_se(times, origins, len(populations))

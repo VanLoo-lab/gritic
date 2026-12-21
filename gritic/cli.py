@@ -6,6 +6,8 @@ from zipfile import BadZipFile
 from gritic import dataloader, gritictimer, distributiontools, progress, sampletools, tableio, validation
 from gritic.dataloader import load_subclone_table
 from gritic.outcomes import EXIT_INELIGIBLE, IneligibleSampleError
+from gritic.precisionio import DEFAULT_ESS_FRACTION
+from gritic.priors import PRIOR_CHOICES, Priors
 
 
 def nonnegative_integer(value):
@@ -275,10 +277,6 @@ def build_parser():
             'filter.'
         ),
     )
-    mutation_arguments.add_argument(
-        '--site-depth-histogram',
-        help='Optional all-site depth histogram with territory metadata for segment SNV densities.',
-    )
     subclone_arguments.add_argument(
         '--subclone-table',
         help='Optional TSV with exactly Cluster and Subclone_CCF. Supply distinct '
@@ -305,6 +303,17 @@ def build_parser():
             'Generated with secrets.randbits(64) if omitted.'
         ),
     )
+    inference_arguments.add_argument(
+        '--ess-fraction',
+        type=validation.ess_fraction_number,
+        default=DEFAULT_ESS_FRACTION,
+        metavar='FRACTION',
+        help=(
+            'Target incremental effective sample size for route and WGD fits, as a fraction '
+            'of particles with finite log likelihood. Must be strictly between 0 and 1 '
+            '(default: %(default)s).'
+        ),
+    )
     defaults = distributiontools.DEFAULT_TIMING_INTERVALS
     inference_arguments.add_argument(
         '--wgd-overlap-interval-width',
@@ -329,6 +338,20 @@ def build_parser():
             ' This choice can change WGD inference.'
         ),
     )
+    prior_defaults = Priors()
+    for name, description in (
+        ('gain_timing_prior', 'Prior on each gain time, subject to event order.'),
+        ('wgd_timing_prior', 'Prior on WGD time for candidate and pooled fits. '
+                             'Individual segment fits use the empirical WGD posterior.'),
+        ('subclonal_mass_prior', 'Prior on the total subclonal mutation fraction before filtering.'),
+        ('subclone_split_prior', 'Prior on how that fraction is divided among subclonal peaks.'),
+    ):
+        inference_arguments.add_argument(
+            '--' + name.replace('_', '-'),
+            choices=PRIOR_CHOICES,
+            default=getattr(prior_defaults, name),
+            help=description + ' Defaults to %(default)s.',
+        )
     inference_arguments.add_argument(
         '--unordered-balanced-route-prior',
         action='store_true',
@@ -474,11 +497,17 @@ def _run_analysis(args, interval_config):
         args.sample_dir,
         wgd_count=args.wgd_count,
         interval_config=interval_config,
-        site_depth_histogram=args.site_depth_histogram,
+        priors=Priors(
+            gain_timing_prior=args.gain_timing_prior,
+            wgd_timing_prior=args.wgd_timing_prior,
+            subclonal_mass_prior=args.subclonal_mass_prior,
+            subclone_split_prior=args.subclone_split_prior,
+        ),
         unordered_balanced_route_prior=(
             args.unordered_balanced_route_prior
         ),
         random_seed=args.random_seed,
+        ess_fraction=args.ess_fraction,
         overwrite=args.overwrite,
         write_diagnostics=args.write_diagnostics,
         input_paths={

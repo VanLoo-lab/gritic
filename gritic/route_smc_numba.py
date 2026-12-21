@@ -13,6 +13,9 @@ import numba
 from numba import njit
 import numpy as np
 
+from gritic.precisionio import DEFAULT_ESS_FRACTION
+from gritic.validation import validate_ess_fraction
+
 
 def _resolve_disk_cache():
     """Return whether Numba disk caching can write to a cache locator."""
@@ -47,7 +50,6 @@ _CHECKPOINT_2 = 32
 _CHECKPOINT_3 = 64
 _CHECKPOINTS = (_CHECKPOINT_0, _CHECKPOINT_1, _CHECKPOINT_2, _CHECKPOINT_3)
 _MIN_ANCESTORS = 64
-_ESS_FRACTION = 0.8
 _MAX_CORRELATION = 0.35
 _POOLED_CHAIN_BLOCK_SIZE = 64
 # Gain times are measured on the unit interval. Allow a few rounded operations
@@ -77,6 +79,17 @@ _POOLED_COMPILED = False
 _ACTIVE_EXECUTOR = ContextVar('gritic_smc_executor', default=None)
 
 
+@numba.extending.register_jitable
+def jeffreys_cdf(t):
+    """Beta(1/2, 1/2) CDF, retaining precision near both endpoints."""
+    return (2.0 / math.pi) * np.arctan2(np.sqrt(t), np.sqrt(1.0 - t))
+
+
+@numba.extending.register_jitable
+def jeffreys_quantile(u):
+    return np.sin((math.pi / 2.0) * u) ** 2
+
+
 class PhaseTarget(NamedTuple):
     """Read groups and depth groups on the same admissible states."""
 
@@ -99,6 +112,7 @@ class RouteTarget(NamedTuple):
     variable_wgd: bool
     independent_wgd: bool
     has_wgd_nodes: bool
+    jeffreys_timing: bool
     gain_nodes: np.ndarray
     wgd_nodes: np.ndarray
     children: np.ndarray
@@ -204,6 +218,7 @@ def build_route_target(problem):
         variable_wgd=bool(problem.variable_wgd),
         independent_wgd=bool(problem.independent_wgd),
         has_wgd_nodes=bool(problem._wgd_nodes.size > 0),
+        jeffreys_timing=problem.jeffreys_timing,
         gain_nodes=_ro(problem._gain_nodes, np.int64),
         wgd_nodes=_ro(problem._wgd_nodes, np.int64),
         children=_ro(problem._children, np.int64),
@@ -459,6 +474,9 @@ def _draw_one_prior_timing(target, gains_row, rng, mass_buf):
     else:
         w = target.wgd_values[0]
 
+    split = w if target.has_wgd_nodes else 0.0
+    if target.jeffreys_timing:
+        split = jeffreys_cdf(split)
     n_cuts = target.cuts.shape[0]
     cut_idx = 0
     if n_cuts > 1:
@@ -468,7 +486,7 @@ def _draw_one_prior_timing(target, gains_row, rng, mass_buf):
         total_mass = 0.0
         for g in range(n_groups):
             kg = target.cut_counts[g]
-            m = _int_pow(w, kg - k0) * _int_pow(1.0 - w, k_last - kg) * target.group_volumes[g]
+            m = _int_pow(split, kg - k0) * _int_pow(1.0 - split, k_last - kg) * target.group_volumes[g]
             total_mass += m
             mass_buf[g] = total_mass
         u_g = rng.random() * total_mass
@@ -486,7 +504,6 @@ def _draw_one_prior_timing(target, gains_row, rng, mass_buf):
                 pos += 1
             cut_idx = target.within_group_cuts[pos]
 
-    split = w if target.has_wgd_nodes else 0.0
     for j in range(target.n_gains):
         is_before = target.cuts[cut_idx, j]
         sz = target.subtree_sizes[cut_idx, j]
@@ -501,18 +518,21 @@ def _draw_one_prior_timing(target, gains_row, rng, mass_buf):
         if p >= 0 and target.cuts[cut_idx, p] == is_before:
             low = gains_row[p]
         gains_row[j] = low + (high - low) * frac
+    if target.jeffreys_timing:
+        for j in range(target.n_gains):
+            gains_row[j] = jeffreys_quantile(gains_row[j])
     return w
 
 
 # Pass constant offsets as np.int64 to share one specialization with variable offsets.
 @njit(nogil=True, cache=DISK_CACHE)
-def _draw_tree_block(shares, offset, size, total, rng):
+def _draw_tree_block(shares, offset, size, total, alpha, rng):
     """Draw a clonal/subclonal split, then split the subclonal mass independently."""
     if size == 1:
         shares[offset] = total
         return True
-    trunk = rng.gamma(0.5)
-    sub = rng.gamma(0.5)
+    trunk = rng.gamma(alpha[offset])
+    sub = rng.gamma(alpha[offset])
     pair = trunk + sub
     if not (trunk > 0.0 and sub > 0.0 and math.isfinite(pair)):
         return False
@@ -525,7 +545,7 @@ def _draw_tree_block(shares, offset, size, total, rng):
         return True
     split_sum = 0.0
     for c in range(offset + 1, offset + size):
-        shares[c] = rng.gamma(0.5)
+        shares[c] = rng.gamma(alpha[c])
         split_sum += shares[c]
     if not (split_sum > 0.0 and math.isfinite(split_sum)):
         return False
@@ -541,14 +561,14 @@ def _draw_pooled_shares(pooled, shares, rng):
     if shares.size == 1:
         shares[0] = 1.0
         return True
-    # The block totals of the base half-Dirichlet have concentrations
-    # size/2. Draw just these totals before filling each active block.
+    # Auxiliary block totals follow the base Dirichlet used by the proposal.
     total = 0.0
     for k in range(pooled.n_classes):
         size = pooled.class_share_lengths[k]
         if size > 1:
             offset = pooled.class_share_offsets[k]
-            shares[offset] = rng.gamma(0.5 * size)
+            shape = pooled.alpha[offset] + (size - 1) * pooled.alpha[offset + 1]
+            shares[offset] = rng.gamma(shape)
             total += shares[offset]
     if not (total > 0.0 and math.isfinite(total)):
         return False
@@ -556,7 +576,7 @@ def _draw_pooled_shares(pooled, shares, rng):
         size = pooled.class_share_lengths[k]
         if size > 1:
             offset = pooled.class_share_offsets[k]
-            if not _draw_tree_block(shares, offset, size, shares[offset] / total, rng):
+            if not _draw_tree_block(shares, offset, size, shares[offset] / total, pooled.alpha, rng):
                 return False
     return True
 
@@ -587,8 +607,8 @@ def _propose_shares(current, candidate, logits, direction, start, step, alpha):
 
 
 @njit(nogil=True, cache=DISK_CACHE)
-def _tree_log_ratio(current, candidate, offset, size):
-    """Correct the base Beta(K/2, 1/2) law of the block's subclonal fraction."""
+def _tree_log_ratio(current, candidate, offset, size, alpha):
+    """Replace the base Beta(K*b, a) law for Q with Beta(a, a)."""
     if size <= 2:
         return 0.0
     old_sub = 0.0
@@ -598,11 +618,11 @@ def _tree_log_ratio(current, candidate, offset, size):
         new_sub += candidate[c]
     old_log_q = math.log(old_sub) - math.log(current[offset] + old_sub)
     new_log_q = math.log(new_sub) - math.log(candidate[offset] + new_sub)
-    return (2 - size) * 0.5 * (new_log_q - old_log_q)
+    return (alpha[offset] - (size - 1) * alpha[offset + 1]) * (new_log_q - old_log_q)
 
 
 @njit(nogil=True, cache=DISK_CACHE)
-def _next_beta(beta, ll):
+def _next_beta(beta, ll, ess_fraction):
     n = ll.shape[0]
     n_finite = 0
     max_ll = -np.inf
@@ -614,7 +634,7 @@ def _next_beta(beta, ll):
                 max_ll = v
     if n_finite == 0:
         return -1.0
-    target_ess = _ESS_FRACTION * n_finite
+    target_ess = ess_fraction * n_finite
 
     # Evaluate at power = 1.0 first.
     diff = 1.0 - beta
@@ -897,15 +917,21 @@ def _gaussian_move_route(target, gains, wgd, shares, ll, beta, factor, free, rng
         u = rng.random()
 
         if n_gains > 0:
+            # Reflect in prior CDF coordinates. The feasible set has the
+            # same linear order constraints and a constant density there.
+            split = wgd[i]
+            if target.jeffreys_timing and target.has_wgd_nodes:
+                split = jeffreys_cdf(split)
             for j in range(n_gains):
                 if not free[i, j]:
                     direction[j] = 0.0
             for node in range(n_nodes):
                 times_buf[node] = 1.0
             for j in range(n_gains):
-                times_buf[target.gain_nodes[j]] = gains[i, j]
+                t = gains[i, j]
+                times_buf[target.gain_nodes[j]] = jeffreys_cdf(t) if target.jeffreys_timing else t
             for j in range(target.wgd_nodes.shape[0]):
-                times_buf[target.wgd_nodes[j]] = wgd[i]
+                times_buf[target.wgd_nodes[j]] = split
             for node in range(n_nodes):
                 dur_buf[node] = times_buf[node]
             for k in range(target.children.shape[0]):
@@ -930,22 +956,26 @@ def _gaussian_move_route(target, gains, wgd, shares, ll, beta, factor, free, rng
             for j in range(n_gains):
                 # Gain columns are in tree order, so the proposed parent
                 # time already respects its own ancestry and WGD bounds.
-                lower = wgd[i] if target.after_wgd[j] else 0.0
+                lower = split if target.after_wgd[j] else 0.0
                 parent = target.gain_parents[j]
                 if parent >= 0:
                     lower = max(lower, cand_gains[parent])
-                upper = wgd[i] if target.before_wgd[j] else 1.0
-                cand_gains[j] = _bounded_gain_time(gains[i, j] + step * direction[j], lower, upper)
+                upper = split if target.before_wgd[j] else 1.0
+                current = times_buf[target.gain_nodes[j]]
+                cand_gains[j] = _bounded_gain_time(current + step * direction[j], lower, upper)
                 if math.isnan(cand_gains[j]):
                     feasible = False
                     break
             if not feasible:
                 continue
+            if target.jeffreys_timing:
+                for j in range(n_gains):
+                    cand_gains[j] = jeffreys_quantile(cand_gains[j])
 
         ratio = _propose_shares(shares[i], cand_shares, logits, direction, n_gains, step, target.alpha)
         if ratio == -np.inf:
             continue
-        ratio += _tree_log_ratio(shares[i], cand_shares, np.int64(0), n_clones)
+        ratio += _tree_log_ratio(shares[i], cand_shares, np.int64(0), n_clones, target.alpha)
         new_ll = _eval_route_particle_ll(
             target, cand_gains, wgd[i], cand_shares,
             times_buf, dur_buf, raw_mult_buf, state_buf,
@@ -1034,7 +1064,7 @@ def _wgd_move_route(target, gains, wgd, shares, ll, beta, scale, rng,
 
 
 @njit(nogil=True, cache=DISK_CACHE)
-def _sample_route_population_numba(target, ancestors, rng):
+def _sample_route_population_numba(target, ancestors, rng, ess_fraction):
     half = 8 * ancestors
     n_init = 2 * half
     n_gains = target.n_gains
@@ -1057,7 +1087,7 @@ def _sample_route_population_numba(target, ancestors, rng):
 
     for i in range(n_init):
         wgd[i] = _draw_one_prior_timing(target, gains[i], rng, mass_buf)
-        if not _draw_tree_block(shares[i], np.int64(0), n_clones, 1.0, rng):
+        if not _draw_tree_block(shares[i], np.int64(0), n_clones, 1.0, target.alpha, rng):
             return _STATUS_NONFINITE_SHARES, 0.0, gains[:0], wgd[:0], shares[:0]
         v = _eval_route_particle_ll(
             target, gains[i], wgd[i], shares[i],
@@ -1094,7 +1124,7 @@ def _sample_route_population_numba(target, ancestors, rng):
                 any_support = True
         for i in range(half, retry_total):
             wgd2[i] = _draw_one_prior_timing(target, gains2[i], rng, mass_buf)
-            if not _draw_tree_block(shares2[i], np.int64(0), n_clones, 1.0, rng):
+            if not _draw_tree_block(shares2[i], np.int64(0), n_clones, 1.0, target.alpha, rng):
                 return _STATUS_NONFINITE_SHARES, 0.0, gains[:0], wgd[:0], shares[:0]
             v = _eval_route_particle_ll(
                 target, gains2[i], wgd2[i], shares2[i],
@@ -1128,7 +1158,7 @@ def _sample_route_population_numba(target, ancestors, rng):
     free = np.empty((ancestors, n_gains), dtype=np.bool_)
 
     while beta < 1.0:
-        next_b = _next_beta(beta, ll)
+        next_b = _next_beta(beta, ll, ess_fraction)
         if next_b < 0.0:
             return _STATUS_ALL_ZERO_LL, 0.0, gains[:0], wgd[:0], shares[:0]
         n_pop = ll.shape[0]
@@ -1149,7 +1179,8 @@ def _sample_route_population_numba(target, ancestors, rng):
         for i in range(n_pop):
             weights[i] *= inv_total
 
-        factor = _weighted_factor(gains, shares, weights, n_gains, n_clones)
+        coordinates = jeffreys_cdf(gains) if target.jeffreys_timing else gains
+        factor = _weighted_factor(coordinates, shares, weights, n_gains, n_clones)
         wgd_scale = 1.0
         if move_wgd_at_fixed_gains:
             mean_rank = 0.0
@@ -1287,6 +1318,8 @@ def _gaussian_move_pooled(pooled, gains, shares, ll, beta, factor, rng,
 
         d0 = direction[0]
         t_cur = gains[i, 0]
+        if pooled.target0.jeffreys_timing:
+            t_cur = jeffreys_cdf(t_cur)
         if d0 > 0.0:
             lo = -t_cur / d0
             hi = (1.0 - t_cur) / d0
@@ -1301,13 +1334,15 @@ def _gaussian_move_pooled(pooled, gains, shares, ll, beta, factor, rng,
         u = rng.random()
         if math.isnan(cand_t):
             continue
+        if pooled.target0.jeffreys_timing:
+            cand_t = jeffreys_quantile(cand_t)
 
         ratio = _propose_shares(shares[i], cand_shares, logits, direction, np.int64(1), step, pooled.alpha)
         if ratio == -np.inf:
             continue
         for k in range(pooled.n_classes):
             ratio += _tree_log_ratio(shares[i], cand_shares, pooled.class_share_offsets[k],
-                                     pooled.class_share_lengths[k])
+                                     pooled.class_share_lengths[k], pooled.alpha)
         new_ll = _eval_pooled_particle_ll(
             pooled, cand_t, cand_shares,
             gain_buf, block_buf, times_buf, dur_buf, raw_mult_buf, state_buf,
@@ -1349,6 +1384,8 @@ def _pooled_init_block_numba(pooled, gains, shares, ll, rng):
     state_buf = np.empty(max(1, max_state_cols), dtype=np.float64)
     for i in range(n):
         t_val = rng.random()
+        if pooled.target0.jeffreys_timing:
+            t_val = jeffreys_quantile(t_val)
         gains[i, 0] = t_val
         if not _draw_pooled_shares(pooled, shares[i], rng):
             return _STATUS_NONFINITE_SHARES
@@ -1363,10 +1400,10 @@ def _pooled_init_block_numba(pooled, gains, shares, ll, rng):
 
 
 @njit(nogil=True, cache=DISK_CACHE)
-def _pooled_prepare_stage_numba(beta, gains, shares, ll, ancestors, rng):
+def _pooled_prepare_stage_numba(beta, gains, shares, ll, ancestors, rng, jeffreys_timing, ess_fraction):
     n_clones = shares.shape[1]
     dim = 1 + (n_clones - 1)
-    next_b = _next_beta(beta, ll)
+    next_b = _next_beta(beta, ll, ess_fraction)
     if next_b < 0.0:
         return (
             _STATUS_ALL_ZERO_LL,
@@ -1396,7 +1433,8 @@ def _pooled_prepare_stage_numba(beta, gains, shares, ll, ancestors, rng):
     for i in range(n_pop):
         weights[i] *= inv_total
 
-    factor = _weighted_factor(gains, shares, weights, np.int64(1), n_clones)
+    coordinates = jeffreys_cdf(gains) if jeffreys_timing else gains
+    factor = _weighted_factor(coordinates, shares, weights, np.int64(1), n_clones)
     parents = _systematic_parents(weights, ancestors, rng)
     cur_gains = np.empty((ancestors, 1), dtype=np.float64)
     cur_shares = np.empty((ancestors, n_clones), dtype=np.float64)
@@ -1556,6 +1594,7 @@ def _dummy_route_target():
         variable_wgd=False,
         independent_wgd=False,
         has_wgd_nodes=False,
+        jeffreys_timing=False,
         gain_nodes=_ro([0], np.int64),
         wgd_nodes=_EMPTY_1D_I,
         children=_ro([1], np.int64),
@@ -1597,7 +1636,7 @@ def ensure_route_kernel_compiled():
     with _COMPILE_LOCK:
         if _ROUTE_COMPILED:
             return
-        _sample_route_population_numba(_dummy_route_target(), 1, np.random.default_rng(0))
+        _sample_route_population_numba(_dummy_route_target(), 1, np.random.default_rng(0), DEFAULT_ESS_FRACTION)
         _ROUTE_COMPILED = True
 
 
@@ -1625,7 +1664,7 @@ def ensure_pooled_kernels_compiled():
         ll = np.empty(1, dtype=np.float64)
         _pooled_init_block_numba(pooled, gains, shares, ll, rng)
         status, next_b, _, factor, cur_g, cur_s, cur_ll, origin_feat = (
-            _pooled_prepare_stage_numba(0.0, gains, shares, ll, 1, rng)
+            _pooled_prepare_stage_numba(0.0, gains, shares, ll, 1, rng, False, DEFAULT_ESS_FRACTION)
         )
         _pooled_stage_block_numba(
             pooled, cur_g, cur_s, cur_ll, next_b, factor,
@@ -1662,10 +1701,12 @@ def validate_ancestors(ancestors):
     return int(ancestors)
 
 
-def sample_route_population_compiled(problem, target, ancestors, rng, unresolved_error_cls):
+def sample_route_population_compiled(problem, target, ancestors, rng, unresolved_error_cls, *,
+                                     ess_fraction=DEFAULT_ESS_FRACTION):
     ancestors = validate_ancestors(ancestors)
+    ess_fraction = validate_ess_fraction(ess_fraction)
     ensure_route_kernel_compiled()
-    status, logz, gains, wgd, shares = _sample_route_population_numba(target, ancestors, rng)
+    status, logz, gains, wgd, shares = _sample_route_population_numba(target, ancestors, rng, ess_fraction)
     check_status(status, problem, ancestors, unresolved_error_cls)
     return float(logz), gains, wgd, shares
 
@@ -1683,7 +1724,7 @@ def _block_ranges(start, stop, n_blocks):
 
 
 def sample_pooled_wgd_batch_compiled(problem, pooled_target, ancestors, pop_rngs,
-                                     unresolved_error_cls, executor=None):
+                                     unresolved_error_cls, executor=None, *, ess_fraction=DEFAULT_ESS_FRACTION):
     """Run one or more pooled-WGD populations with fixed block-level parallelism.
 
     Every population uses the same deterministic chain-block partition and per-block
@@ -1692,6 +1733,7 @@ def sample_pooled_wgd_batch_compiled(problem, pooled_target, ancestors, pop_rngs
     when fewer than ``N`` populations are requested in a round.
     """
     ancestors = validate_ancestors(ancestors)
+    ess_fraction = validate_ess_fraction(ess_fraction)
     ensure_pooled_kernels_compiled()
     pop_rngs = list(pop_rngs)
     if not pop_rngs:
@@ -1802,6 +1844,7 @@ def sample_pooled_wgd_batch_compiled(problem, pooled_target, ancestors, pop_rngs
         status, next_b, logz_inc, factor, cur_g, cur_s, cur_ll, origin_feat = (
             _pooled_prepare_stage_numba(
                 st['beta'], st['gains'], st['shares'], st['ll'], ancestors, st['rng'],
+                pooled_target.target0.jeffreys_timing, ess_fraction,
             )
         )
         check_status(status, problem, ancestors, unresolved_error_cls)
@@ -1937,10 +1980,12 @@ def sample_pooled_wgd_batch_compiled(problem, pooled_target, ancestors, pop_rngs
     return [st['result'] for st in states]
 
 
-def sample_pooled_wgd_population_compiled(problem, pooled_target, ancestors, rng, unresolved_error_cls):
+def sample_pooled_wgd_population_compiled(problem, pooled_target, ancestors, rng, unresolved_error_cls, *,
+                                          ess_fraction=DEFAULT_ESS_FRACTION):
     with thread_pool() as executor:
         return sample_pooled_wgd_batch_compiled(
             problem, pooled_target, ancestors, [rng], unresolved_error_cls, executor=executor,
+            ess_fraction=ess_fraction,
         )[0]
 
 

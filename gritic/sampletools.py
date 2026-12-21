@@ -304,7 +304,7 @@ def build_count_group_likelihood_table(
         state_vafs = np.minimum(1, mult_one_vaf * state_multiplicities)
         depths = np.unique(ref_counts + alt_counts)
         detection[context.Likelihood_Context_ID] = (
-            state_vafs, depths, log_binomial_tails(depths, state_vafs, min_alt),
+            depths, log_binomial_tails(depths, state_vafs, min_alt),
         )
         context_log_probabilities = _normalised_count_log_likelihoods(
             ref_counts,
@@ -553,7 +553,6 @@ class Sample:
             purity=self.purity,
             min_nrpcc=self.min_nrpcc,
         )
-        self.rate_sources = prepared.rate_sources
         self.sex = prepared.sex
         self.chromosome_order = [
             *self.autosomes,
@@ -836,7 +835,7 @@ class Segment:
             raise ValueError(
                 f'Likelihood context {self.likelihood_context_id} is missing'
             )
-        self.state_vafs, self._depths, self._log_tails = detection[self.likelihood_context_id]
+        self._depths, self._log_tails = detection[self.likelihood_context_id]
         self.normal_total_cn = int(context_row.iloc[0]['Normal_Total_CN'])
         if (
             int(context_row.iloc[0]['Major_CN']) != self.major_cn

@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from gritic import gritictimer, sampletools, timingio
+from gritic.priors import Priors
 from gritic.wgd_posterior import WGDPosterior
 
 
@@ -156,18 +157,22 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
 
     def test_automatic_call_times_a_real_wgd_constrained_3_plus_1_gain(self):
         sample = self.make_sample()
+        priors = Priors(wgd_timing_prior='jeffreys', subclonal_mass_prior='jeffreys')
         classifier = gritictimer.RouteClassifier(3, 1, True, 'Default')
         route_trees = {r.short_id:r.route_tree for r in classifier.routes.values()}
         constrained = 0
         with tempfile.TemporaryDirectory() as temporary_directory:
-            gritictimer.process_sample(
-                sample,
-                sample_dir=Path(temporary_directory) / sample.sample_id,
-                wgd_count=None,
-                random_seed=8128,
-                write_diagnostics=True,
-            )
             output_directory = Path(temporary_directory) / sample.sample_id
+            with mock.patch.object(gritictimer, 'RouteProblem', wraps=gritictimer.RouteProblem) as problem:
+                gritictimer.process_sample(
+                    sample, output_directory, priors=priors, wgd_count=None, random_seed=8128,
+                )
+            # Two candidate clocks and two pooled classes precede the ordinary segment.
+            self.assertEqual(sum(call.args[0].wgd_clock for call in problem.call_args_list), 4)
+            for call in problem.call_args_list:
+                route, _, empirical = call.args
+                self.assertEqual(route.priors, priors)
+                self.assertEqual(route.wgd_clock, empirical is None)
 
             with (
                 output_directory
@@ -177,6 +182,10 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
 
             self.assertEqual(calling_info['Major_CN_Mode'], 2)
             self.assertIs(calling_info['WGD_Status'], True)
+            self.assertEqual(calling_info['WGD_Timing_Prior'], 'jeffreys')
+            self.assertEqual(calling_info['Gain_Timing_Prior'], 'uniform')
+            self.assertEqual(calling_info['Subclonal_Mass_Prior'], 'jeffreys')
+            self.assertEqual(calling_info['Subclone_Split_Prior'], 'uniform')
             self.assertEqual(calling_info['Overlap_Proportion'], 1.0)
             self.assertTrue(
                 all(
@@ -226,6 +235,8 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
             self.assertTrue(route_table['WGD_Status'].all())
             diagnostics_path = output_directory / 'AUTO_WGD_COMPLEX_gritic_diagnostics.json'
             diagnostics = json.loads(diagnostics_path.read_text())
+            for key in ('WGD_Timing_Prior', 'Gain_Timing_Prior', 'Subclonal_Mass_Prior', 'Subclone_Split_Prior'):
+                self.assertEqual(diagnostics['settings'][key.lower()], calling_info[key])
             info = diagnostics['analysis']['route_inference']['1-1000-1200']
             self.assertEqual(set(info['methods']), {'Waste_Free_SMC'})
             self.assertEqual(set(info['methods']['Waste_Free_SMC']), set(route_trees))
@@ -327,6 +338,8 @@ class WGDRunDecisionTest(unittest.TestCase):
                     gritictimer.DEFAULT_TIMING_INTERVALS,
                     gritictimer.DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
                     major_cn_mode,
+                    priors=Priors(),
+                    ess_fraction=0.65,
                     rng=np.random.default_rng(8128),
                 )
         finally:
@@ -353,6 +366,8 @@ class WGDRunDecisionTest(unittest.TestCase):
             )
 
         time_wgd.assert_called_once()
+        self.assertEqual(time_wgd.call_args.kwargs['ess_fraction'], 0.65)
+        self.assertEqual(process_segments.call_args.kwargs['ess_fraction'], 0.65)
         get_segments.assert_called_once_with(
             mock.ANY,
             wgd_status=False,
@@ -849,6 +864,7 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
             gritictimer,
             '_write_segment_results',
         ) as write_results, mock.patch.object(gritictimer, 'progress') as progress:
+            priors = Priors(gain_timing_prior='jeffreys', subclone_split_prior='jeffreys')
             gritictimer.process_segments(
                 {(np.int64(5), np.int64(4)): segments},
                 np.array([0.4, 0.6]),
@@ -857,6 +873,7 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
                 'sample',
                 True,
                 {'WGD_Timing': 0.5},
+                priors=priors,
             )
 
         self.assertIn('Copy-number state (5, 4), up to 1', progress.detail.call_args_list[0].args[0])
@@ -874,6 +891,8 @@ class ProcessSegmentsBatchingTest(unittest.TestCase):
         self.assertTrue(timing_output.closed)
         self.assertTrue(precision_output.closed)
         self.assertEqual(route_classifier.call_count, 3)
+        for call in route_classifier.call_args_list:
+            self.assertEqual(call.kwargs['priors'], priors)
         shared_route_trees = {
             route_id: route.route_tree
             for route_id, route in classifiers[0].routes.items()

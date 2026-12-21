@@ -204,7 +204,6 @@ Dictionary IDs are zero-based, consecutive, and deterministic. Count groups sort
 - `--min-mutation-alt-count` Minimum `Tumor_Alt_Count` needed to retain a mutation (default 3).
 - `--min-mutation-coverage` Minimum `Tumor_Ref_Count + Tumor_Alt_Count` needed to retain a mutation (default 10).
 - `--min-nrpcc` Minimum number of reads per chromosome copy (NRPCC) required to analyze the sample (default 5). Computed from the validated genome-wide copy-number profile and pre-read-filter mutations. Samples below this threshold exit with code 3 (`nrpcc_below_minimum`). Accepts finite nonnegative numbers. `0` disables this filter.
-- `--site-depth-histogram` Optional [coverage of eligible sites](rates.md) for estimating segment SNV density. Include invariant bases and depths below the read floor.
 
 ### Subclone handling
 
@@ -216,7 +215,27 @@ Every run requires configured autosomal segments with a segment-width-weighted m
 
 - `--wgd-count {0,1}` Override GRITIC's inferred WGD count. If omitted, GRITIC infers the count. GRITIC warns when the supplied count conflicts with modal major copy number. See [WGD timing estimation](#wgd-timing-estimation).
 - `--random-seed` Seed stochastic inference with an unsigned 64-bit integer. If omitted, GRITIC generates a random seed using sources provided by the operating system.
+- `--ess-fraction` Set the incremental effective sample size (ESS) target for route fits, WGD candidates and pooled WGD timing. Use a fraction strictly between 0 and 1 (default `0.8`). Higher values generally require more [tempering steps](#posterior-sampling).
 - `--unordered-balanced-route-prior` Use a uniform prior over unordered allele-route pairs. See [balanced route priors](#balanced-route-priors) for the weighting of ordered routes.
+
+### Timing and share priors
+
+Each option accepts `uniform` (default) or `jeffreys`. The choices are independent.
+
+| Option | Applies to |
+| --- | --- |
+| `--gain-timing-prior` | Each free gain date, conditional on route order and any WGD date |
+| `--wgd-timing-prior` | The date in each WGD candidate fit and the one shared date in the pooled fit |
+| `--subclonal-mass-prior` | The total pre-filter fraction of mutations assigned to all subclones in a segment or pooled WGD class |
+| `--subclone-split-prior` | The division of that fraction among two or more selected peaks |
+
+For example, `--subclonal-mass-prior jeffreys --subclone-split-prior jeffreys` selects the half-parameter Dirichlet tree and leaves both timing priors uniform. A uniform tree is uniform at each split. It gives the total subclonal share the same prior regardless of peak count.
+
+For a single proportion or date, `uniform` means Beta(1, 1) and `jeffreys` means Beta(½, ½). For the split among peaks the corresponding symmetric Dirichlet parameters are 1 and ½. These are the Jeffreys choices for binomial and multinomial proportions. GRITIC does not compute a joint Jeffreys prior from the read likelihood.
+
+Gain dates start independently and are conditioned on the route’s event order. The sampler enforces that order in prior CDF coordinates. For the half-parameter law, a date $t$ maps to $u=2\arcsin(\sqrt t)/\pi$. A supplied WGD date bounds gains in the same coordinates. Each empirical WGD draw retains its original probability, and the likelihood uses dates on the original time scale.
+
+PLOTIC’s optional `--cluster-gains` calculation assumes uniform gain timing. Use unclustered gain plots for fits with `--gain-timing-prior jeffreys`.
 
 ### Timing intervals
 
@@ -253,7 +272,7 @@ GRITIC calculates the modal `Major_CN`, weighted by segment width, across the co
 
 With `--wgd-count 0` GRITIC skips candidate timing. With `--wgd-count 1` it still needs eligible candidates and computes their overlap, but accepts the supplied call even when overlap falls below 60%. Both overrides require the width-weighted autosomal mode to be 1 or 2. A mismatch between mode and the supplied call produces a warning.
 
-For a positive call, only candidates whose internal intervals include `Best_Overlap_Timing` contribute to the pooled fit. GRITIC groups their reads by minor copy number and fits one continuous WGD time shared by all contributing classes (`2+0`, `2+1`, and `2+2`). Each class has its own mutation-share vector with an independent Dirichlet-tree prior. Each particle has a uniform prior on WGD time, and its log likelihood sums the grouped read log likelihoods of the classes at that time.
+For a positive call, only candidates whose internal intervals include `Best_Overlap_Timing` contribute to the pooled fit. GRITIC groups their reads by minor copy number and fits one continuous WGD time shared by all contributing classes (`2+0`, `2+1`, and `2+2`). Each class has its own mutation-share vector with an independent Dirichlet-tree prior. The pooled fit applies the selected WGD timing prior once and sums the grouped read log likelihoods of the classes at that time.
 
 The pooled WGD fit starts with four independent SMC populations of 512 ancestors. Each chain contributes its last position at the posterior temperature. GRITIC rejuvenates all 512 endpoints per completed population and gives each endpoint equal weight in the precision check. It estimates the Monte Carlo standard error of the empirical tail probability at the pooled 1st, 2.5th, 5th, 50th, 95th, 97.5th and 99th percentiles by leaving out all draws from each source population in turn, scaling each probability $p$ by $\sqrt{0.025 \cdot 0.975 / (p(1-p))}$ so all seven checks enforce the same tail effective sample size. If the largest scaled standard error exceeds 0.008, GRITIC estimates the total number of populations needed as the current count times the squared ratio of that error to 0.008, rounded up. It adds at least one population, keeps all existing populations and rechecks precision, up to a total of 16. If four populations suffice, GRITIC saves all 2,048 rejuvenated endpoints. With more populations, it samples 2,048 uniformly without replacement from the full set for output.
 
@@ -302,18 +321,18 @@ The exported likelihoods divide each numerator by a fixed row constant. This lea
 For $K>0$ peaks, draw an independent total subclonal mutation share $Q$ and a split $r$ in each segment or pooled WGD class,
 
 $$
-Q\sim\operatorname{Beta}(1/2,1/2),\quad
-r\sim\operatorname{Dirichlet}_K(1/2,\ldots,1/2),\quad
+Q\sim\operatorname{Beta}(a,a),\quad
+r\sim\operatorname{Dirichlet}_K(b,\ldots,b),\quad
 \theta=(1-Q,Qr_1,\ldots,Qr_K).
 $$
 
-With one peak, its split is one. With no peaks, the clonal mass is one. The same shares govern all phasing groups. Route lengths determine the split of clonal mass across multiplicities within each group. Adding peaks leaves the prior on $Q$ unchanged.
+The [share options](#timing-and-share-priors) set $a$ for the total mass and $b$ for the split. Both default to 1. With one peak, its split is one. With no peaks, the clonal mass is one. The same shares govern all phasing groups. Route lengths determine the split of clonal mass across multiplicities within each group. Adding peaks leaves the prior on $Q$ unchanged.
 
-This model assumes a stable pre-filter composition across depths within a fitted group and binomial reads. Depth-dependent composition, additional upstream selection and peaks near the clonal VAF can affect inference. Timing requires only retained reads. [Absolute SNV density](rates.md) additionally requires independently measured coverage of eligible sites.
+This model assumes a stable pre-filter composition across depths within a fitted group and binomial reads. Depth-dependent composition, additional upstream selection and peaks near the clonal VAF can affect inference.
 
 ### Posterior sampling
 
-GRITIC fits all routes with uncertain gain times, informative WGD times or clone shares by likelihood-tempered waste-free SMC. Each route draws from the shared empirical WGD posterior and uses a uniform timing prior conditional on that draw. Fully specified states require one likelihood evaluation. A clonal uniform no-gain route has an analytic solution.
+GRITIC fits all routes with uncertain gain times, informative WGD times or clone shares by likelihood-tempered waste-free SMC. Each route draws from the shared empirical WGD posterior and uses the selected gain timing prior conditional on that draw. Fully specified states require one likelihood evaluation. A clonal uniform no-gain route has an analytic solution.
 
 GRITIC assigns zero probability to a route when its fixed likelihood is zero, or when the route geometry proves that every available WGD slice lacks a detectable multiplicity for an observed phasing group. The remaining routes retain their relative evidence and priors. The run diagnostics list excluded route IDs under `Zero_Support`. Posterior tables and particle archives contain the supported routes. A segment whose routes are all impossible raises an error.
 
@@ -321,7 +340,9 @@ PLOTIC reconstructs WGD-positive copy-number histories from these saved joint pa
 
 If the first half of an SMC population’s initial prior draws misses all finite likelihoods, the sampler expands the second half to eight times its original size. Both batches keep equal total weight in the evidence estimate. If the expanded batch also misses support, the fit stops with `Unresolved_Fit` and the route ID. A probability for the remaining routes would require the missing evidence.
 
-Each SMC population starts with 16 independent prior draws per ancestor. The next likelihood power targets an incremental effective sample size of 80%. Each power contributes the mean incremental likelihood weight over the previous population. Multiplying these means estimates the route evidence. At each power, resampled ancestors start parallel chains. At intermediate powers, the next tempering step uses every visited state, including repeated states after a rejection. It checks chain lengths of 8, 16, 32 and 64 and extends the chains while the largest absolute start-to-current correlation exceeds 0.35. The monitored variables include gain times, clone-share log ratios, log likelihood, and variable WGD times when the route has a WGD marker. At the final power, each of the 512 chains contributes only its last position to the posterior.
+Each SMC population starts with 16 independent prior draws per ancestor. GRITIC chooses the largest next likelihood power up to 1 that keeps the ESS of the incremental weights at or above `--ess-fraction` times the number of particles with finite log likelihood. For example, the default targets 800 effective particles when 1,000 have finite log likelihood. Each power contributes the mean incremental likelihood weight over the previous population. Multiplying these means estimates the route evidence.
+
+At each power, resampled ancestors start parallel chains. At intermediate powers, the next tempering step uses every visited state, including repeated states after a rejection. It checks chain lengths of 8, 16, 32 and 64 and extends the chains while the largest absolute start-to-current correlation exceeds 0.35. The monitored variables include gain times, clone-share log ratios, log likelihood, and variable WGD times when the route has a WGD marker. At the final power, each of the 512 chains contributes only its last position to the posterior.
 
 For routes with independent gains, a WGD marker and an uncertain WGD time, GRITIC can move the gains and clone shares at fixed WGD, or move WGD while holding all gains and clone shares fixed. The WGD-only move proposes a jump along the sorted distinct tumour WGD draws. At each likelihood power the sampler sets the jump width from the spread of WGD ranks in the weighted population. It rejects dates that violate the route's event order. Among feasible dates, acceptance accounts for the tempered likelihood, the frequency of each WGD date in the saved draws, and the volume of gain times allowed at that date. Every fifth move proposes WGD and gains together from their prior, allowing access to endpoint dates that pin a gain. On a marked route with no independent gains, a timing proposal draws only WGD from the empirical distribution. On routes without a marker the empirical WGD time is independent, so GRITIC draws it directly for the archive.
 

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
+from gritic.priors import Priors
 from gritic.tempfiles import make_temp_file
 from gritic.validation import TIMING_MANIFEST_SUFFIX, validate_integer, validate_proportion, validate_segment_id
 
@@ -24,13 +25,14 @@ TIMING_ARCHIVE_SUFFIX = '_timing_dict.npz'
 WGD_TIMING_DRAWS_FILE = 'WGD_timing_draws.tsv'
 WGD_TIMING_DRAWS_COLUMN = 'WGD_Timing'
 _WGD_TIMES = ('WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High')
+_PRIOR_FIELDS = ('Gain_Timing_Prior', 'WGD_Timing_Prior', 'Subclonal_Mass_Prior', 'Subclone_Split_Prior')
 
 
-def model_settings(min_alt, min_depth, min_mutations):
+def model_settings(min_alt, min_depth, min_mutations, priors=Priors()):
     """Mandatory model provenance, also present when diagnostics are disabled."""
     return {
         'Read_Likelihood': 'depth_conditional_binomial',
-        'Share_Prior': 'dirichlet_tree_half',
+        **{key: getattr(priors, key.lower()) for key in _PRIOR_FIELDS},
         'Min_Alt': validate_integer(min_alt, 'Min_Alt'),
         'Min_Depth': validate_integer(min_depth, 'Min_Depth'),
         'Min_Mutations': validate_integer(min_mutations, 'Min_Mutations'),
@@ -312,9 +314,10 @@ def validate_wgd_calling_info(info):
         raise ValueError(f'WGD calling-info does not match the required schema '
                          f'(missing keys: {missing}, unexpected keys: {extra})')
 
-    expected = model_settings(info['Min_Alt'], info['Min_Depth'], info['Min_Mutations'])
+    priors = Priors(**{key.lower(): info[key] for key in _PRIOR_FIELDS})
+    expected = model_settings(info['Min_Alt'], info['Min_Depth'], info['Min_Mutations'], priors)
     if any(info[k] != value for k, value in expected.items()):
-        raise ValueError('Unrecognized GRITIC read likelihood or share prior')
+        raise ValueError('Unrecognized GRITIC read likelihood')
     validate_integer(info['Major_CN_Mode'], 'Major_CN_Mode', allow_none=True)
     for field in ('Overlap_Proportion', 'Best_Overlap_Timing'):
         if info[field] is not None:

@@ -1,4 +1,4 @@
-"""Conditional uniform gain timings and multiplicity likelihoods for one route."""
+"""Ordered gain times and multiplicity likelihoods for one route."""
 
 import math
 from functools import cached_property, lru_cache
@@ -6,6 +6,7 @@ from functools import cached_property, lru_cache
 import numpy as np
 from scipy.special import xlog1py, xlogy
 
+from gritic.route_smc_numba import jeffreys_cdf, jeffreys_quantile
 from gritic.sampletools import nonnegative_multiplicity_mass
 
 
@@ -61,8 +62,18 @@ class RouteProblem:
     def __init__(self, route, mult_probabilities, wgd_timing_distribution):
         self.route = route
         self.mult_probabilities = mult_probabilities
-        # Base measure for log-ratio proposals. The actual prior splits twice.
-        self.alpha = np.full(mult_probabilities.n_subclones + 1, 0.5)
+        # The candidate and pooled WGD fits use a single free gain as the
+        # clock. In a segment fit the WGD atoms below always remain empirical.
+        priors = route.priors
+        timing = priors.wgd_timing_prior if route.wgd_clock else priors.gain_timing_prior
+        self.jeffreys_timing = timing == 'jeffreys'
+        # Base Dirichlet for log-ratio proposals. The first split has two
+        # equal shapes even when the conditional peak split uses another law.
+        k = mult_probabilities.n_subclones
+        mass = 0.5 if priors.subclonal_mass_prior == 'jeffreys' else 1.0
+        split = 0.5 if priors.subclone_split_prior == 'jeffreys' else 1.0
+        self.alpha = np.full(k + 1, split if k > 1 else mass)
+        self.alpha[0] = mass
         if route.wgd_status:
             empirical = (wgd_timing_distribution if isinstance(wgd_timing_distribution, EmpiricalWGD)
                          else EmpiricalWGD(wgd_timing_distribution))
@@ -115,13 +126,18 @@ class RouteProblem:
         else:
             atoms = np.zeros(n, dtype=int)
         wgd = self.wgd_values[atoms]
+        # In prior CDF coordinates the ordered forest is uniform. Transform
+        # its WGD boundary, never the law used to select the WGD atom.
+        split = wgd if self._wgd_nodes.size else np.zeros(n)
+        if self.jeffreys_timing:
+            split = jeffreys_cdf(split)
         cut_indices = np.zeros(n, dtype=int)
         if len(self._cuts) > 1:
             # All cuts with the same number of pre-WGD gains share the same
             # WGD factor. The workspace scales with the number of particles
             # and gains, independently of the size of the shared WGD pool.
             k = self._cut_counts
-            w = wgd[:, None]
+            w = split[:, None]
             masses = (w ** (k - k[0]) * (1-w) ** (k[-1]-k)) * self._group_volumes
             cum = np.cumsum(masses, axis=1)
             cum /= cum[:, -1:]
@@ -136,16 +152,17 @@ class RouteProblem:
         # are independent uniform forests on the remainder of the interval.
         fractions = -np.expm1(-rng.exponential(size=(n, self.n_gains)) / sizes)
         gains = np.empty_like(fractions)
-        split = wgd if self._wgd_nodes.size else np.zeros(n)
         for i, p in enumerate(self._gain_parents):
             low = np.where(before[:, i], 0.0, split)
             high = np.where(before[:, i], split, 1.0)
             if p >= 0:
                 low = np.where(before[:, p] == before[:, i], gains[:, p], low)
             gains[:, i] = low + (high - low) * fractions[:, i]
+        if self.jeffreys_timing:
+            gains = jeffreys_quantile(gains)
         shares = np.ones((n, self.alpha.size))
         if self.alpha.size > 1:
-            masses = rng.dirichlet(self.alpha[:2], size=n)
+            masses = rng.dirichlet([self.alpha[0], self.alpha[0]], size=n)
             shares[:, 0] = masses[:, 0]
             shares[:, 1:] = masses[:, 1:]
             if self.alpha.size > 2:
@@ -186,7 +203,8 @@ class RouteProblem:
     def wgd_log_volumes(self):
         """Log volume of the full-dimensional gain region at each WGD atom.
 
-        A cut with k preceding gains scales as w**k * (1-w)**(n_gains-k).
+        A cut with k preceding gains scales as w**k * (1-w)**(n_gains-k)
+        where w is the gain prior CDF at the empirical WGD date.
         At an endpoint that pins gains this volume is zero. Its prior lives
         on a lower-dimensional slice sampled by the joint timing refresh.
         """
@@ -197,7 +215,7 @@ class RouteProblem:
             counts, log_volumes = [self._cuts[0].sum()], [log_volume]
         else:
             counts, log_volumes = self._cut_counts, np.log(self._group_volumes)
-        w = self.wgd_values
+        w = jeffreys_cdf(self.wgd_values) if self.jeffreys_timing else self.wgd_values
         total = np.full_like(w, -np.inf)
         for k, log_volume in zip(counts, log_volumes):
             term = log_volume + xlogy(k, w) + xlog1py(self.n_gains - k, -w)

@@ -479,14 +479,25 @@ class RouteSMCNumbaTest(unittest.TestCase):
             for threads in self.thread_counts:
                 numba.set_num_threads(threads)
                 out_dir = tmp_path / f'run_{threads}'
-                with warnings.catch_warnings():
+                with (
+                    warnings.catch_warnings(),
+                    mock.patch.object(route_smc_numba, 'sample_route_population_compiled',
+                                      wraps=route_smc_numba.sample_route_population_compiled) as routes,
+                    mock.patch.object(route_smc_numba, 'sample_pooled_wgd_batch_compiled',
+                                      wraps=route_smc_numba.sample_pooled_wgd_batch_compiled) as pooled,
+                ):
                     warnings.simplefilter('ignore', RuntimeWarning)
                     gritictimer.process_sample(
                         sample,
                         out_dir,
                         wgd_count=1,
                         random_seed=12345,
+                        ess_fraction=0.7,
                     )
+                for sampler in (routes, pooled):
+                    sampler.assert_called()
+                    for call in sampler.call_args_list:
+                        self.assertEqual(call.kwargs['ess_fraction'], 0.7)
                 dirs[threads] = out_dir
 
             d1 = dirs[1]

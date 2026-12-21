@@ -4,16 +4,38 @@ import unittest
 import numpy as np
 
 from gritic.gritictimer import RouteClassifier
+from gritic.priors import Priors
 from gritic.route_geometry import RouteProblem
 from gritic.sampletools import MultProbabilityStore, PhaseData
 
 
-def get_route(major, minor, wgd=False, route_id=None):
-    routes = RouteClassifier(major, minor, wgd, 'Default').routes.values()
+def get_route(major, minor, wgd=False, route_id=None, *, priors=Priors()):
+    routes = RouteClassifier(major, minor, wgd, 'Default', priors=priors).routes.values()
     return next(r for r in routes if route_id is None or r.short_id == route_id)
 
 
 class RouteGeometryTest(unittest.TestCase):
+    def test_jeffreys_gain_order_uses_cdf_but_preserves_empirical_wgd(self):
+        route = get_route(4, 0, True, 'cf2a9404f', priors=Priors(gain_timing_prior='jeffreys'))
+        dates = [0., .16, .16, .8, 1.]
+        store = SimpleNamespace(n_subclones=0)
+        problem = RouteProblem(route, store, dates)
+        w = (2 / np.pi) * np.arcsin(np.sqrt(problem.wgd_values))
+        np.testing.assert_allclose(np.exp(problem.wgd_log_volumes), w - w**2 / 2)
+        gains, wgd, _ = problem.draw_prior(90_000, np.random.default_rng(417))
+        self.assertTrue(problem.wgd_feasible(gains, wgd).all())
+        np.testing.assert_array_equal(gains[wgd == 0, 0], 0.)
+        for date, bound in zip(problem.wgd_values, w, strict=True):
+            x, y = gains[wgd == date].T
+            self.assertTrue((x <= y).all())
+            self.assertAlmostEqual(np.mean(y < date), bound / (2 - bound), delta=.015)
+        # Changing the WGD clock prior cannot reweight the supplied atoms.
+        priors = Priors(gain_timing_prior='jeffreys', wgd_timing_prior='jeffreys')
+        other = RouteProblem(get_route(4, 0, True, 'cf2a9404f', priors=priors), store, dates)
+        other_gains, other_wgd, _ = other.draw_prior(len(wgd), np.random.default_rng(417))
+        np.testing.assert_array_equal(other_wgd, wgd)
+        np.testing.assert_array_equal(other_gains, gains)
+
     def test_conditional_wgd_volume_and_endpoint_slices(self):
         # Root gain x precedes WGD at w. Its other child y need only exceed x:
         # 0 <= x <= w, x <= y <= 1. Uniform area gives P(y < w) = w/(2-w).

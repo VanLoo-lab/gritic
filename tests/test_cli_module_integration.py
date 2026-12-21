@@ -101,6 +101,8 @@ class CliModuleIntegrationTest(unittest.TestCase):
                     '0',
                     '--random-seed',
                     '20260828',
+                    '--ess-fraction',
+                    '0.625',
                     '--keep-adjacent-segments',
                 ],
                 cwd=project_root,
@@ -132,6 +134,7 @@ class CliModuleIntegrationTest(unittest.TestCase):
             self.assertFalse(
                 diagnostics['settings']['sample_preprocessing']['merge_cn']
             )
+            self.assertEqual(diagnostics['settings']['ess_fraction'], 0.625)
 
             route_table = pd.read_csv(route_path, sep='\t')
             gain_table = pd.read_csv(gain_path, sep='\t')

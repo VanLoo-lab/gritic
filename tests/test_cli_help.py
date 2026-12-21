@@ -38,7 +38,6 @@ class CliHelpTest(unittest.TestCase):
                 '--min-mutation-alt-count',
                 '--min-mutation-coverage',
                 '--min-nrpcc',
-                '--site-depth-histogram',
             ),
         ),
         (
@@ -52,8 +51,13 @@ class CliHelpTest(unittest.TestCase):
             (
                 '--wgd-count',
                 '--random-seed',
+                '--ess-fraction',
                 '--wgd-overlap-interval-width',
                 '--wgd-overlap-interval-method',
+                '--gain-timing-prior',
+                '--wgd-timing-prior',
+                '--subclonal-mass-prior',
+                '--subclone-split-prior',
                 '--unordered-balanced-route-prior',
             ),
         ),

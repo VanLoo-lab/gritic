@@ -27,13 +27,19 @@ class TimingArchiveTest(unittest.TestCase):
         positive = dict(negative, WGD_Status=True, WGD_Timing=.6,
                         WGD_Timing_CI_Low=.1, WGD_Timing_CI_High=.2,
                         WGD_Timing_CI_Method='hpd', WGD_Timing_CI_Width=.25)
-        for info in (negative, positive):
+        fields = ('Gain_Timing_Prior', 'WGD_Timing_Prior', 'Subclonal_Mass_Prior', 'Subclone_Split_Prior')
+        for field in fields:
+            self.assertEqual(negative[field], 'uniform')
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field.lower()):
+                timingio.validate_wgd_calling_info({**positive, field: 'other'})
+        for info in (negative, positive, dict(positive, **dict.fromkeys(fields, 'jeffreys'))):
             path.write_text(json.dumps(info), encoding='utf-8')
             self.assertEqual(timingio.load_wgd_calling_info(path), info)
 
         for invalid in (
             {k: v for k, v in negative.items() if k != 'Read_Likelihood'},
-            dict(negative, Share_Prior='supplied'),
+            dict(negative, Read_Likelihood='other'),
+            {k: v for k, v in negative.items() if k != 'WGD_Timing_Prior'},
             dict(negative, Min_Depth=-1),
             {k: v for k, v in positive.items() if k != 'WGD_Timing_CI_Method'},
             {k: v for k, v in positive.items() if k != 'WGD_Timing_CI_Width'},

@@ -5,6 +5,7 @@ import secrets
 import stat
 from collections.abc import Sized
 from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
 from numbers import Integral, Real
 
 import warnings
@@ -24,10 +25,12 @@ from gritic.sampletools import (
 )
 from gritic import dataloader, outputtools, precisionio, progress, route_inference, route_smc_numba, tableio, timingio, validation
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
+from gritic.precisionio import DEFAULT_ESS_FRACTION
 from gritic.route_smc import UnresolvedRouteFitError
 from gritic.wgd_posterior import fit_pooled_wgd
 from gritic.diagnostics import RunDiagnostics, write_diagnostics as publish_diagnostics
 from gritic.outcomes import IneligibleSampleError
+from gritic.priors import Priors
 from gritic.distributiontools import (
     DEFAULT_TIMING_INTERVALS,
     TimingIntervalConfig,
@@ -148,8 +151,10 @@ def _unphased_mirror_aliases(routes, mult_probabilities):
 
 
 class Route:
-    def __init__(self, route_id, route_tree, *, rng=None):
+    def __init__(self, route_id, route_tree, *, priors=Priors(), wgd_clock=False, rng=None):
         self.rng = np.random.default_rng() if rng is None else rng
+        self.priors = priors
+        self.wgd_clock = wgd_clock
         self.route_id = route_id
         self.short_id = route_id[:9]
         self.route_tree = route_tree
@@ -268,6 +273,8 @@ class Route:
             raise ValueError(
                 'Balanced route mirror relationships must be reciprocal'
             )
+        if self.priors != mirror_route.priors or self.wgd_clock != mirror_route.wgd_clock:
+            raise ValueError('Balanced route mirrors must use the same priors and timing model')
         return mirror_route is not self
 
     def _transform_mirror_mult_store(self, source_store, n_subclones):
@@ -335,8 +342,11 @@ class Route:
         subclone_table,
         wgd_timing_distribution,
         mirror_route=None,
+        *,
+        ess_fraction=DEFAULT_ESS_FRACTION,
     ):
         """Fit this route in isolation, optionally reusing its fitted unphased mirror."""
+        ess_fraction = validation.validate_ess_fraction(ess_fraction)
         if (mirror_route is not None and mirror_route is not self
                 and mirror_route.log_evidence is not None
                 and not (mult_probabilities.use_major or mult_probabilities.use_minor)):
@@ -355,6 +365,7 @@ class Route:
             {self.route_id: self}, mult_probabilities, subclone_table,
             wgd_timing_distribution,
             {self.route_id: 1.0},
+            ess_fraction=ess_fraction,
         )
 
 
@@ -367,6 +378,8 @@ class RouteClassifier:
         wgd_trees_status,
         *,
         unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
+        priors=Priors(),
+        wgd_clock=False,
         route_trees=None,
         rng=None,
     ):
@@ -392,7 +405,7 @@ class RouteClassifier:
                     'state and WGD status'
                 )
         self.routes = {
-            route_id: Route(route_id, route_tree, rng=self.rng)
+            route_id: Route(route_id, route_tree, priors=priors, wgd_clock=wgd_clock, rng=self.rng)
             for route_id, route_tree in route_trees.items()
         }
         route_representations = {
@@ -617,10 +630,13 @@ class RouteClassifier:
         mult_probabilities,
         subclone_table,
         wgd_timing_distribution,
+        *,
+        ess_fraction=DEFAULT_ESS_FRACTION,
     ):
         fit_route_classifiers(
             [(self, mult_probabilities, subclone_table)],
             wgd_timing_distribution,
+            ess_fraction=ess_fraction,
         )
 
     def _get_output_routes(self):
@@ -1316,7 +1332,7 @@ def _mark_unresolved_route(routes, aliases, error):
             route.inference_method = error.status
 
 
-def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_weights):
+def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_weights, *, ess_fraction):
     """Fit every uncertain route and calculate posterior odds within this segment."""
     n_subclones, aliases, fixed, problems, weights = _prepare_route_fit(
         routes, mult_probabilities, subclone_table, wgd, prior_weights,
@@ -1326,6 +1342,7 @@ def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_weights):
         try:
             results, diagnostics = route_inference.solve_routes(
                 problems, fixed, weights, ROUTE_CONDITIONAL_SAMPLE_COUNT,
+                ess_fraction=ess_fraction,
             )
         except UnresolvedRouteFitError as error:
             _mark_unresolved_route(routes, aliases, error)
@@ -1333,8 +1350,9 @@ def _fit_routes(routes, mult_probabilities, subclone_table, wgd, prior_weights):
     _finish_route_fit(routes, aliases, problems, n_subclones, results, diagnostics)
 
 
-def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
+def fit_route_classifiers(classifier_jobs, wgd_timing_distribution, *, ess_fraction=DEFAULT_ESS_FRACTION):
     """Fit each segment's routes using a shared route catalogue."""
+    ess_fraction = validation.validate_ess_fraction(ess_fraction)
     classifier_jobs = list(classifier_jobs)
     if not classifier_jobs:
         return
@@ -1362,7 +1380,7 @@ def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
         weights = {key: classifier.get_route_prior_weight(route)
                    for key, route in classifier.routes.items()}
         _fit_routes(classifier.routes, probabilities, subclones, wgd_timing_distribution,
-                    weights)
+                    weights, ess_fraction=ess_fraction)
         classifier._finalize_fit()
         return
 
@@ -1399,6 +1417,7 @@ def fit_route_classifiers(classifier_jobs, wgd_timing_distribution):
         try:
             solved = route_inference.solve_segment_batch(
                 sampled_specs, ROUTE_CONDITIONAL_SAMPLE_COUNT,
+                ess_fraction=ess_fraction,
             )
         except UnresolvedRouteFitError as error:
             for index in sampled_indices:
@@ -2347,9 +2366,12 @@ def time_wgd_major_cn_2(
     interval_config=DEFAULT_TIMING_INTERVALS,
     unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
     *,
+    priors=Priors(),
+    ess_fraction=DEFAULT_ESS_FRACTION,
     min_wgd_overlap=0.,
     rng=None,
 ):
+    ess_fraction = validation.validate_ess_fraction(ess_fraction)
     min_wgd_overlap = validation.validate_proportion(min_wgd_overlap, 'min_wgd_overlap')
     if rng is None:
         rng = np.random.default_rng()
@@ -2388,6 +2410,8 @@ def time_wgd_major_cn_2(
             False,
             'No_WGD',
             unordered_balanced_route_prior=unordered_balanced_route_prior,
+            priors=priors,
+            wgd_clock=True,
             route_trees=state_jobs['route_trees'],
             rng=segment_rng,
         )
@@ -2417,6 +2441,7 @@ def time_wgd_major_cn_2(
                 ) in state_jobs['records']
             ],
             None,
+            ess_fraction=ess_fraction,
         )
         for segment, classifier, _, _ in state_jobs['records']:
             progress.detail(f'Timing WGD segment {segment}', command='gritic')
@@ -2489,6 +2514,8 @@ def time_wgd_major_cn_2(
         sample.purity,
         timing_dict_dir,
         unordered_balanced_route_prior=unordered_balanced_route_prior,
+        priors=priors,
+        ess_fraction=ess_fraction,
         rng=rng,
     )
     return posterior, non_overlapping_segment_ids, overlap_proportion, best_overlap_timing
@@ -2503,6 +2530,7 @@ def _build_pooled_wgd_class(
     min_mutation_alt_count,
     min_mutation_coverage,
     unordered_balanced_route_prior,
+    priors,
     rng,
 ):
     mutation_table = mutation_table.copy()
@@ -2526,6 +2554,8 @@ def _build_pooled_wgd_class(
         False,
         'No_WGD',
         unordered_balanced_route_prior=unordered_balanced_route_prior,
+        priors=priors,
+        wgd_clock=True,
         rng=rng,
     )
     route, = classifier.routes.values()
@@ -2570,8 +2600,11 @@ def get_combined_segment_timing_cn_2(
     timing_dict_dir,
     unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
     *,
+    priors=Priors(),
+    ess_fraction=DEFAULT_ESS_FRACTION,
     rng=None,
 ):
+    ess_fraction = validation.validate_ess_fraction(ess_fraction)
     if rng is None:
         rng = np.random.default_rng()
     unordered_balanced_route_prior = validation.validate_boolean(
@@ -2608,12 +2641,12 @@ def get_combined_segment_timing_cn_2(
         classifier, problem = _build_pooled_wgd_class(
             minor_cn, class_mutations, combined_width_by_minor_cn[minor_cn],
             subclone_table, sample_purity, min_mutation_alt_count, min_mutation_coverage,
-            unordered_balanced_route_prior, rng=rng,
+            unordered_balanced_route_prior, priors=priors, rng=rng,
         )
         classifiers.append((minor_cn, classifier))
         problems.append(problem)
 
-    posterior, class_shares = fit_pooled_wgd(problems, rng)
+    posterior, class_shares = fit_pooled_wgd(problems, rng, ess_fraction=ess_fraction)
     # All MUTIC class archives use the same joint posterior rows. The sole gain
     # of each pseudo-non-WGD model represents the common duplication time.
     times = posterior.draws[:, None]
@@ -2813,8 +2846,11 @@ def process_segments(
     interval_config=DEFAULT_TIMING_INTERVALS,
     unordered_balanced_route_prior=DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
     *,
+    priors=Priors(),
+    ess_fraction=DEFAULT_ESS_FRACTION,
     rng=None,
 ):
+    ess_fraction = validation.validate_ess_fraction(ess_fraction)
     if rng is None:
         rng = np.random.default_rng()
     unordered_balanced_route_prior = validation.validate_boolean(
@@ -2850,6 +2886,7 @@ def process_segments(
                 wgd_status,
                 'Default',
                 unordered_balanced_route_prior=unordered_balanced_route_prior,
+                priors=priors,
                 rng=segment_rngs[0],
             )
             route_trees = {
@@ -2897,6 +2934,7 @@ def process_segments(
                             unordered_balanced_route_prior=(
                                 unordered_balanced_route_prior
                             ),
+                            priors=priors,
                             route_trees=route_trees,
                             rng=segment_rng,
                         )
@@ -2911,6 +2949,7 @@ def process_segments(
                 fit_route_classifiers(
                     classifier_jobs,
                     wgd_timing_distribution,
+                    ess_fraction=ess_fraction,
                 )
 
                 for segment, (classifier, _, segment_subclone_table) in zip(
@@ -2958,6 +2997,8 @@ def _run_sample(
     interval_config,
     unordered_balanced_route_prior,
     major_cn_mode,
+    priors,
+    ess_fraction,
     rng,
 ):
     wgd_candidates_evaluated = False
@@ -2985,6 +3026,8 @@ def _run_sample(
                 timing_dict_dir,
                 interval_config=interval_config,
                 unordered_balanced_route_prior=unordered_balanced_route_prior,
+                priors=priors,
+                ess_fraction=ess_fraction,
                 rng=rng,
             )
             wgd_candidates_evaluated = True
@@ -3014,6 +3057,8 @@ def _run_sample(
             min_wgd_overlap=min_wgd_overlap,
             interval_config=interval_config,
             unordered_balanced_route_prior=unordered_balanced_route_prior,
+            priors=priors,
+            ess_fraction=ess_fraction,
             rng=rng,
         )
         wgd_candidates_evaluated = True
@@ -3059,6 +3104,7 @@ def _run_sample(
         interval=interval_config.sample_wgd,
         model_settings=timingio.model_settings(
             sample.min_mutation_alt_count, sample.min_mutation_coverage, sample.min_mutation_count,
+            priors=priors,
         ),
     )
     timeable_complex_segments = get_timeable_segments(
@@ -3079,6 +3125,8 @@ def _run_sample(
         wgd_info=wgd_info,
         interval_config=interval_config,
         unordered_balanced_route_prior=unordered_balanced_route_prior,
+        priors=priors,
+        ess_fraction=ess_fraction,
         rng=rng,
     )
 
@@ -3147,15 +3195,19 @@ def process_sample(
     random_seed=None,
     overwrite=False,
     *,
+    priors=Priors(),
+    ess_fraction=DEFAULT_ESS_FRACTION,
     input_paths=None,
-    site_depth_histogram=None,
     write_diagnostics=True,
 ):
-    """Time one sample; the optional run report is written by default."""
+    """Time one sample with a common incremental ESS fraction for route and WGD fits."""
+    ess_fraction = validation.validate_ess_fraction(ess_fraction)
     write_diagnostics = validation.validate_boolean(write_diagnostics, 'write_diagnostics')
     diagnostics = RunDiagnostics(scope='gritic.process_sample') if write_diagnostics else None
     if not isinstance(interval_config, TimingIntervalConfig):
         raise TypeError('interval_config must be a TimingIntervalConfig')
+    if not isinstance(priors, Priors):
+        raise TypeError('priors must be a Priors instance')
     unordered_balanced_route_prior = validation.validate_boolean(
         unordered_balanced_route_prior, 'unordered_balanced_route_prior',
     )
@@ -3280,6 +3332,8 @@ def process_sample(
             interval_config,
             unordered_balanced_route_prior,
             major_cn_mode,
+            priors=priors,
+            ess_fraction=ess_fraction,
             rng=rng,
         )
     progress.phase(f'Finalizing timing outputs for {sample.sample_id}', command='gritic')
@@ -3313,14 +3367,6 @@ def process_sample(
     calling_info = timingio.load_wgd_calling_info(calling_info_path)
     _check_timing_products(timing_dict_dir, route_table, not sample_subclone_table.empty,
                            calling_info['WGD_Status'], wgd_candidate_table)
-    from gritic import rates
-    rate_path = rates.write_segment_rates(
-        sample, output_dir, site_depth_histogram, route_table, calling_info['WGD_Status'],
-    )
-    if rate_path is not None:
-        _require_output_file(rate_path)
-        outputs.append(rate_path)
-        input_paths['site_depth_histogram'] = str(site_depth_histogram)
     if not write_diagnostics:
         return
 
@@ -3342,11 +3388,12 @@ def process_sample(
         },
         settings={
             'random_seed': random_seed,
+            'ess_fraction': ess_fraction,
             'wgd_count': wgd_count,
             'min_wgd_overlap': min_wgd_overlap,
             'intervals': interval_config,
             'read_likelihood': calling_info['Read_Likelihood'],
-            'share_prior': calling_info['Share_Prior'],
+            **asdict(priors),
             'unordered_balanced_route_prior': unordered_balanced_route_prior,
             'sample_preprocessing': {
                 name: getattr(sample, name)

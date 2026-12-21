@@ -95,7 +95,7 @@ def test_nonfinite_wgd_posterior_is_not_a_biological_exclusion(tmp_path, monkeyp
     monkeypatch.setattr(gritictimer, 'get_potential_wgd_segments', lambda sample: [segment])
     monkeypatch.setattr(gritictimer, '_get_wgd_timing_model', lambda segment: (0, None))
     monkeypatch.setattr(gritictimer, 'RouteClassifier', lambda *args, **kwargs: SimpleNamespace(routes={}))
-    monkeypatch.setattr(gritictimer, 'fit_route_classifiers', lambda *args: None)
+    monkeypatch.setattr(gritictimer, 'fit_route_classifiers', lambda *args, ess_fraction: None)
     monkeypatch.setattr(gritictimer, '_get_wgd_segment_result', lambda *args: (pd.DataFrame(), np.array([np.nan])))
     with pytest.raises(ValueError, match='finite WGD') as error:
         gritictimer.time_wgd_major_cn_2(sample, tmp_path, tmp_path / 'timing', rng=np.random.default_rng(1))

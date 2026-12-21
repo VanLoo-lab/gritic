@@ -9,6 +9,7 @@ from unittest import mock
 import pandas as pd
 
 from gritic import cli, gritictimer, distributiontools, sampletools, validation
+from gritic.priors import Priors
 
 
 class CliArgumentFixture:
@@ -108,6 +109,14 @@ class CliTypeValidationTest(unittest.TestCase):
 
 
 class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
+    def test_ess_fraction_requires_an_open_interval(self):
+        for value in ('0', '1', '-0.01', '1.01', 'nan', 'inf', 'bad'):
+            with self.subTest(value=value):
+                self.assert_parse_error(
+                    [*self.required_arguments(), '--ess-fraction', value],
+                    'argument --ess-fraction: must be a finite number strictly between 0 and 1',
+                )
+
     def test_purity_is_parsed_as_a_positive_proportion(self):
         parser = cli.build_parser()
         for value in ('0.25', '1'):
@@ -204,14 +213,27 @@ class CliParserBoundaryTest(CliArgumentFixture, unittest.TestCase):
         )
         self.assertEqual(args.min_nrpcc, 5.0)
         self.assertIsNone(args.subclone_table)
-        self.assertIsNone(args.site_depth_histogram)
         self.assertIsNone(args.wgd_count)
         self.assertIsNone(args.random_seed)
+        self.assertEqual(args.ess_fraction, 0.8)
         self.assertFalse(args.overwrite)
         self.assertIs(
             args.unordered_balanced_route_prior,
             gritictimer.DEFAULT_UNORDERED_BALANCED_ROUTE_PRIOR,
         )
+
+    def test_priors_default_to_uniform_and_change_independently(self):
+        options = ('gain_timing_prior', 'wgd_timing_prior', 'subclonal_mass_prior', 'subclone_split_prior')
+        parser = cli.build_parser()
+        default = parser.parse_args(self.required_arguments())
+        for key in options:
+            with self.subTest(key=key):
+                self.assertEqual(getattr(default, key), 'uniform')
+                flag = '--' + key.replace('_', '-')
+                args = parser.parse_args([*self.required_arguments(), flag, 'jeffreys'])
+                for name in options:
+                    self.assertEqual(getattr(args, name), 'jeffreys' if key == name else 'uniform')
+                self.assert_parse_error([*self.required_arguments(), flag, 'other'], 'invalid choice')
 
     def test_min_mutation_count_accepts_zero_and_rejects_invalid_values(self):
         args = cli.build_parser().parse_args([
@@ -341,10 +363,14 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
             '--min-mutation-alt-count', '4',
             '--min-mutation-coverage', '11',
             '--min-nrpcc', '6.5',
-            '--site-depth-histogram', 'depths.tsv',
             '--subclone-table', 'subclones.tsv',
             '--wgd-count', '1',
             '--random-seed', '18446744073709551615',
+            '--ess-fraction', '0.65',
+            '--gain-timing-prior', 'jeffreys',
+            '--wgd-timing-prior', 'uniform',
+            '--subclonal-mass-prior', 'uniform',
+            '--subclone-split-prior', 'jeffreys',
             '--unordered-balanced-route-prior',
             '--overwrite',
             '--route-gain-interval-width', '0.81',
@@ -390,9 +416,10 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
                 sample_wgd=distributiontools.IntervalSpec(0.84, 'hpd'),
                 posterior_summary=distributiontools.IntervalSpec(0.85, 'equal-tailed'),
             ),
-            site_depth_histogram='depths.tsv',
             unordered_balanced_route_prior=True,
+            priors=Priors(gain_timing_prior='jeffreys', subclone_split_prior='jeffreys'),
             random_seed=2**64 - 1,
+            ess_fraction=0.65,
             overwrite=True,
             write_diagnostics=True,
             input_paths={
