@@ -337,7 +337,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                     'WGD_Timing': None,
                     'WGD_Timing_CI_Low': None,
                     'WGD_Timing_CI_High': None,
-                    **timingio.model_settings(3, 10, 4),
+                    **timingio.model_settings(3, 10, 4, purity=0.8),
                     'Major_CN_Mode': 1,
                     'Overlap_Proportion': None,
                     'WGD_Status': False,
@@ -692,6 +692,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
             ).open(encoding='utf-8') as calling_info_file:
                 calling_info = json.load(calling_info_file)
             self.assertEqual(calling_info['Major_CN_Mode'], 2)
+            self.assertEqual(calling_info['Purity'], sample.purity)
             self.assertIs(calling_info['WGD_Status'], True)
             self.assertEqual(calling_info['Overlap_Proportion'], 1.0)
             self.assertTrue(

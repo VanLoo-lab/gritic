@@ -10,7 +10,7 @@ You need somatic SNV read counts, allele-specific copy-number segments and a pur
 
 ## Installation
 
-Use Python 3.13 or newer in an active virtual environment. The `release/v0.5.0` branch currently contains 0.4.21 and the [example data](examples/). If you already have this checkout, start with the install command.
+Use Python 3.13 or newer in an active virtual environment. The `release/v0.5.0` branch currently contains 0.4.22 and the [example data](examples/). If you already have this checkout, start with the install command.
 
 ```bash
 git clone --branch release/v0.5.0 https://github.com/VanLoo-lab/gritic.git

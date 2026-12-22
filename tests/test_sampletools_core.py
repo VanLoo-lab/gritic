@@ -119,6 +119,32 @@ class PhaseDataTest(unittest.TestCase):
 
 
 class SegmentDeterministicBehaviorTest(unittest.TestCase):
+    def test_direct_segment_canonicalizes_phase_before_fitting(self):
+        rows = make_segment_mutation_table().iloc[[0, 1, 2, 1]].reset_index(drop=True)
+
+        def store(phasing, minor=1):
+            segment = sampletools.Segment(
+                rows.assign(Phasing=phasing, Minor_CN=minor), None, purity=.8, sex=None,
+            )
+            return segment.multiplicity_probabilities
+
+        observed = store([None, 'Major', 'minor ', 'Major'], minor='1')
+        canonical = store([None, 'major', 'minor', 'major'])
+        self.assertEqual([phase.weights.sum() for phase, _ in observed.blocks], [1, 2, 1])
+        states = np.array([[.4, .6, .3, .7, 1.]])
+        np.testing.assert_array_equal(
+            observed.evaluate_likelihood_array(states),
+            canonical.evaluate_likelihood_array(states),
+        )
+        unphased = store(None)
+        self.assertIs(unphased.non_phased, unphased.combined)
+        self.assertEqual(unphased.n_mutations, 4)
+        for minor in (0, '0'):
+            with self.assertRaisesRegex(ValueError, 'Minor_CN > 0'):
+                store('MINOR', minor=minor)
+        with self.assertRaisesRegex(ValueError, 'unrecognized'):
+            store('unknown')
+
     def test_minor_phased_likelihood_matches_direct_binomial_reference(self):
         mixtures = np.array([[0.9, 0.1], [0.1, 0.9]])
         states = np.zeros((2, 8))  # 3 unphased, 3 major, 2 minor states

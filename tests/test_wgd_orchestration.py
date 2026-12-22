@@ -307,7 +307,7 @@ class AutomaticWGDIntegrationTest(unittest.TestCase):
 class WGDRunDecisionTest(unittest.TestCase):
     @staticmethod
     def run_sample_with_patches(*, major_cn_mode, wgd_count, wgd_result):
-        sample = SimpleNamespace(sample_id='decision-sample', min_mutation_alt_count=3,
+        sample = SimpleNamespace(sample_id='decision-sample', purity=.8, min_mutation_alt_count=3,
                                  min_mutation_coverage=10, min_mutation_count=4)
         patchers = (
             mock.patch.object(

@@ -2334,8 +2334,9 @@ def _get_wgd_timing_model(segment):
 
     combined = mult_probabilities.combined
     return 0, MultProbabilityStore(
-        combined, None, None, combined, segment.major_cn, 0,
-        mult_probabilities.n_subclones, segment_id=segment.segment_id,
+        non_phased=combined, major=None, minor=None, combined=combined,
+        major_cn=segment.major_cn, minor_cn=0, n_subclones=mult_probabilities.n_subclones,
+        segment_id=segment.segment_id,
     )
 
 
@@ -3104,7 +3105,7 @@ def _run_sample(
         interval=interval_config.sample_wgd,
         model_settings=timingio.model_settings(
             sample.min_mutation_alt_count, sample.min_mutation_coverage, sample.min_mutation_count,
-            priors=priors,
+            priors=priors, purity=sample.purity,
         ),
     )
     timeable_complex_segments = get_timeable_segments(

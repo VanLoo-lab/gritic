@@ -8,6 +8,7 @@ from gritic.dataloader import load_subclone_table
 from gritic.outcomes import EXIT_INELIGIBLE, IneligibleSampleError
 from gritic.precisionio import DEFAULT_ESS_FRACTION
 from gritic.priors import PRIOR_CHOICES, Priors
+from gritic.route_smc_numba import TemperingLimitError
 
 
 def nonnegative_integer(value):
@@ -32,15 +33,6 @@ def random_seed(value):
     except (TypeError, ValueError, OverflowError) as error:
         raise argparse.ArgumentTypeError(
             'must be an integer between 0 and 2**64 - 1'
-        ) from error
-
-
-def unit_interval_number(value):
-    try:
-        return validation.validate_proportion(float(value), 'value')
-    except (TypeError, ValueError, OverflowError) as error:
-        raise argparse.ArgumentTypeError(
-            'must be a finite number between 0 and 1'
         ) from error
 
 
@@ -449,7 +441,7 @@ def main(argv=None):
     except IneligibleSampleError as error:
         progress.diagnostic(json.dumps(error.as_dict(args.sample_id)))
         return EXIT_INELIGIBLE
-    except (OSError, ValueError, FloatingPointError, EOFError, BadZipFile) as error:
+    except (OSError, ValueError, FloatingPointError, EOFError, BadZipFile, TemperingLimitError) as error:
         if args.details:
             progress.diagnostic(traceback.format_exc().rstrip())
             progress.diagnostic(f'gritic: {error}')

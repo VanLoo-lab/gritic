@@ -16,7 +16,7 @@ Append each suffix below to `SAMPLE_ID`. We recommend only considering gained se
 | [`_route_table.tsv`](#_route_tabletsv) | Route probabilities and segment metadata. |
 | [`_gain_timing_table.tsv`](#_gain_timing_tabletsv) | Gain-node timing conditional on each route. |
 | [`_gritic_precision.tsv`](#_gritic_precisiontsv) | Mandatory per-gain SMC precision, targets, route probabilities, and status for independently fitted routes. |
-| [`_wgd_calling_info.json`](#_wgd_calling_infojson) | Sample WGD call, timing, read model, priors and filtering thresholds. |
+| [`_wgd_calling_info.json`](#_wgd_calling_infojson) | Sample WGD call, timing, purity, read model, priors and filtering thresholds. |
 | `_timing_dicts/WGD_timing_draws.tsv` | Equal-weight SMC draws of the shared tumour WGD time for WGD-positive runs. |
 | [`_gritic_diagnostics.json`](#_gritic_diagnosticsjson) | Run settings, seed, software, analysis summaries and execution measurements. Omitted with `--no-diagnostics`. |
 | [`_gain_timing_table_wgd_segments.tsv`](#_gain_timing_table_wgd_segmentstsv) | Preliminary segment timings, written only when WGD candidates were evaluated. |
@@ -85,7 +85,7 @@ Columns are `Sample_ID`, `Segment`, `Route`, `Node`, `Node_Phasing`, `Route_Prob
 
 ### `_wgd_calling_info.json`
 
-Every call records `Read_Likelihood` (`depth_conditional_binomial`) and the four [prior choices](advanced.md#timing-and-share-priors) in `Gain_Timing_Prior`, `WGD_Timing_Prior`, `Subclonal_Mass_Prior` and `Subclone_Split_Prior`, even with diagnostics disabled. Each value is `uniform` or `jeffreys`. The thresholds `Min_Alt`, `Min_Depth` and `Min_Mutations` apply to ALT reads, total reads and source-interval mutation counts, respectively.
+Every positive or negative call records the sample `Purity` used in the fit (a number greater than zero and at most one), `Read_Likelihood` (`depth_conditional_binomial`) and the four [prior choices](advanced.md#timing-and-share-priors) in `Gain_Timing_Prior`, `WGD_Timing_Prior`, `Subclonal_Mass_Prior` and `Subclone_Split_Prior`, even with diagnostics disabled. Each prior is `uniform` or `jeffreys`. The thresholds `Min_Alt`, `Min_Depth` and `Min_Mutations` apply to ALT reads, total reads and source-interval mutation counts, respectively.
 
 The JSON contains `WGD_Status`, `Major_CN_Mode`, `Overlap_Proportion`, `Best_Overlap_Timing`, `WGD_Timing`, `WGD_Timing_CI_Low`, and `WGD_Timing_CI_High`. Missing numeric values are `null`. A positive call also records `WGD_Timing_CI_Width` and `WGD_Timing_CI_Method`, so consumers can reproduce the interval from the saved draws.
 

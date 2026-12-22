@@ -16,7 +16,7 @@ Supply tab-separated copy-number and mutation tables, plus an optional subclone 
 
 Pass `-` to one of `--mutation-table`, `--copy-number-table`, or `--subclone-table` to read that table from standard input. Each option also accepts a named pipe. Empty physical lines in a table raise an error with the line number. Each run writes its output bundle to `--sample-dir`.
 
-Column names are case-sensitive. The mutation and copy-number tables can contain extra columns subject to the reserved names below. Only the canonical mutation fields are retained after formatting. The subclone table must have exactly two columns. See [input processing](#input-processing) for the order of validation, filtering, segment assignment, and likelihood construction.
+Column names are case-sensitive. The mutation and copy-number tables can contain extra columns subject to the reserved names below. GRITIC preserves extra copy-number annotations as literal text in the validated source profile. Only the canonical mutation fields are retained after formatting. The subclone table must have exactly two columns. See [input processing](#input-processing) for the order of validation, filtering, segment assignment, and likelihood construction.
 
 ### Mutation table
 
@@ -103,7 +103,7 @@ When sample sex is not supplied, GRITIC infers it from the copy-number table. Y 
 
 ### Subclone table
 
-Supply exactly two columns in order, `Cluster` and `Subclone_CCF`. Each row describes one preselected peak. IDs must be nonempty and unique. CCFs must be distinct finite values strictly between zero and one. Resolve exact ties upstream and retain the mapping to the caller IDs. GRITIC preserves row order and distinct nearby peaks. The clonal state at CCF 1 is implicit. An omitted or header-only table gives a clonal-only fit.
+Supply exactly two columns in order, `Cluster` and `Subclone_CCF`. Each row must contain exactly two fields describing one preselected peak. IDs must be nonempty and unique. CCFs must be distinct finite values strictly between zero and one. Resolve exact ties upstream and retain the mapping to the caller IDs. GRITIC preserves row order and distinct nearby peaks. The clonal state at CCF 1 is implicit. An omitted or header-only table gives a clonal-only fit.
 
 A CCF of 0.3 means that cells carrying that mutation represent 30% of the cancer population. The proportion of mutations belonging to that peak can differ between segments. GRITIC infers those shares from the reads. Keep caller assignment counts and peak selection decisions upstream.
 
@@ -231,7 +231,7 @@ Each option accepts `uniform` (default) or `jeffreys`. The choices are independe
 
 For example, `--subclonal-mass-prior jeffreys --subclone-split-prior jeffreys` selects the half-parameter Dirichlet tree and leaves both timing priors uniform. A uniform tree is uniform at each split. It gives the total subclonal share the same prior regardless of peak count.
 
-For a single proportion or date, `uniform` means Beta(1, 1) and `jeffreys` means Beta(½, ½). For the split among peaks the corresponding symmetric Dirichlet parameters are 1 and ½. These are the Jeffreys choices for binomial and multinomial proportions. GRITIC does not compute a joint Jeffreys prior from the read likelihood.
+For a single proportion or date, `uniform` means Beta(1, 1) and `jeffreys` means Beta(½, ½). For the split among peaks the corresponding symmetric Dirichlet parameters are 1 and ½. Compared with `uniform`, `jeffreys` places more prior mass near the endpoints for a date or proportion and favours more uneven splits among peaks. These are the Jeffreys choices for binomial and multinomial proportions. GRITIC does not compute a joint Jeffreys prior from the read likelihood.
 
 Gain dates start independently and are conditioned on the route’s event order. The sampler enforces that order in prior CDF coordinates. For the half-parameter law, a date $t$ maps to $u=2\arcsin(\sqrt t)/\pi$. On a WGD-marked route, the WGD date drawn from the pooled fit bounds gains in the same coordinates. Each empirical WGD draw retains its original probability, and the likelihood uses dates on the original time scale.
 
@@ -326,7 +326,13 @@ r\sim\operatorname{Dirichlet}_K(b,\ldots,b),\quad
 \theta=(1-Q,Qr_1,\ldots,Qr_K).
 $$
 
-The [share options](#timing-and-share-priors) set $a$ for the total mass and $b$ for the split. Both default to 1. With one peak, its split is one. With no peaks, the clonal mass is one. The same shares govern all phasing groups. Route lengths determine the split of clonal mass across multiplicities within each group. Adding peaks leaves the prior on $Q$ unchanged.
+The [share options](#timing-and-share-priors) set $a$ for the total mass and $b$ for the split. Both default to 1. With one peak, its split is one. With no peaks, the clonal mass is one. Adding peaks leaves the prior on $Q$ unchanged.
+
+GRITIC and MUTIC use the same pre-filter clonal and subclonal shares across major, minor and unphased groups. Within a group, phase and route lengths determine how the clonal share splits across multiplicities.
+
+In a constant-clock simulation with isolated hits, clonal mutations follow accumulated copy durations and subclonal mutations follow terminal copy counts. For an allele with fraction $e$ of clonal exposure and fraction $p$ of terminal copies, a segment clonal share $c$ gives an expected clonal fraction of $ce/(ce+(1-c)p)$ on that allele when the denominator is positive.
+
+For example, a `1+1` → `2+1` gain at 0.8 gives the major allele $0.8 + 2 × 0.2 = 1.2$ units of clonal exposure and the minor allele 1. Terminal copies are in a 2 to 1 ratio. With $c=0.5$, the expected clonal fractions before read filtering are **45.0% on major** and **57.7% on minor**. These fractions alone do not establish the effect on fitted gain times.
 
 This model assumes a stable pre-filter composition across depths within a fitted group and binomial reads. Depth-dependent composition, additional upstream selection and peaks near the clonal VAF can affect inference.
 
@@ -341,6 +347,8 @@ PLOTIC reconstructs WGD-positive copy-number histories from these saved joint pa
 If the first half of an SMC population’s initial prior draws misses all finite likelihoods, the sampler expands the second half to eight times its original size. Both batches keep equal total weight in the evidence estimate. If the expanded batch also misses support, the fit stops with `Unresolved_Fit` and the route ID. A probability for the remaining routes would require the missing evidence.
 
 Each SMC population starts with 16 independent prior draws per ancestor. GRITIC chooses the largest next likelihood power up to 1 that keeps the ESS of the incremental weights at or above `--ess-fraction` times the number of particles with finite log likelihood. For example, the default targets 800 effective particles when 1,000 have finite log likelihood. Each power contributes the mean incremental likelihood weight over the previous population. Multiplying these means estimates the route evidence.
+
+Near 1, the ESS fraction can force very small steps. If a route or pooled WGD population fails to reach power 1 within 1,000 steps, the fit stops and reports the population or route and the requested fraction. At the other extreme, a target of at most one effective particle allows a single step to the posterior even when one particle carries nearly all the weight. For example, with 1,024 finite log likelihoods and a fraction of 0.0005, the target is 0.512. Equal weights give ESS 1,024, while one log likelihood of zero and 1,023 of −1,000 give ESS 1.
 
 At each power, resampled ancestors start parallel chains. At intermediate powers, the next tempering step uses every visited state, including repeated states after a rejection. GRITIC checks chains at 8, 16, 32 and 64 positions, counting the resampled starting state. It extends the chains up to that limit while the largest absolute start-to-current correlation exceeds 0.35. The monitored variables include gain times, clone-share log ratios, log likelihood, and variable WGD times when the route has a WGD marker. At the final power, each of the 512 chains contributes only its last position to the posterior.
 

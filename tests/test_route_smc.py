@@ -1,5 +1,8 @@
 """The compiled SMC sampler against answers computed another way."""
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+import pandas as pd
 import pytest
 from scipy.special import logsumexp
 
@@ -7,6 +10,7 @@ from gritic import route_smc, route_smc_numba
 from gritic.gritictimer import RouteClassifier
 from gritic.priors import Priors
 from gritic.route_geometry import EmpiricalWGD, RouteProblem
+from gritic.sampletools import Segment
 from gritic.wgd_posterior import _PooledWGD, fit_pooled_wgd
 from tests.smc_stores import favouring, mult_store
 
@@ -176,6 +180,57 @@ def test_incremental_ess_fraction_uses_only_finite_particles():
         ess = weights.sum() ** 2 / (weights @ weights)
         assert ess / len(weights) == pytest.approx(fraction, rel=0., abs=1e-12)
     assert route_smc_numba._next_beta(beta, ll, 0.25) == 1.0
+
+
+def test_one_step_can_leave_only_one_effective_particle():
+    ll = np.zeros(1024)
+    for expected in (1024, 1):
+        assert route_smc_numba._next_beta(0., ll, .0005) == 1.
+        weights = np.exp(ll)
+        assert weights.sum() ** 2 / (weights @ weights) == expected
+        ll[1:] = -1000.
+
+
+def test_tempering_limit_allows_the_last_stage_and_stops_each_population(monkeypatch):
+    alt = np.array([10] * 6 + [20] * 4)
+    segment = Segment(pd.DataFrame(dict(
+        Segment_ID='s', Chromosome='1', Segment_Start=0, Segment_End=100, Major_CN=2, Minor_CN=0,
+        Tumor_Alt_Count=alt, Tumor_Ref_Count=30 - alt,
+    )), None, 2/3, 'XX')
+    route, = RouteClassifier(2, 0, False, 'No_WGD', rng=np.random.default_rng(123)).routes.values()
+    ordinary = RouteProblem(route, segment.multiplicity_probabilities, None)
+    pool = _PooledWGD([ordinary])
+
+    def run(problem):
+        return route_smc.sample_population(problem, 64, np.random.default_rng(123))
+
+    limit = route_smc_numba._MAX_STAGES
+    for problem, label in ((ordinary, 'route .* in segment s'), (pool, 'pooled WGD population 1')):
+        monkeypatch.setattr(route_smc_numba, '_MAX_STAGES', limit)
+        expected = run(problem)
+        monkeypatch.setattr(route_smc_numba, '_MAX_STAGES', 3)
+        for original, capped in zip(expected, run(problem), strict=True):
+            np.testing.assert_array_equal(original, capped)
+        monkeypatch.setattr(route_smc_numba, '_MAX_STAGES', 2)
+        with pytest.raises(route_smc_numba.TemperingLimitError, match=rf'{label} .*2 stages.*ess_fraction=0.8'):
+            run(problem)
+
+    futures = []
+
+    class RecordingPool(ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            future = super().submit(*args, **kwargs)
+            futures.append(future)
+            return future
+
+    with RecordingPool(2) as executor:
+        with pytest.raises(route_smc_numba.TemperingLimitError, match='pooled WGD population .*2 stages'):
+            route_smc_numba.sample_pooled_wgd_batch_compiled(
+                pool, route_smc.compiled_target(pool), 64,
+                [np.random.default_rng(123), np.random.default_rng(124)],
+                route_smc.UnresolvedRouteFitError, executor=executor,
+            )
+        assert futures and all(future.done() for future in futures)
 
 
 def test_ess_fraction_is_per_fit_for_routes_and_pooled_wgd():

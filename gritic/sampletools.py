@@ -684,6 +684,10 @@ class Segment:
             self.mutation_table = dataloader.validate_segment_coordinates(
                 self.mutation_table
             ).reset_index(drop=True)
+            self.mutation_table = dataloader.validate_copy_number_values(self.mutation_table)
+            if 'Phasing' in self.mutation_table:
+                self.mutation_table = dataloader.validate_or_drop_phasing_labels(self.mutation_table)
+                dataloader.validate_phasing_copy_number_consistency(self.mutation_table)
         if 'Phasing' not in self.mutation_table.columns:
             self.mutation_table['Phasing'] = np.nan
         self.n_mutations = len(self.mutation_table.index)

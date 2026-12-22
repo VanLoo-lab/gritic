@@ -50,6 +50,7 @@ _CHECKPOINT_2 = 32
 _CHECKPOINT_3 = 64
 _CHECKPOINTS = (_CHECKPOINT_0, _CHECKPOINT_1, _CHECKPOINT_2, _CHECKPOINT_3)
 _MIN_ANCESTORS = 64
+_MAX_STAGES = 1000
 _MAX_CORRELATION = 0.35
 _POOLED_CHAIN_BLOCK_SIZE = 64
 # Gain times are measured on the unit interval. Allow a few rounded operations
@@ -61,6 +62,7 @@ _STATUS_NONFINITE_SHARES = 1
 _STATUS_INVALID_LL = 2
 _STATUS_UNRESOLVED = 3
 _STATUS_ALL_ZERO_LL = 4
+_STATUS_STAGE_LIMIT = 5
 
 def _ro(array, dtype):
     contiguous = np.ascontiguousarray(array, dtype=dtype)
@@ -1064,7 +1066,7 @@ def _wgd_move_route(target, gains, wgd, shares, ll, beta, scale, rng,
 
 
 @njit(nogil=True, cache=DISK_CACHE)
-def _sample_route_population_numba(target, ancestors, rng, ess_fraction):
+def _sample_route_population_numba(target, ancestors, rng, ess_fraction, max_stages):
     half = 8 * ancestors
     n_init = 2 * half
     n_gains = target.n_gains
@@ -1157,7 +1159,11 @@ def _sample_route_population_numba(target, ancestors, rng, ess_fraction):
     current_feat = np.empty((ancestors, n_features), dtype=np.float64)
     free = np.empty((ancestors, n_gains), dtype=np.bool_)
 
+    stages = 0
     while beta < 1.0:
+        if stages == max_stages:
+            return _STATUS_STAGE_LIMIT, 0.0, gains[:0], wgd[:0], shares[:0]
+        stages += 1
         next_b = _next_beta(beta, ll, ess_fraction)
         if next_b < 0.0:
             return _STATUS_ALL_ZERO_LL, 0.0, gains[:0], wgd[:0], shares[:0]
@@ -1636,7 +1642,8 @@ def ensure_route_kernel_compiled():
     with _COMPILE_LOCK:
         if _ROUTE_COMPILED:
             return
-        _sample_route_population_numba(_dummy_route_target(), 1, np.random.default_rng(0), DEFAULT_ESS_FRACTION)
+        _sample_route_population_numba(_dummy_route_target(), 1, np.random.default_rng(0),
+                                       DEFAULT_ESS_FRACTION, _MAX_STAGES)
         _ROUTE_COMPILED = True
 
 
@@ -1701,12 +1708,27 @@ def validate_ancestors(ancestors):
     return int(ancestors)
 
 
+class TemperingLimitError(RuntimeError):
+    """A population found support but failed to reach the posterior."""
+
+    def __init__(self, label, ess_fraction):
+        super().__init__(f"Tempering for {label} did not reach the posterior in {_MAX_STAGES} stages "
+                         f"with ess_fraction={ess_fraction}")
+
+
 def sample_route_population_compiled(problem, target, ancestors, rng, unresolved_error_cls, *,
                                      ess_fraction=DEFAULT_ESS_FRACTION):
     ancestors = validate_ancestors(ancestors)
     ess_fraction = validate_ess_fraction(ess_fraction)
     ensure_route_kernel_compiled()
-    status, logz, gains, wgd, shares = _sample_route_population_numba(target, ancestors, rng, ess_fraction)
+    status, logz, gains, wgd, shares = _sample_route_population_numba(
+        target, ancestors, rng, ess_fraction, _MAX_STAGES,
+    )
+    if status == _STATUS_STAGE_LIMIT:
+        label = f"route {problem.route.short_id}"
+        if problem.mult_probabilities.segment_id is not None:
+            label += f" in segment {problem.mult_probabilities.segment_id}"
+        raise TemperingLimitError(label, ess_fraction)
     check_status(status, problem, ancestors, unresolved_error_cls)
     return float(logz), gains, wgd, shares
 
@@ -1757,6 +1779,7 @@ def sample_pooled_wgd_batch_compiled(problem, pooled_target, ancestors, pop_rngs
             'rng': pop_rng,
             'phase': 'init',
             'beta': 0.0,
+            'stages': 0,
             'logz': 0.0,
             'gains': gains,
             'shares': shares,
@@ -1841,6 +1864,9 @@ def sample_pooled_wgd_batch_compiled(problem, pooled_target, ancestors, pop_rngs
                 st['shares'],
             )
             return
+        if st['stages'] == _MAX_STAGES:
+            raise TemperingLimitError(f"pooled WGD population {pop_idx + 1}", ess_fraction)
+        st['stages'] += 1
         status, next_b, logz_inc, factor, cur_g, cur_s, cur_ll, origin_feat = (
             _pooled_prepare_stage_numba(
                 st['beta'], st['gains'], st['shares'], st['ll'], ancestors, st['rng'],

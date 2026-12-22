@@ -35,6 +35,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
         return SimpleNamespace(
             sample_id=sample_id,
             min_mutation_alt_count=3, min_mutation_coverage=10, min_mutation_count=4,
+            purity=0.8000000000000002,
             sex=None,
             segments=[],
             get_mutation_table=lambda: pd.DataFrame({
@@ -164,6 +165,7 @@ class ProcessSampleGuardTest(unittest.TestCase):
                 priors = Priors(gain_timing_prior='jeffreys', subclone_split_prior='jeffreys')
                 gritictimer.process_sample(sample, output, priors=priors, write_diagnostics=False)
                 call = json.loads((output / 'OPTIONAL_wgd_calling_info.json').read_text())
+                self.assertEqual(call['Purity'], sample.purity)
                 self.assertEqual(call['Gain_Timing_Prior'], 'jeffreys')
                 self.assertEqual(call['Subclone_Split_Prior'], 'jeffreys')
                 self.assertEqual(call['WGD_Timing_Prior'], 'uniform')

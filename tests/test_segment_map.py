@@ -67,6 +67,9 @@ def test_exact_coordinates_and_input_row_keys_across_drops():
                                        drop_unmatched_chromosomes=True, drop_unmatched_snvs=True)
     mapping = result.segment_map
     assert mapping.intervals.Reason.iloc[0] == "unmatched-chromosome"
+    assert mapping.intervals.Normal_Total_CN.dtype == "Int64"
+    assert pd.isna(mapping.intervals.Normal_Total_CN.iloc[0])
+    assert mapping.intervals.Normal_Total_CN.iloc[1] == 2
     assert mapping.intervals.Final_Start.iloc[1] == offset
     assert mapping.intervals.Final_End.iloc[2] == offset+10
     assert mapping.gaps.Segment_Start.tolist() == [offset+3]

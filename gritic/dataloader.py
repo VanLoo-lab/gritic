@@ -1,3 +1,4 @@
+import csv
 import io
 import math
 import warnings
@@ -617,19 +618,18 @@ def validate_phasing_copy_number_consistency(mutation_table):
     if not invalid_minor_phasing.any():
         return mutation_table
 
-    affected_mutations = mutation_table.loc[
-        invalid_minor_phasing,
-        ['GRITIC_Mutation_ID', 'Segment_ID'],
-    ]
+    affected_mutations = mutation_table.loc[invalid_minor_phasing]
+    # Direct Segment inputs need not have sample-wide mutation identifiers.
+    ids = affected_mutations.get('GRITIC_Mutation_ID', affected_mutations.index)
     affected_description = ', '.join(
-        f"({row.GRITIC_Mutation_ID!r}, {row.Segment_ID!r})"
-        for row in affected_mutations.itertuples(index=False)
+        f"({mutation!r}, {segment!r})"
+        for mutation, segment in zip(ids, affected_mutations['Segment_ID'], strict=True)
     )
     raise ValueError(
         "Mutation table contains mutation(s) phased to the minor allele in "
         "copy-number segments with Minor_CN=0. Minor-phased mutations require "
         "Minor_CN > 0; correct the Phasing value or copy-number assignment for "
-        "the affected (GRITIC_Mutation_ID, Segment_ID) pair(s): "
+        "the affected (mutation ID or row index, Segment_ID) pair(s): "
         + affected_description
     )
 
@@ -870,8 +870,24 @@ def read_tsv(path, *, text_columns, columns=None, usecols=None):
 
 
 def load_subclone_table(path):
-    """Read peak locations as text so float() can round-trip boundary values."""
-    return read_tsv(path, text_columns=SUBCLONE_COLUMNS)
+    """Check peak widths before pandas can interpret extra fields as an index."""
+    with tableio.pandas_table_input(path) as stream:
+        text = stream.read()
+    if isinstance(text, bytes):
+        text = text.decode('utf-8')
+    reader = csv.reader(io.StringIO(text.removeprefix('\ufeff'), newline=''),
+                        delimiter='\t', strict=True)
+    rows = []
+    try:
+        for row in reader:
+            if len(row) != len(SUBCLONE_COLUMNS):
+                raise ValueError(f'Subclone table line {reader.line_num} requires exactly two fields')
+            rows.append(row)
+    except csv.Error as error:
+        raise ValueError(f'Invalid subclone table at line {reader.line_num}: {error}') from error
+    if not rows:
+        raise ValueError('Subclone table requires a header')
+    return pd.DataFrame(rows[1:], columns=rows[0])
 
 
 def load_input_tables(
@@ -883,9 +899,9 @@ def load_input_tables(
     Pass the returned tables to ``Sample`` or ``prepare_sample_inputs`` for
     joint normalization, validation, filtering, and segment assignment.
     """
-    copy_number_table = read_tsv(
-        copy_number_path,
-        text_columns=(*COPY_NUMBER_REQUIRED_COLUMNS, 'Segment_ID'),
+    # Keep source annotations literal for replay. Preparation parses the CN and coordinates.
+    copy_number_table = tableio.read_csv(
+        copy_number_path, sep='\t', dtype=str, keep_default_na=False,
     )
     mutation_table = read_tsv(
         mutation_table_path,
@@ -1072,7 +1088,7 @@ def _segment_map(original, source, source_rows, counts, sex, supplied, retained_
     intervals['Source_Row'] = source_rows
     intervals['Normal_Total_CN'] = intervals['Chromosome'].map(
         lambda chrom: get_normal_total_copy_number(chrom, sex)
-    )
+    ).astype('Int64')
     deleted = intervals.Major_CN.eq(0)
     intervals['Support'] = pd.array(counts, dtype='Int64')
     intervals.loc[deleted, 'Support'] = pd.NA

@@ -69,25 +69,10 @@ class CliTypeValidationTest(unittest.TestCase):
                 ):
                     cli.random_seed(value)
 
-    def test_unit_interval_type_accepts_endpoints_and_rejects_nonfinite_range(self):
-        self.assertEqual(cli.unit_interval_number('0'), 0.0)
-        self.assertEqual(cli.unit_interval_number('.25'), 0.25)
-        self.assertEqual(cli.unit_interval_number('1'), 1.0)
-
-        for value in ('-0.01', '1.01', 'nan', 'inf', '-inf', 'bad', None):
-            with self.subTest(value=value):
-                with self.assertRaisesRegex(
-                    argparse.ArgumentTypeError,
-                    'finite number between 0 and 1',
-                ):
-                    cli.unit_interval_number(value)
-
     def test_number_types_translate_validation_errors(self):
         valid_cases = (
             (validation.positive_unit_interval_number, '0.01', 0.01),
             (validation.positive_unit_interval_number, '1', 1.0),
-            (cli.unit_interval_number, '0', 0.0),
-            (cli.unit_interval_number, '1', 1.0),
         )
         for converter, value, expected in valid_cases:
             with self.subTest(converter=converter.__name__, value=value):
@@ -98,9 +83,6 @@ class CliTypeValidationTest(unittest.TestCase):
             (validation.positive_unit_interval_number, 'nan', 'greater than 0'),
             (validation.positive_unit_interval_number, 'inf', 'greater than 0'),
             (validation.positive_unit_interval_number, None, 'greater than 0'),
-            (cli.unit_interval_number, '-0.1', 'between 0 and 1'),
-            (cli.unit_interval_number, 'nan', 'between 0 and 1'),
-            (cli.unit_interval_number, None, 'between 0 and 1'),
         )
         for converter, value, message in invalid_cases:
             with self.subTest(converter=converter.__name__, value=value):
@@ -448,6 +430,16 @@ class CliMainTest(CliArgumentFixture, unittest.TestCase):
 
         make_sample.assert_not_called()
         process_sample.assert_not_called()
+
+    def test_tempering_exhaustion_reports_failure_without_traceback(self):
+        failure = cli.TemperingLimitError('pooled WGD population 1', .999999)
+        with (
+            mock.patch.object(cli, '_run_analysis', side_effect=failure),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(cli.main(self.required_arguments()), 1)
+        self.assertIn(str(failure), stderr.getvalue())
+        self.assertNotIn('Traceback', stderr.getvalue())
 
     def test_details_flag_preserves_full_error_and_traceback(self):
         long_msg = 'X' * 650

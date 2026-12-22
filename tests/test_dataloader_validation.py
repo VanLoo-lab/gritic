@@ -821,6 +821,21 @@ class SubcloneValidationTest(unittest.TestCase):
                 self.assertEqual(result['Subclone_CCF'].dtype, np.float64)
                 self.assertEqual(result['Subclone_CCF'].tolist(), [peak, .5] if rows else [])
 
+    def test_peak_width_is_checked_per_logical_record(self):
+        header = 'Cluster\tSubclone_CCF\n'
+        for rows in ('peak-a\n', 'peak-a\t0.8\t0.3\n',
+                     'peak-a\t0.8\npeak-b\t0.3\t0.5\n',
+                     'peak-a\t0.8\t0.3\npeak-b\t0.4\t0.5\n'):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, 'two fields'):
+                dataloader.load_subclone_table(io.StringIO(header + rows))
+        table = dataloader.load_subclone_table(io.BytesIO(
+            ('\ufeff' + header + '"peak\ta\nnext"\t0.8\n').encode()
+        ))
+        self.assertEqual(table.iloc[0].tolist(), ['peak\ta\nnext', '0.8'])
+        for text in ('', header + '"peak-a\t0.8\n', 'Cluster\tSubclone_CCF\tExtra\n'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                dataloader.load_subclone_table(io.StringIO(text))
+
     def test_invalid_peak_sets(self):
         valid = pd.DataFrame({'Cluster': ['A', 'B'], 'Subclone_CCF': [.3, .4]})
         for table in (
@@ -933,6 +948,8 @@ class DataloaderIOAndPloidyTest(DataloaderFixtures, unittest.TestCase):
             'Major_CN': ['2'],
             'Minor_CN': ['1'],
             'Segment_ID': ['NA'],
+            'PURPLE_Major_CN': ['2.0000000000000001'],
+            'PURPLE_Minor_CN': ['NA'],
         })
         mutations = pd.DataFrame({
             'Chromosome': ['1'],
@@ -955,6 +972,8 @@ class DataloaderIOAndPloidyTest(DataloaderFixtures, unittest.TestCase):
             )
 
         self.assertEqual(loaded_cn['Segment_ID'].tolist(), ['NA'])
+        self.assertEqual(prepared.source_copy_number_table['PURPLE_Major_CN'].tolist(), ['2.0000000000000001'])
+        self.assertEqual(prepared.source_copy_number_table['PURPLE_Minor_CN'].tolist(), ['NA'])
         self.assertEqual(loaded_mutations['Mutation_ID'].tolist(), ['NULL'])
         self.assertTrue(pd.isna(loaded_mutations.loc[0, 'Phasing']))
         self.assertTrue(pd.isna(loaded_mutations.loc[0, 'Context']))

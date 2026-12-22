@@ -28,9 +28,10 @@ _WGD_TIMES = ('WGD_Timing', 'WGD_Timing_CI_Low', 'WGD_Timing_CI_High')
 _PRIOR_FIELDS = ('Gain_Timing_Prior', 'WGD_Timing_Prior', 'Subclonal_Mass_Prior', 'Subclone_Split_Prior')
 
 
-def model_settings(min_alt, min_depth, min_mutations, priors=Priors()):
+def model_settings(min_alt, min_depth, min_mutations, priors=Priors(), *, purity):
     """Mandatory model provenance, also present when diagnostics are disabled."""
     return {
+        'Purity': validate_proportion(purity, 'Purity', allow_zero=False),
         'Read_Likelihood': 'depth_conditional_binomial',
         **{key: getattr(priors, key.lower()) for key in _PRIOR_FIELDS},
         'Min_Alt': validate_integer(min_alt, 'Min_Alt'),
@@ -39,7 +40,7 @@ def model_settings(min_alt, min_depth, min_mutations, priors=Priors()):
     }
 
 
-_WGD_CALL_FIELDS = frozenset((*_WGD_TIMES, *model_settings(0, 0, 0), 'WGD_Status', 'Major_CN_Mode',
+_WGD_CALL_FIELDS = frozenset((*_WGD_TIMES, *model_settings(0, 0, 0, purity=1), 'WGD_Status', 'Major_CN_Mode',
                               'Overlap_Proportion', 'Best_Overlap_Timing'))
 _WGD_INTERVAL_FIELDS = {'WGD_Timing_CI_Width', 'WGD_Timing_CI_Method'}
 
@@ -315,8 +316,9 @@ def validate_wgd_calling_info(info):
                          f'(missing keys: {missing}, unexpected keys: {extra})')
 
     priors = Priors(**{key.lower(): info[key] for key in _PRIOR_FIELDS})
-    expected = model_settings(info['Min_Alt'], info['Min_Depth'], info['Min_Mutations'], priors)
-    if any(info[k] != value for k, value in expected.items()):
+    expected = model_settings(info['Min_Alt'], info['Min_Depth'], info['Min_Mutations'], priors,
+                              purity=info['Purity'])
+    if info['Read_Likelihood'] != expected['Read_Likelihood']:
         raise ValueError('Unrecognized GRITIC read likelihood')
     validate_integer(info['Major_CN_Mode'], 'Major_CN_Mode', allow_none=True)
     for field in ('Overlap_Proportion', 'Best_Overlap_Timing'):

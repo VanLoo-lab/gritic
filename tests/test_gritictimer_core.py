@@ -400,7 +400,7 @@ class TimerHelperTest(unittest.TestCase):
                 best_overlap_timing=np.nan,
                 major_cn_mode=np.int64(2),
                 wgd_status=True,
-                model_settings=gritictimer.timingio.model_settings(3, 10, 4),
+                model_settings=gritictimer.timingio.model_settings(3, 10, 4, purity=0.8),
                 output_dir=Path(directory),
                 sample_id='sample',
             )
@@ -410,7 +410,7 @@ class TimerHelperTest(unittest.TestCase):
         self.assertNotIn('NaN', text)
         self.assertNotIn('Infinity', text)
         self.assertEqual(json.loads(text), {
-            **gritictimer.timingio.model_settings(3, 10, 4),
+            **gritictimer.timingio.model_settings(3, 10, 4, purity=0.8),
             'WGD_Timing': 0.5,
             'WGD_Timing_CI_Low': .2,
             'WGD_Timing_CI_High': .8,

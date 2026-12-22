@@ -58,7 +58,7 @@ with warnings.catch_warnings(record=True) as caught:
 
     dummy = route_smc_numba._dummy_route_target()
     status, logz, gains, wgd, shares = route_smc_numba._sample_route_population_numba(
-        dummy, 8, np.random.default_rng(42), 0.7
+        dummy, 8, np.random.default_rng(42), 0.7, route_smc_numba._MAX_STAGES
     )
     assert status == 0, status
 
