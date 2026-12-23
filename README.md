@@ -226,7 +226,7 @@ The order below matters: a malformed mutation can fail validation even if its re
 5. **Validate mutation values and identity.** Read counts must be finite nonnegative signed-64-bit integers; their sum must be positive and fit signed 64-bit. If `Position` is present, every value must be a finite nonnegative signed-64-bit integer, including in supplied-ID mode. The selected mutation identity must be nonblank.
 6. **Validate supplied segment IDs, when used.** Check nonblank IDs, unique CN IDs, and chromosome agreement. Check mutation-identity uniqueness within each input segment before dropping unknown-ID or zero-copy mutations. Unknown IDs cause an error or are dropped with `--drop-unmatched-snvs`; missing IDs and chromosome mismatches remain errors.
 7. **Remove zero-copy regions from analysis.** Resolve mutation ownership against the original profile, using IDs in supplied-ID mode or original half-open intervals in coordinate mode. Drop these mutations with a warning, independently of `--drop-unmatched-snvs`, and remove `0+0` rows from the analysis CN profile.
-8. **Check sample NRPCC.** Calculate the number of reads per chromosome copy ($\mathrm{NRPCC} = \rho \overline{D} / (\rho\psi_T + (1-\rho)\psi_N)$) using the original validated CN profile and the remaining pre-read-filter mutations. Samples below `--min-nrpcc` (default: 5) are excluded as biologically ineligible (exit code 3).
+8. **Check sample NRPCC.** Calculate the number of reads per chromosome copy as $\mathrm{NRPCC} = \rho \overline{D} / (\rho\psi_T + (1-\rho)\psi_N)$ using the original validated CN profile and the remaining pre-read-filter mutations. Samples below `--min-nrpcc` (default: 5) are excluded as biologically ineligible (exit code 3).
 9. **Filter reads.** Keep mutations satisfying both `Tumor_Alt_Count >= 3` and `Tumor_Ref_Count + Tumor_Alt_Count >= 10` by default; both thresholds are configurable and inclusive. Empty retained mutation sets are errors.
 10. **Apply the source-segment mutation-count threshold.** Count retained mutations by original supplied segment IDs or by original half-open coordinates. Remove positive-CN intervals with fewer than `--min-mutation-count` mutations (default: 4), together with mutations assigned to those intervals, even when merging is disabled. Mutations in uncovered gaps do not establish source-interval support, but can still match a merged span later. Preserve the original CN profile separately for genome-wide statistics.
 11. **Apply the selected segment-merging behavior.** Merge consecutive equal-CN retained intervals unless disabled, respecting `--max-merge-gap` when supplied. The gap includes any removed intervals. Generate final `Chromosome-Start-End` segment IDs even when merging is disabled; retain an input-to-final ID map in supplied-ID mode. See [segment merging](#segment-merging).
@@ -524,18 +524,18 @@ Detection correction is enabled by default. Within each segment, GRITIC calculat
 
 Let $\overline{D}$ be that mean depth and $A_{\min}$ the configured minimum alternate-read count. Poisson thinning gives the detection probability for state $s$:
 
-$$
-d_s=\Pr\!\left[\operatorname{Poisson}(\overline{D}p_s)\geq A_{\min}\right].
-$$
+```math
+d_s=\Pr\!\left[\mathrm{Poisson}(\overline{D}p_s)\geq A_{\min}\right].
+```
 
 This corrects for the alternate-read threshold. The minimum-total-coverage threshold controls which observations are retained, but it is not an additional condition in this detection probability; the code does not explicitly model the joint selection event.
 
 For underlying mixture weights $w_s$ proposed by a route/timing model, GRITIC uses detection-adjusted observation weights $w'_s$. Within each applicable phasing category, the grouped log likelihood is:
 
-$$
+```math
 w'_s=\frac{w_s d_s}{\sum_j w_j d_j},\qquad
 \log\mathcal{L}=\sum_g N_g\log\left(\sum_s w'_s L_{gs}\right),
-$$
+```
 
 where $N_g$ is the number of mutations represented by group $g$. This retains the likelihood contribution of every mutation while calculating repeated read evidence once. The Python API can disable reads correction with `apply_reads_correction=False`, which uses correction factors of one; the CLI uses the default enabled correction.
 
