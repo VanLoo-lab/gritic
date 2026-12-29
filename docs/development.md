@@ -139,6 +139,12 @@ gain_draws, route_draws = get_sample_posterior_tables(
 
 This produces a new sample from the archived posterior. The WGD draw file exists only for WGD-positive runs. Its row indices align with the pooled class archives. Use the sampled gains and WGD dates together when analysing ordinary routes.
 
+## Release numbering
+
+Reserve `0.5.0` for the first external GRITIC Suite release. For each internal
+change, increment the `0.4.x` patch version by `0.0.1` (for example, `0.4.23`
+to `0.4.24`).
+
 ## Development checks
 
 Through the 0.5.0 release, keep the [release notes](release-notes.md) as one comparison between the final 2025 revision (`d161c38`) and the current code. When behaviour changes again, replace the affected description and remove any advice that no longer applies.

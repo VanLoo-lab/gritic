@@ -1,4 +1,7 @@
+import io
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.metadata import version
 
 from gritic import cli
 
@@ -90,14 +93,25 @@ class CliHelpTest(unittest.TestCase):
 
         self.assertEqual(actual_groups, self.EXPECTED_GROUPS)
 
-    def test_help_remains_the_only_general_option(self):
+    def test_general_options_are_help_and_version(self):
         parser = cli.build_parser()
         general_options = tuple(
             tuple(action.option_strings)
             for action in parser._optionals._group_actions
         )
 
-        self.assertEqual(general_options, (('-h', '--help'),))
+        self.assertEqual(general_options, (('-h', '--help'), ('--version',)))
+
+    def test_version_prints_installed_version_without_inputs(self):
+        with (
+            redirect_stdout(io.StringIO()) as stdout,
+            redirect_stderr(io.StringIO()) as stderr,
+            self.assertRaises(SystemExit) as result,
+        ):
+            cli.main(['--version'])
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(stdout.getvalue(), f"gritic {version('gritic')}\n")
+        self.assertEqual(stderr.getvalue(), '')
 
 if __name__ == '__main__':
     unittest.main()

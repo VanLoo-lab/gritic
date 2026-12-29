@@ -1,6 +1,7 @@
 import argparse
 import json
 import traceback
+from importlib.metadata import version
 from zipfile import BadZipFile
 
 from gritic import dataloader, gritictimer, distributiontools, progress, sampletools, tableio, validation
@@ -59,6 +60,7 @@ def build_interval_config(args):
 
 def build_parser():
     parser = argparse.ArgumentParser(
+        prog='gritic',
         allow_abbrev=False,
         description=(
             'Time copy-number gains from mutation, copy-number, and optional '
@@ -66,6 +68,7 @@ def build_parser():
             'and diagnostics go to standard error and the result goes to standard output.'
         ),
     )
+    parser.add_argument('--version', action='version', version=f'%(prog)s {version(parser.prog)}')
     required_arguments = parser.add_argument_group('Required run arguments')
     output_arguments = parser.add_argument_group('Output handling')
     genome_and_input_arguments = parser.add_argument_group(
