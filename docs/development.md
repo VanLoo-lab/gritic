@@ -142,8 +142,8 @@ This produces a new sample from the archived posterior. The WGD draw file exists
 ## Release numbering
 
 Reserve `0.5.0` for the first external GRITIC Suite release. For each internal
-change, increment the `0.4.x` patch version by `0.0.1` (for example, `0.4.23`
-to `0.4.24`).
+change, increment the `0.4.x` patch version by `0.0.1` (for example, `0.4.24`
+to `0.4.25`).
 
 ## Development checks
 
