@@ -168,7 +168,7 @@ def test_mixed_depth_gain_matches_raw_binomial_quadrature(peaks, priors, a, b):
         'Tumor_Ref_Count': np.repeat(depth - alt, counts), 'Tumor_Alt_Count': np.repeat(alt, counts),
     })
     table = pd.DataFrame({'Cluster': [f'peak{i}' for i in range(len(peaks))], 'Subclone_CCF': peaks})
-    segment = Segment(mutations, table, purity=.7, sex='XX')
+    segment = Segment(mutations, table, purity=.7, sex='XX', min_mutation_alt_count=3)
     timing = 'jeffreys' if a != b else 'uniform'
     route, = RouteClassifier(2, 1, False, 'No_WGD',
                              priors=replace(priors, gain_timing_prior=timing)).routes.values()

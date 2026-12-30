@@ -112,7 +112,7 @@ class PhaseDataTest(unittest.TestCase):
 
     def test_standalone_segment_enforces_read_filters(self):
         rows = make_segment_mutation_table()
-        for ref, alt in [(17, 2), (6, 3)]:
+        for ref, alt in [(17, 3), (5, 4)]:
             rows.loc[0, ['Tumor_Ref_Count', 'Tumor_Alt_Count']] = [ref, alt]
             with self.assertRaisesRegex(ValueError, 'threshold'):
                 sampletools.Segment(rows, None, purity=.8, sex=None)
@@ -297,8 +297,8 @@ class SegmentDeterministicBehaviorTest(unittest.TestCase):
 class SampleTableHelperTest(unittest.TestCase):
     def test_filter_mutation_table_applies_both_read_thresholds(self):
         mutations = pd.DataFrame({
-            'Tumor_Alt_Count': [2, 3, 3, 8],
-            'Tumor_Ref_Count': [20, 6, 7, 12],
+            'Tumor_Alt_Count': [3, 4, 4, 8],
+            'Tumor_Ref_Count': [20, 5, 6, 12],
             'Mutation_ID': ['low-alt', 'low-depth', 'keep-a', 'keep-b'],
         })
 

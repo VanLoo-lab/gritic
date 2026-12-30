@@ -337,7 +337,7 @@ class ProcessSampleIntegrationTest(unittest.TestCase):
                     'WGD_Timing': None,
                     'WGD_Timing_CI_Low': None,
                     'WGD_Timing_CI_High': None,
-                    **timingio.model_settings(3, 10, 4, purity=0.8),
+                    **timingio.model_settings(4, 10, 4, purity=0.8),
                     'Major_CN_Mode': 1,
                     'Overlap_Proportion': None,
                     'WGD_Status': False,

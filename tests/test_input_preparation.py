@@ -628,7 +628,7 @@ class MinimumMutationCountTest(unittest.TestCase):
 
     def test_read_filters_are_applied_before_counting_source_support(self):
         for supplied_ids in (False, True):
-            for ref_count, alt_count in ((10, 2), (6, 3), (7, 3)):
+            for ref_count, alt_count in ((7, 3), (5, 4), (6, 4)):
                 with self.subTest(
                     supplied_ids=supplied_ids, ref_count=ref_count, alt_count=alt_count,
                 ):
@@ -638,7 +638,7 @@ class MinimumMutationCountTest(unittest.TestCase):
                         ['Tumor_Ref_Count', 'Tumor_Alt_Count'],
                     ] = [ref_count, alt_count]
                     prepared = self.prepare(cn_table, mutations)
-                    island_retained = ref_count + alt_count >= 10 and alt_count >= 3
+                    island_retained = ref_count + alt_count >= 10 and alt_count >= 4
                     self.assertEqual(len(prepared.copy_number_table), 3 if island_retained else 1)
                     self.assertEqual(len(prepared.mutation_table), 12 if island_retained else 8)
 

@@ -10,7 +10,7 @@ You need somatic SNV read counts, allele-specific copy-number segments and a pur
 
 ## Installation
 
-Use Python 3.13 or newer in an active virtual environment. The `release/v0.5.0` branch currently contains 0.4.26 and the [example data](examples/). If you already have this checkout, start with the install command.
+Use Python 3.13 or newer in an active virtual environment. The `release/v0.5.0` branch currently contains 0.4.28 and the [example data](examples/). If you already have this checkout, start with the install command.
 
 ```bash
 git clone --branch release/v0.5.0 https://github.com/VanLoo-lab/gritic.git
@@ -43,7 +43,7 @@ This example assumes one WGD and estimates its timing. Clonal mutation time runs
 Open these two files in `examples/output/TEST_ID/`. With the supplied seed, expect approximately the following results.
 
 - `TEST_ID_wgd_calling_info.json` gives a WGD median of **0.40** with a 90% credible interval of **0.38–0.41**.
-- In `TEST_ID_posterior_timing_table_summary_penalty_False.tsv`, find `Segment_ID` `13-0-21112593` and `Gain_Index` 1. The first independent gain has a median of **0.80** and a 95% interval of **0.57–0.95**. The data place this gain after WGD but leave substantial uncertainty about its exact time.
+- In `TEST_ID_posterior_timing_table_summary_penalty_False.tsv`, find `Segment_ID` `13-0-21112593` and `Gain_Index` 1. The first independent gain has a median of **0.80** and a 95% interval of **0.56–0.95**. The data place this gain after WGD but leave substantial uncertainty about its exact time.
 
 ## Run your own sample
 
@@ -54,7 +54,7 @@ gritic --mutation-table snvs.tsv --copy-number-table segments.tsv \
     --purity 0.72 --sample-id T01 --sample-dir results/T01 --random-seed 42
 ```
 
-When working with a new caller, check the coordinate convention and match the [read filters](docs/advanced.md#run-options) to the data. GRITIC accounts for the configured alternate-read cutoff at each observed depth.
+When working with a new caller, check the coordinate convention and match the [read filters](docs/advanced.md#mutation-filtering-and-detection-correction) to the data. GRITIC accounts for the configured alternate-read cutoff at each observed depth. In gritic-pipeline, set `min_mutation_alt_count` under `[convert-inputs]` before conversion. The pipeline passes that same cutoff to GRITIC.
 
 ## Input tables
 
@@ -86,7 +86,7 @@ Supply one preselected peak per row, with a unique ID and a distinct cancer cell
 
 ### Timing eligibility
 
-GRITIC removes zero-copy regions and checks sample coverage before read filtering. The default minimum is 5 reads per chromosome copy (NRPCC). SNVs need at least 3 alternate and 10 total reads. Each source segment must then have at least 4 retained SNVs **before merging**. Consecutive retained segments with the same chromosome and allele counts merge by default, even across gaps. [Worked examples of segment merging](docs/advanced.md#segment-merging)
+GRITIC removes zero-copy regions and checks sample coverage before read filtering. The default minimum is 5 reads per chromosome copy (NRPCC). By default, each SNV needs at least 4 alternate reads (`--min-mutation-alt-count`) and 10 total reads (`--min-mutation-coverage`). Each source segment must then have at least 4 retained SNVs **before merging**. Consecutive retained segments with the same chromosome and allele counts merge by default, even across gaps. [Worked examples of segment merging](docs/advanced.md#segment-merging)
 
 For ordinary timing, major copy numbers 1–5 allow any minor count up to the major count. The maximum minor counts for major counts 6, 7 and 8 are 4, 3 and 1 respectively. States `1+0` and `1+1` have no gain to time. With WGD, segments with major count 2 contribute to the pooled WGD analysis when eligible and receive no separate ordinary gain fit. A retained segment can therefore appear in the processed inputs without a reported gain.
 

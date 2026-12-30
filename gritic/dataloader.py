@@ -12,7 +12,7 @@ import pandas as pd
 from gritic import tableio, validation
 from gritic.outcomes import IneligibleSampleError
 
-DEFAULT_MIN_MUTATION_ALT_COUNT = 3
+DEFAULT_MIN_MUTATION_ALT_COUNT = 4
 DEFAULT_MIN_MUTATION_COVERAGE = 10
 DEFAULT_MIN_MUTATION_COUNT = 4
 DEFAULT_MIN_NRPCC = 5.0

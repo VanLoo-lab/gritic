@@ -248,7 +248,7 @@ def build_parser():
         default=sampletools.DEFAULT_MIN_MUTATION_ALT_COUNT,
         help=(
             'Minimum Tumor_Alt_Count required to retain a mutation '
-            '(default: 3).'
+            '(default: %(default)s).'
         ),
     )
     mutation_arguments.add_argument(

@@ -60,7 +60,7 @@ def test_exact_coordinates_and_input_row_keys_across_drops():
     calls = pd.DataFrame(dict(
         Chromosome=["Y", "1", "1", "1", "1"],
         Position=[0, offset, offset+3, offset+6, offset+10],
-        Tumor_Alt_Count=[3] * 5, Tumor_Ref_Count=[7] * 5,
+        Tumor_Alt_Count=[4] * 5, Tumor_Ref_Count=[6] * 5,
     ))
     with pytest.warns(UserWarning):
         result = prepare_sample_inputs(cn, calls, sex="XX", min_mutation_count=1,

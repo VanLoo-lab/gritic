@@ -9,9 +9,9 @@ from gritic import sampletools
 
 def make_repeated_segment_table():
     count_phase_rows = [
-        (17, 3, np.nan),
-        (17, 3, np.nan),
-        (17, 3, 'major'),
+        (16, 4, np.nan),
+        (16, 4, np.nan),
+        (16, 4, 'major'),
         (10, 10, 'major'),
         (10, 10, 'minor'),
         (10, 10, 'minor'),
@@ -83,7 +83,7 @@ def build_group_bundle(mutation_table, sex=None):
         segment_contexts,
         purity=0.8,
         subclone_table=None,
-        min_alt=3,
+        min_alt=sampletools.DEFAULT_MIN_MUTATION_ALT_COUNT,
     )
     return grouped_mutations, {
         'detection': detection,
@@ -199,7 +199,7 @@ class SegmentCountGroupingTest(unittest.TestCase):
         raw = binom.pmf(table.Tumor_Alt_Count.to_numpy()[:, None], 20, [2/7, 4/7])
         normalized = raw / raw.sum(axis=1, keepdims=True)
         expected = np.log(normalized @ mix.T).sum(axis=0)
-        expected -= len(table) * np.log(mix @ binom.sf(2, 20, [2/7, 4/7]))
+        expected -= len(table) * np.log(mix @ binom.sf(3, 20, [2/7, 4/7]))
         np.testing.assert_allclose(combined.log_likelihood(mix), expected)
 
 
