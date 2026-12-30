@@ -3238,9 +3238,41 @@ def process_sample(
     output_dir = pathlib.Path(sample_dir)
     timing_dict_dir = output_dir / f'{sample.sample_id}_timing_dicts'
     diagnostics_path = output_dir / f'{sample.sample_id}_gritic_diagnostics.json'
+    sample_mutation_table_path = output_dir / f'{sample.sample_id}_mutation_table.tsv'
+    sample_count_group_table_path = output_dir / f'{sample.sample_id}_count_group_table.tsv'
+    sample_phase_group_table_path = output_dir / f'{sample.sample_id}_phase_group_table.tsv'
+    sample_likelihood_context_table_path = output_dir / f'{sample.sample_id}_likelihood_context_table.tsv'
+    sample_segment_context_table_path = output_dir / f'{sample.sample_id}_segment_context_table.tsv'
+    sample_count_group_likelihood_table_path = output_dir / f'{sample.sample_id}_count_group_likelihood_table.tsv'
+    sample_segment_group_table_path = output_dir / f'{sample.sample_id}_segment_group_table.tsv'
+    sample_subclone_table_path = output_dir / f'{sample.sample_id}_subclone_table.tsv'
+    route_table_path = output_dir / f'{sample.sample_id}_route_table.tsv'
+    calling_info_path = output_dir / f'{sample.sample_id}_wgd_calling_info.json'
+    wgd_candidate_table = output_dir / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv'
+    outputs = [
+        sample_mutation_table_path,
+        sample_count_group_table_path,
+        sample_phase_group_table_path,
+        sample_likelihood_context_table_path,
+        sample_segment_context_table_path,
+        sample_count_group_likelihood_table_path,
+        sample_segment_group_table_path,
+        sample_subclone_table_path,
+        route_table_path,
+        output_dir / f'{sample.sample_id}_gain_timing_table.tsv',
+        output_dir / f'{sample.sample_id}{precisionio.GRITIC_PRECISION_SUFFIX}',
+        calling_info_path,
+        *(output_dir / f'{sample.sample_id}_posterior_timing_table_summary_'
+          f'penalty_{penalty}.tsv' for penalty in (False, True)),
+    ]
+    # Existing timing archives are either replaced or retired during this run.
+    targets = [*outputs, diagnostics_path, wgd_candidate_table, timing_dict_dir / timingio.WGD_TIMING_DRAWS_FILE]
+    if overwrite and input_paths and timing_dict_dir.is_dir():
+        targets.extend(path for path in timing_dict_dir.iterdir()
+                       if path.name.endswith((timingio.TIMING_ARCHIVE_SUFFIX, timingio.TIMING_MANIFEST_SUFFIX)))
     outputtools.check_output_paths(
         directories=(output_dir, timing_dict_dir),
-        files=(diagnostics_path,),
+        files=targets, inputs=input_paths.values(),
         overwrite=overwrite,
     )
     output_dir.mkdir(parents=True, exist_ok=overwrite)
@@ -3268,55 +3300,33 @@ def process_sample(
         sample,
         sample.get_mutation_table(),
     )
-    sample_mutation_table_path = (
-        output_dir / f'{sample.sample_id}_mutation_table.tsv'
-    )
     _write_tsv(sample_mutation_table, sample_mutation_table_path)
 
-    sample_count_group_table_path = (
-        output_dir / f'{sample.sample_id}_count_group_table.tsv'
-    )
     _write_tsv(sample_count_group_table, sample_count_group_table_path)
 
-    sample_phase_group_table_path = (
-        output_dir / f'{sample.sample_id}_phase_group_table.tsv'
-    )
     _write_tsv(sample_phase_group_table, sample_phase_group_table_path)
 
-    sample_likelihood_context_table_path = (
-        output_dir / f'{sample.sample_id}_likelihood_context_table.tsv'
-    )
     _write_tsv(
         sample_likelihood_context_table,
         sample_likelihood_context_table_path,
     )
 
-    sample_segment_context_table_path = (
-        output_dir / f'{sample.sample_id}_segment_context_table.tsv'
-    )
     _write_tsv(
         sample_segment_context_table,
         sample_segment_context_table_path,
     )
 
-    sample_count_group_likelihood_table_path = (
-        output_dir / f'{sample.sample_id}_count_group_likelihood_table.tsv'
-    )
     _write_tsv(
         sample_count_group_likelihood_table,
         sample_count_group_likelihood_table_path,
     )
 
-    sample_segment_group_table_path = (
-        output_dir / f'{sample.sample_id}_segment_group_table.tsv'
-    )
     _write_tsv(
         sample_segment_group_table,
         sample_segment_group_table_path,
     )
 
     sample_subclone_table = sample.get_subclone_table()
-    sample_subclone_table_path = output_dir/f"{sample.sample_id}_subclone_table.tsv"
     if sample_subclone_table is None:
         sample_subclone_table = pd.DataFrame(
             columns=dataloader.SUBCLONE_COLUMNS,
@@ -3338,25 +3348,6 @@ def process_sample(
             rng=rng,
         )
     progress.phase(f'Finalizing timing outputs for {sample.sample_id}', command='gritic')
-    route_table_path = output_dir / f'{sample.sample_id}_route_table.tsv'
-    calling_info_path = output_dir / f'{sample.sample_id}_wgd_calling_info.json'
-    wgd_candidate_table = output_dir / f'{sample.sample_id}_gain_timing_table_wgd_segments.tsv'
-    outputs = [
-        sample_mutation_table_path,
-        sample_count_group_table_path,
-        sample_phase_group_table_path,
-        sample_likelihood_context_table_path,
-        sample_segment_context_table_path,
-        sample_count_group_likelihood_table_path,
-        sample_segment_group_table_path,
-        sample_subclone_table_path,
-        route_table_path,
-        output_dir / f'{sample.sample_id}_gain_timing_table.tsv',
-        output_dir / f'{sample.sample_id}{precisionio.GRITIC_PRECISION_SUFFIX}',
-        calling_info_path,
-        *(output_dir / f'{sample.sample_id}_posterior_timing_table_summary_'
-          f'penalty_{penalty}.tsv' for penalty in (False, True)),
-    ]
     if wgd_count == 1 or (wgd_count is None and major_cn_mode == 2):
         outputs.append(wgd_candidate_table)
     for path in outputs:

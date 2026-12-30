@@ -5,9 +5,10 @@ from pathlib import Path
 from gritic import validation
 
 
-def check_output_paths(*, directories=(), files=(), overwrite=False):
-    """Reject existing outputs unless the caller explicitly permits reuse."""
+def check_output_paths(*, directories=(), files=(), inputs=(), overwrite=False):
+    """Allow directory reuse, but never overwrite or retire an active input."""
     overwrite = validation.validate_boolean(overwrite, 'overwrite')
+    targets = {}
     for paths, kind in ((directories, 'directory'), (files, 'file')):
         for path in map(Path, paths):
             if not (path.exists() or path.is_symlink()):
@@ -25,6 +26,24 @@ def check_output_paths(*, directories=(), files=(), overwrite=False):
                     f'Output {kind} already exists: {path}. '
                     'Use --overwrite to reuse existing output locations and '
                     'overwrite files with matching names.'
+                )
+            if kind == 'file' and inputs and path.exists():
+                info = path.stat()
+                targets[info.st_dev, info.st_ino] = path
+    if targets:
+        # Device and inode identify both symlink and hard-link aliases.
+        for source in inputs:
+            if source is None or str(source) == '-':
+                continue
+            try:
+                info = Path(source).stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            target = targets.get((info.st_dev, info.st_ino))
+            if target is not None:
+                raise ValueError(
+                    f'Output {target} would overwrite input {source}. '
+                    'Choose a different output path or directory.'
                 )
 
 

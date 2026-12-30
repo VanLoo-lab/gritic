@@ -33,6 +33,23 @@ class CliModuleIntegrationTest(unittest.TestCase):
         }).to_csv(mutation_path, sep='\t', index=False)
         return copy_number_path, mutation_path
 
+    def test_overwrite_preserves_active_input_and_previous_report(self):
+        from gritic import cli
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cn, mutations = self.write_input_tables(root)
+            raw = mutations.rename(root / 'S_mutation_table.tsv')
+            original = raw.read_bytes()
+            report = root / 'S_gritic_diagnostics.json'
+            report.write_text('previous')
+            status = cli.main(['--purity', '0.8', '--sample-id', 'S', '--sample-dir', str(root),
+                               '--wgd-count', '0', '--overwrite', '--copy-number-table', str(cn),
+                               '--mutation-table', str(raw)])
+            self.assertEqual(status, 1)
+            self.assertEqual(raw.read_bytes(), original)
+            self.assertEqual(report.read_text(), 'previous')
+            self.assertFalse((root / 'S_timing_dicts').exists())
+
     def test_each_input_table_can_arrive_on_a_pipe(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

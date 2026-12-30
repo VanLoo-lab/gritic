@@ -6,7 +6,7 @@
 
 ### Running GRITIC
 
-Run this example from the repository root. It writes directly to `examples/output/PYTHON_EXAMPLE`. Pass `overwrite=True` to `gritictimer.process_sample` to reuse an existing sample directory. Files with matching names are overwritten and other files are preserved.
+Run this example from the repository root. It writes directly to `examples/output/PYTHON_EXAMPLE`. Pass `overwrite=True` to `gritictimer.process_sample` to reuse an existing sample directory. Supply `input_paths` so GRITIC can protect the source files during replacement and record them in the diagnostics. An in-memory sample alone carries no source paths.
 
 ```python
 from gritic import dataloader, gritictimer, sampletools
@@ -29,6 +29,11 @@ gritictimer.process_sample(
     sample_dir='examples/output/PYTHON_EXAMPLE',
     wgd_count=1,
     random_seed=20260828,
+    input_paths={
+        'copy_number_table': 'examples/cn_table_example.tsv',
+        'mutation_table': 'examples/snv_table_example.tsv',
+        'subclone_table': 'examples/subclone_table_example.tsv',
+    },
 )
 ```
 
@@ -142,8 +147,8 @@ This produces a new sample from the archived posterior. The WGD draw file exists
 ## Release numbering
 
 Reserve `0.5.0` for the first external GRITIC Suite release. For each internal
-change, increment the `0.4.x` patch version by `0.0.1` (for example, `0.4.24`
-to `0.4.25`).
+change, increment the `0.4.x` patch version by `0.0.1` (for example, `0.4.25`
+to `0.4.26`).
 
 ## Development checks
 

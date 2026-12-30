@@ -186,7 +186,7 @@ Dictionary IDs are zero-based, consecutive, and deterministic. Count groups sort
 
 - `--details` Show individual segment and batch details on standard error.
 - `--no-diagnostics` Do not write the run diagnostics JSON (written by default).
-- `--overwrite` Reuse the existing `--sample-dir` directory and its subdirectories. Files with the same names as new outputs are overwritten. All other files are preserved.
+- `--overwrite` Reuse the existing `--sample-dir`, replace matching outputs and remove obsolete timing archives. GRITIC stops before writing if a target is also an input table, including through a link. Keep raw tables under distinct names. For example, `A_mutation_table.tsv` in sample A’s output directory is reserved for the processed mutations.
 
 ### Genome and input handling
 
